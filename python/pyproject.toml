@@ -1,0 +1,21 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "sionna-rs"
+dynamic = ["version"]
+description = "A fast rewrite of NVIDIA Sionna, with its engine in Rust and CUDA"
+readme = "../README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+# TODO: widen once older PyTorch versions are tested (Sionna 2.2.1 allows >= 2.9.1).
+dependencies = ["torch>=2.15"]
+
+[project.optional-dependencies]
+test = ["pytest", "numpy"]
+
+[tool.maturin]
+manifest-path = "../crates/py/Cargo.toml"
+module-name = "sionna_rs._native"
+# Python sources are in ./sionna_rs, next to this file.

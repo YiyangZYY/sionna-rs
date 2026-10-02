@@ -1,0 +1,40 @@
+# Dependabot version updates: every Monday morning (Singapore time), one
+# pull request per ecosystem with the minor and patch updates.
+# Security updates are separate: they arrive whenever an advisory is published
+# (repository settings -> Advanced Security), major versions included.
+#
+# Major versions are upgraded by hand, one at a time: they can change APIs,
+# so each one gets its own change and its own testing. Note that the cuda-rust
+# crates are an early research project, where any update can break the API.
+
+version: 2
+updates:
+  - package-ecosystem: 'cargo'
+    directory: '/'
+    schedule:
+      interval: 'weekly'
+      day: 'monday'
+      time: '09:00'
+      timezone: 'Asia/Singapore'
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: 'build'
+    ignore:
+      - dependency-name: '*'
+        update-types: ['version-update:semver-major']
+    groups:
+      cargo-minor:
+        update-types: ['minor', 'patch']
+
+  - package-ecosystem: 'github-actions'
+    directory: '/'
+    schedule:
+      interval: 'weekly'
+      day: 'monday'
+      time: '09:00'
+      timezone: 'Asia/Singapore'
+    commit-message:
+      prefix: 'ci'
+    groups:
+      actions:
+        patterns: ['*']

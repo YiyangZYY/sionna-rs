@@ -1,0 +1,21 @@
+[package]
+name = "sionna-py"
+description = "The sionna_rs._native Python module: checks and converts, then calls sionna-ops"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+name = "sionna_rs_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3.workspace = true

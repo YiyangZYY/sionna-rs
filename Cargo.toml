@@ -1,0 +1,34 @@
+# sionna-rs workspace. Dependencies point one way:
+# py -> ops -> {ref, cuda} -> core.
+#
+# sionna-cuda needs the CUDA toolkit (13.2 or later) to build, so it is left
+# out of the default members: without a toolkit, `cargo test` builds and tests
+# everything else. sionna-ops will reach it through a `cuda` feature.
+#
+# The crates are linked to each other, and cuda-rust added, as the first
+# block starts using them.
+
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/ref", "crates/cuda", "crates/ops", "crates/py"]
+default-members = ["crates/core", "crates/ref", "crates/ops", "crates/py"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+readme = "README.md"
+keywords = ["wireless", "5g", "simulation", "ray-tracing", "sionna"]
+categories = ["science", "simulation"]
+
+# Shared dependency versions; crates use `foo = { workspace = true }`.
+[workspace.dependencies]
+pyo3 = { version = "0.30", features = ["abi3-py312"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"

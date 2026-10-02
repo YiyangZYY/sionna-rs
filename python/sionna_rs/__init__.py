@@ -1,0 +1,9 @@
+"""sionna-rs: NVIDIA Sionna's PHY, SYS and RT, with the engine in Rust and CUDA.
+
+The public API mirrors Sionna's module tree (`sionna_rs.phy`, `sionna_rs.sys`,
+`sionna_rs.rt`). The compiled engine is `sionna_rs._native`; it is not public.
+"""
+
+from sionna_rs import _native
+
+__version__ = _native.VERSION

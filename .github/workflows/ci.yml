@@ -1,0 +1,42 @@
+# Checks every push and pull request on CPU only: GitHub's runners have no GPU
+# and no CUDA toolkit, so sionna-cuda (the kernels) is left out here and its
+# tests run on a local GPU instead.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --exclude sionna-cuda --all-targets -- -D warnings
+      - run: cargo test --workspace --exclude sionna-cuda
+
+  python:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: Swatinem/rust-cache@v2
+      - name: Install PyTorch (CPU build) and the package
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install maturin
+          (cd python && maturin build --release --out ../wheels)
+          pip install wheels/*.whl pytest numpy
+      - run: pytest python/tests
