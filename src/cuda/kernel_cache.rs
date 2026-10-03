@@ -1,0 +1,151 @@
+//! The kernel cache, and filling it at build time so the wheel can ship it.
+//!
+//! cutile compiles a kernel the first time it is launched: Rust to Tile IR in
+//! process, then Tile IR to a cubin with `tileiras` from the CUDA toolkit,
+//! which pip users may not have. Its on-disk cache stores the cubins by key, so
+//! a cache filled for every GPU target at build time and shipped in the wheel
+//! lets a user's machine skip `tileiras` (spike step 4).
+//!
+//! A kernel's key covers its source (with the source path relative to the
+//! crate root), its generics, the target, the `tileiras` version, and hints
+//! taken from the tensors at launch: which strides are 1, and how shapes,
+//! strides and base pointers divide by powers of two (up to 16). [`fill`]
+//! describes the tensors as the Python side hands them over: contiguous,
+//! 16-byte aligned, with a row count padded to a multiple of [`BLOCK`] (64, so
+//! it divides by 16). Any such call then finds its kernel in the cache.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::{Error, Result};
+use cutile::cutile_compiler::ast::Module;
+
+use crate::cuda::BLOCK;
+
+/// One kernel and the generics and tensor shapes it is launched with.
+pub(crate) struct Variant {
+    pub ast: fn() -> Module,
+    pub module: &'static str,
+    pub function: &'static str,
+    pub generics: Vec<String>,
+    /// Each parameter's name and shape, in the kernel's order.
+    pub params: Vec<(&'static str, Vec<usize>)>,
+}
+
+/// The row count [`fill`] describes tensors with. Any multiple of [`BLOCK`]
+/// gives the same hints.
+const FILL_ROWS: usize = 16 * BLOCK;
+
+/// The shape `[rows, rest...]` of a tensor with one row per symbol (codeword, ...).
+pub(crate) fn rows(rest: &[usize]) -> Vec<usize> {
+    [&[FILL_ROWS], rest].concat()
+}
+
+/// Every kernel the engine launches.
+fn variants() -> Vec<Variant> {
+    crate::phy::mapping::cuda::variants()
+}
+
+/// Uses the cubin cache in `dir`, or none when `dir` is `None`. Never evicts:
+/// a shipped cache is read as it is.
+pub fn use_dir(dir: Option<PathBuf>) -> Result<()> {
+    let Some(dir) = dir else {
+        cutile::jit_cache::disable();
+        return Ok(());
+    };
+    let store = cutile::jit_cache::FileSystemJitStore::builder(dir)
+        .capacity_bytes(0)
+        .open()
+        .map_err(|e| Error::Cuda(format!("kernel cache: {e}")))?;
+    cutile::jit_cache::enable(Arc::new(store));
+    Ok(())
+}
+
+/// What the cache did in this process.
+#[derive(Clone, Copy, Debug)]
+pub struct Stats {
+    pub compiled: u64, // kernels compiled by tileiras
+    pub loaded: u64,   // kernels read from the cache
+    pub written: u64,  // entries written to the cache
+    pub errors: u64,   // cache I/O errors
+}
+
+pub fn stats() -> Stats {
+    let s = cutile::jit_cache::stats();
+    Stats {
+        compiled: cutile::jit_cache::jit_backend_compile_count(),
+        loaded: cutile::jit_cache::jit_disk_hit_count(),
+        written: s.puts,
+        errors: s.io_errors,
+    }
+}
+
+/// Compiles every kernel for GPU `target` (e.g. "sm_90") into the cache in
+/// use, without launching anything, so no GPU of that kind is needed. Returns
+/// each kernel's key, which a launch looks up.
+pub fn fill(target: &str) -> Result<Vec<String>> {
+    use cutile::compile_api::KernelCompiler;
+    use cutile::cutile_compiler::cuda_tile_runtime_utils as rt;
+    use cutile::cutile_compiler::hints::CompileOptions;
+    use cutile::cutile_compiler::specialization::compute_spec;
+    use cutile::cutile_compiler::tile_library::link_tile_libraries;
+
+    let err = |e: &dyn std::fmt::Debug| Error::Cuda(format!("{e:?}"));
+    let ptr = 0x1000; // any 16-byte-aligned address gives the same hints
+    let options = CompileOptions::default()
+        .with_jit_env_overrides()
+        .map_err(|e| err(&e))?
+        .with_default_tile_libraries();
+
+    let mut keys = Vec::new();
+    for v in variants() {
+        // The exact (contiguous) strides go in the specialisation; the stride
+        // hint is 1 where a stride is 1 and -1 (known only at launch) elsewhere.
+        let shapes: Vec<(Vec<i32>, Vec<i32>)> = v
+            .params
+            .iter()
+            .map(|(_, shape)| {
+                let shape: Vec<i32> = shape.iter().map(|&d| d as i32).collect();
+                let mut strides = vec![1i32; shape.len()];
+                for d in (0..shape.len().saturating_sub(1)).rev() {
+                    strides[d] = strides[d + 1] * shape[d + 1];
+                }
+                (shape, strides)
+            })
+            .collect();
+        let hints: Vec<Vec<i32>> = shapes
+            .iter()
+            .map(|(_, st)| st.iter().map(|&s| if s == 1 { 1 } else { -1 }).collect())
+            .collect();
+        let strides: Vec<(&str, &[i32])> = v
+            .params
+            .iter()
+            .zip(&hints)
+            .map(|((p, _), h)| (*p, h.as_slice()))
+            .collect();
+        let specs: Vec<_> = v
+            .params
+            .iter()
+            .zip(&shapes)
+            .map(|((p, _), (sh, st))| (*p, compute_spec(ptr, sh, st, 4)))
+            .collect();
+        let compiler = || {
+            KernelCompiler::new(v.ast, v.module, v.function)
+                .target(target)
+                .generics(v.generics.clone())
+                .strides(&strides)
+                .spec_args(&specs)
+        };
+
+        let key = compiler().l2_cache_key().map_err(|e| err(&e))?;
+        let artifacts = compiler().compile().map_err(|e| err(&e))?;
+        let bytecode = artifacts.bytecode().map_err(|e| err(&e))?;
+        let libs = link_tile_libraries(artifacts.module(), &options.tile_libraries)
+            .map_err(|e| err(&e))?;
+        let tileiras = rt::TileirasOptions::from_compile_options(&options).with_tilelibs(libs);
+        let version = rt::selected_bytecode_version().map_err(|e| err(&e))?;
+        rt::compile_bytecode_cached(&bytecode, version, target, &tileiras).map_err(|e| err(&e))?;
+        keys.push(key);
+    }
+    Ok(keys)
+}

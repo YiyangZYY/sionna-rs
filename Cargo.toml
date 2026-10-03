@@ -1,34 +1,43 @@
-# sionna-rs workspace. Dependencies point one way:
-# py -> ops -> {ref, cuda} -> core.
+# sionna-rs: one crate, laid out by Sionna's module tree (`src/phy/mapping/`,
+# ...). Each block keeps its reference maths, its CPU/GPU dispatch, its CUDA
+# kernels and its Python binding side by side in one folder.
 #
-# sionna-cuda needs the CUDA toolkit (13.2 or later) to build, so it is left
-# out of the default members: without a toolkit, `cargo test` builds and tests
-# everything else. sionna-ops will reach it through a `cuda` feature.
-#
-# The crates are linked to each other, and cuda-rust added, as the first
-# block starts using them.
+# Features:
+# - `cuda`: the CUDA kernels. Needs the CUDA toolkit (13.2 or later) to build,
+#   so it is off by default: without it, `cargo test` builds and tests the rest.
+# - `python`: the `sionna_rs._native` module (PyO3). maturin turns it on.
 
-[workspace]
-resolver = "3"
-members = ["crates/core", "crates/ref", "crates/cuda", "crates/ops", "crates/py"]
-default-members = ["crates/core", "crates/ref", "crates/ops", "crates/py"]
-
-[workspace.package]
+[package]
+name = "sionna-rs"
+description = "A fast rewrite of NVIDIA Sionna, with its engine in Rust and CUDA"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"  # cutile-rs needs 1.89
 license = "Apache-2.0"
 readme = "README.md"
 keywords = ["wireless", "5g", "simulation", "ray-tracing", "sionna"]
 categories = ["science", "simulation"]
+publish = false
 
-# Shared dependency versions; crates use `foo = { workspace = true }`.
-[workspace.dependencies]
-pyo3 = { version = "0.30", features = ["abi3-py312"] }
+[lib]
+name = "sionna_rs"
+# cdylib for the Python extension, rlib for Rust users and the tests.
+crate-type = ["cdylib", "rlib"]
 
-[workspace.lints.rust]
+[features]
+cuda = ["dep:cutile"]
+python = ["dep:pyo3"]
+
+[dependencies]
+rayon = "1.11"
+pyo3 = { version = "0.30", features = ["abi3-py312"], optional = true }
+# NVIDIA cuda-rust is an early research project with breaking changes between
+# commits, so it is pinned to the commit the spike was tested with.
+cutile = { git = "https://github.com/NVIDIA/cuda-rust", rev = "152c38704eb9dbba601be3f930a8ddf2404f913b", optional = true }
+
+[lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
-[workspace.lints.clippy]
+[lints.clippy]
 dbg_macro = "warn"
 todo = "warn"

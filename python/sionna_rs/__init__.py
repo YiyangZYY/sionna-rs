@@ -4,6 +4,6 @@ The public API mirrors Sionna's module tree (`sionna_rs.phy`, `sionna_rs.sys`,
 `sionna_rs.rt`). The compiled engine is `sionna_rs._native`; it is not public.
 """
 
-from sionna_rs import _native
+from sionna_rs import _kernel_cache, _native  # noqa: F401  (sets up the kernels)
 
 __version__ = _native.VERSION

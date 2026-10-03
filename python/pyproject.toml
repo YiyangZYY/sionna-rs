@@ -16,6 +16,11 @@ dependencies = ["torch>=2.15"]
 test = ["pytest", "numpy"]
 
 [tool.maturin]
-manifest-path = "../crates/py/Cargo.toml"
+manifest-path = "../Cargo.toml"
+# The Python module is behind a Cargo feature. `--features` on the command line
+# replaces this list, so a GPU build passes both: `--features python,cuda`.
+features = ["python"]
 module-name = "sionna_rs._native"
 # Python sources are in ./sionna_rs, next to this file.
+# The compiled kernels, when tools/kernel_cache.py has filled them.
+include = [{ path = "sionna_rs/kernels/**/*", format = ["wheel"] }]
