@@ -42,4 +42,3 @@ refCode/
 docs/dev/
 # Compiled kernels, filled by tools/kernel_cache.py for release wheels
 /python/sionna_rs/kernels/
-fixtures/

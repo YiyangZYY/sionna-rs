@@ -1,10 +1,19 @@
 """Test vectors for `phy/mapping`, from Sionna 2.2.1's `sionna/phy/mapping.py`.
 
-Writes three files to `fixtures/phy/mapping/`:
+Writes these files to `fixtures/phy/mapping/`:
 - `constellation.npz`: `qam` and `pam` points for every size the tests use;
 - `mapper.npz`: bits and the symbols `Mapper` maps them to;
 - `demapper.npz`: `Demapper` inputs, LLRs, and the gradients of `llr.sum()`
-  with respect to `y` and `no`, in single and double precision.
+  with respect to `y` and `no`, in single and double precision;
+- `demapper_prior.npz`: the same with priors on the bits (and their
+  gradients), and with a trainable constellation (gradients to its points);
+- `symbol_demapper.npz`: `SymbolDemapper` logits and hard decisions;
+- `logits.npz`: `SymbolLogits2LLRs`, `LLRs2SymbolLogits` and
+  `SymbolLogits2Moments`;
+- `indices.npz`: `SymbolInds2Bits`, `QAM2PAM` and `PAM2QAM`.
+
+The sources (`BinarySource`, `SymbolSource`, ...) are random and are tested
+statistically instead.
 
     python tools/fixtures/phy/mapping.py
 """
@@ -14,7 +23,9 @@ from pathlib import Path
 import numpy as np
 import sionna
 import torch
-from sionna.phy.mapping import Constellation, Demapper, Mapper, pam, qam
+from sionna.phy.mapping import (PAM2QAM, QAM2PAM, Constellation, Demapper, LLRs2SymbolLogits,
+                                Mapper, SymbolDemapper, SymbolInds2Bits, SymbolLogits2LLRs,
+                                SymbolLogits2Moments, pam, qam)
 
 OUT = Path(__file__).parents[3] / "fixtures" / "phy" / "mapping"
 VERSION = {"sionna_version": np.str_(sionna.__version__)}
@@ -100,3 +111,111 @@ for seed, (name, kind, k, shape, no_value, method) in enumerate(CASES):
         for key, v in demapper_case(kind, k, shape, no_value, method, precision, seed).items():
             demapped[f"{name}/{precision}/{key}"] = v
 save("demapper.npz", demapped)
+
+
+# ---------------------------------------------------------------------------
+# Demapper with priors, and with a trainable constellation (double precision)
+
+D = torch.float64
+
+
+def noisy(c, shape, g):
+    pts = c()
+    x = pts[torch.randint(len(pts), shape, generator=g)]
+    return (x + torch.view_as_complex(torch.randn(*shape, 2, generator=g, dtype=D)) / 4).detach()
+
+
+prior_cases = {}
+for seed, (name, k, method, prior_shape) in enumerate([
+    ("qam16_app_bits", 4, "app", "bits"),          # one prior [K] for every symbol
+    ("qam16_maxlog_bits", 4, "maxlog", "bits"),
+    ("qam16_app_full", 4, "app", "full"),          # one prior per symbol and bit
+    ("qam64_maxlog_full", 6, "maxlog", "full"),
+    ("pam8_app_full", 3, "app", "full"),
+]):
+    g = torch.Generator().manual_seed(100 + seed)
+    kind = "pam" if name.startswith("pam") else "qam"
+    c = Constellation(kind, k, precision="double", device="cpu")
+    y = noisy(c, (3, 20), g).requires_grad_()
+    no = torch.tensor(0.2, dtype=D, requires_grad=True)
+    shape = (k,) if prior_shape == "bits" else (3, 20, k)
+    prior = (3 * torch.randn(shape, generator=g, dtype=D)).requires_grad_()
+    llr = Demapper(method, constellation=c, precision="double", device="cpu")(y, no, prior)
+    llr.sum().backward()
+    prior_cases |= {f"{name}/{key}": v for key, v in {
+        "y": y.detach(), "no": no.detach(), "prior": prior.detach(), "points": c(),
+        "llr": llr.detach(), "grad_y": y.grad, "grad_no": no.grad,
+        "grad_prior": prior.grad, "maxlog": np.bool_(method == "maxlog")}.items()}
+
+# A trainable custom constellation: gradients reach its points.
+g = torch.Generator().manual_seed(200)
+for method in ("app", "maxlog"):
+    raw = torch.view_as_complex(torch.randn(16, 2, generator=g, dtype=D)).requires_grad_()
+    c = Constellation("custom", 4, points=raw, normalize=True, center=True,
+                      precision="double", device="cpu")
+    y = noisy(c, (2, 30), g)
+    # A float64 `no`: Sionna turns a Python float into a float32 tensor.
+    no = torch.tensor(0.3, dtype=D)
+    llr = Demapper(method, constellation=c, precision="double", device="cpu")(y, no)
+    (llr * torch.linspace(-1, 1, llr.numel(), dtype=D).reshape(llr.shape)).sum().backward()
+    prior_cases |= {f"trainable_{method}/{key}": v for key, v in {
+        "raw": raw.detach(), "y": y, "llr": llr.detach(), "grad_raw": raw.grad}.items()}
+save("demapper_prior.npz", {k: np.asarray(v) for k, v in prior_cases.items()})
+
+# ---------------------------------------------------------------------------
+# SymbolDemapper
+
+symbols = {}
+g = torch.Generator().manual_seed(300)
+c = Constellation("qam", 4, precision="double", device="cpu")
+y = noisy(c, (2, 25), g)
+no = 0.05 + 0.3 * torch.rand(2, 25, generator=g, dtype=D)
+prior = torch.randn(2, 25, 16, generator=g, dtype=D)
+for name, p in (("noprior", None), ("prior", prior)):
+    symbols[f"{name}/logits"] = SymbolDemapper(constellation=c, precision="double",
+                                               device="cpu")(y, no, p)
+    symbols[f"{name}/hard"] = SymbolDemapper(constellation=c, hard_out=True, precision="double",
+                                             device="cpu")(y, no, p)
+symbols |= {"y": y, "no": no, "prior": prior, "points": c()}
+save("symbol_demapper.npz", {k: np.asarray(v) for k, v in symbols.items()})
+
+# ---------------------------------------------------------------------------
+# Logit and LLR conversions
+
+logits = {}
+g = torch.Generator().manual_seed(400)
+z = 2 * torch.randn(3, 10, 16, generator=g, dtype=D)
+prior = torch.randn(3, 10, 4, generator=g, dtype=D)
+for method in ("app", "maxlog"):
+    for name, p in (("noprior", None), ("prior", prior), ("bitprior", prior[0, 0])):
+        f = SymbolLogits2LLRs(method, 4, precision="double", device="cpu")
+        logits[f"{method}/{name}/llr"] = f(z, p)
+    logits[f"{method}/hard"] = SymbolLogits2LLRs(method, 4, hard_out=True, precision="double",
+                                                 device="cpu")(z, prior)
+llr = 3 * torch.randn(3, 10, 4, generator=g, dtype=D)
+logits["to_logits/llr"] = llr
+logits["to_logits/logits"] = LLRs2SymbolLogits(4, precision="double", device="cpu")(llr)
+logits["to_logits/hard"] = LLRs2SymbolLogits(4, hard_out=True, precision="double",
+                                             device="cpu")(llr)
+mean, var = SymbolLogits2Moments("qam", 4, precision="double", device="cpu")(z)
+logits |= {"z": z, "prior": prior, "moments/mean": mean, "moments/var": var,
+           "moments/points": Constellation("qam", 4, precision="double", device="cpu")()}
+save("logits.npz", {k: np.asarray(v) for k, v in logits.items()})
+
+# ---------------------------------------------------------------------------
+# Symbol indices, bits, and QAM <-> PAM
+
+indices = {}
+for k in (2, 4, 6):
+    ind = torch.arange(2**k).reshape(2, -1)
+    indices[f"{k}/bits"] = SymbolInds2Bits(k, precision="double", device="cpu")(ind)
+    p1, p2 = QAM2PAM(k, device="cpu")(ind)
+    indices |= {f"{k}/pam1": p1, f"{k}/pam2": p2}
+    m = 2 ** (k // 2)
+    a, b = torch.meshgrid(torch.arange(m), torch.arange(m), indexing="ij")
+    indices[f"{k}/qam"] = PAM2QAM(k, device="cpu")(a, b)
+    g = torch.Generator().manual_seed(500 + k)
+    l1, l2 = torch.randn(2, 5, m, generator=g, dtype=D)
+    indices |= {f"{k}/logits1": l1, f"{k}/logits2": l2,
+                f"{k}/qam_logits": PAM2QAM(k, hard_in_out=False, device="cpu")(l1, l2)}
+save("indices.npz", {k: np.asarray(v) for k, v in indices.items()})

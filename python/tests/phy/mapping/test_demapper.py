@@ -84,16 +84,73 @@ def test_torch_compile_agrees():
     assert torch.equal(compiled(y, no), d(y, no))
 
 
-def test_unsupported_inputs_are_refused():
-    d = Demapper("app", "qam", 4)
-    y = torch.randn(8, dtype=torch.complex64)
-    with pytest.raises(NotImplementedError):
-        d(y, 0.1, prior=torch.zeros(4))
-    trainable = Constellation("custom", 2, points=torch.nn.Parameter(torch.randn(4, dtype=torch.complex64)))
-    with pytest.raises(NotImplementedError):
-        Demapper("app", constellation=trainable)(y, 0.1)
+def test_mismatched_precision_is_refused():
     with pytest.raises(TypeError):
-        d(y.to(torch.complex128), 0.1)
+        Demapper("app", "qam", 4)(torch.randn(8, dtype=torch.complex128), 0.1)
+
+
+# ---------------------------------------------------------------------------
+# Priors and trainable constellations: the PyTorch path
+
+PRIOR = load("phy/mapping/demapper_prior.npz")
+PRIOR_CASES = sorted({key.split("/")[0] for key in PRIOR
+                      if "/" in key and not key.startswith("trainable")})
+
+
+@pytest.mark.parametrize("case", PRIOR_CASES)
+def test_priors_match_sionna(case):
+    f = {key: torch.from_numpy(PRIOR[f"{case}/{key}"])
+         for key in ("y", "no", "prior", "points", "llr", "grad_y", "grad_no", "grad_prior")}
+    y, no, prior = (f[k].clone().requires_grad_() for k in ("y", "no", "prior"))
+    c = Constellation("custom", f["points"].numel().bit_length() - 1, points=f["points"],
+                      dtype=torch.complex128)
+    method = "maxlog" if PRIOR[f"{case}/maxlog"] else "app"
+    llr = Demapper(method, constellation=c, dtype=torch.complex128)(y, no, prior)
+    llr.sum().backward()
+    assert rel(llr, f["llr"]) < 1e-14
+    for got, key in ((y.grad, "grad_y"), (no.grad, "grad_no"), (prior.grad, "grad_prior")):
+        assert rel(got, f[key]) < 1e-14, key
+
+
+@pytest.mark.parametrize("method", ["app", "maxlog"])
+def test_trainable_constellation_matches_sionna(method):
+    f = {key: torch.from_numpy(PRIOR[f"trainable_{method}/{key}"])
+         for key in ("raw", "y", "llr", "grad_raw")}
+    raw = f["raw"].clone().requires_grad_()
+    c = Constellation("custom", 4, points=raw, normalize=True, center=True,
+                      dtype=torch.complex128)
+    llr = Demapper(method, constellation=c, dtype=torch.complex128)(
+        f["y"], torch.tensor(0.3, dtype=torch.float64))
+    (llr * torch.linspace(-1, 1, llr.numel(), dtype=torch.float64).reshape(llr.shape)).sum().backward()
+    assert rel(llr, f["llr"]) < 1e-14
+    assert rel(raw.grad, f["grad_raw"]) < 1e-13
+
+
+@pytest.mark.parametrize("method", ["app", "maxlog"])
+def test_both_paths_agree(method):
+    # A zero prior changes nothing but sends the call down the PyTorch path:
+    # the engine and Sionna's formulation must give the same LLRs and
+    # gradients.
+    d = Demapper(method, "qam", 6, dtype=torch.complex128)
+    y = torch.randn(4, 30, dtype=torch.complex128)
+    no = 0.05 + torch.rand(4, 30, dtype=torch.float64)
+    engine = _with_grads(d, y, no)
+    pytorch = _with_grads(d, y, no, prior=torch.zeros(6, dtype=torch.float64))
+    for a, b in zip(engine, pytorch):
+        assert rel(a, b) < 1e-12
+
+
+def test_prior_gradients_match_finite_differences():
+    d = Demapper("app", "qam", 4, dtype=torch.complex128)
+    y = torch.randn(2, 3, dtype=torch.complex128)
+    prior = torch.randn(2, 3, 4, dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(lambda p: d(y, 0.2, p), (prior,))
+
+
+def test_torch_compile_with_a_prior():
+    d = Demapper("app", "qam", 4)
+    y, prior = torch.randn(2, 64, dtype=torch.complex64), torch.randn(4)
+    assert torch.allclose(torch.compile(d, fullgraph=True)(y, 0.2, prior), d(y, 0.2, prior))
 
 
 # ---------------------------------------------------------------------------
@@ -115,10 +172,11 @@ def test_gpu_matches_the_reference(k, method):
     assert rel(gno, gno_ref) < 1e-4
 
 
-def _with_grads(d, y, no):
+def _with_grads(d, y, no, prior=None):
     y, no = y.clone().requires_grad_(), no.clone().requires_grad_()
-    g = torch.linspace(-1, 1, y.numel() * d.constellation.num_bits_per_symbol, device=y.device)
-    llr = d(y, no)
+    g = torch.linspace(-1, 1, y.numel() * d.constellation.num_bits_per_symbol, device=y.device,
+                       dtype=y.real.dtype)
+    llr = d(y, no, prior)
     (llr.flatten() * g).sum().backward()
     return llr.detach().cpu(), y.grad.cpu(), no.grad.cpu()
 
@@ -131,13 +189,18 @@ def test_empty_input(device):
 
 
 @gpu
-def test_gpu_refuses_what_the_kernel_cannot_run():
-    y = torch.randn(64, dtype=torch.complex64, device="cuda")
-    with pytest.raises(NotImplementedError):
-        Demapper("app", "pam", 3, device="cuda")(y, 0.1)  # odd bits per symbol
-    with pytest.raises(NotImplementedError):
-        d = Demapper("app", "qam", 4, dtype=torch.complex128, device="cuda")
-        d(y.to(torch.complex128), 0.1)  # float64
+@pytest.mark.parametrize("kind,k,dtype", [("pam", 3, torch.complex64),     # odd bits
+                                          ("qam", 10, torch.complex64),    # more than 8
+                                          ("qam", 4, torch.complex128)])   # double precision
+def test_gpu_runs_what_the_kernels_do_not_cover(kind, k, dtype):
+    # These take the PyTorch path on the GPU, and must agree with the CPU.
+    d = Demapper("app", kind, k, dtype=dtype)
+    y = torch.randn(3, 70, dtype=dtype)
+    no = 0.05 + torch.rand(3, 70, dtype=dtype.to_real())
+    expected = _with_grads(d, y, no)
+    got = _with_grads(d.cuda(), y.cuda(), no.cuda())
+    for a, b in zip(got, expected):
+        assert rel(a, b) < 1e-4
 
 
 @gpu

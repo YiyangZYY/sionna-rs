@@ -87,3 +87,31 @@ def test_bad_inputs_are_refused_before_the_engine(engine):
     with pytest.raises(ValueError, match="2\\*\\*k points"):
         ops.demap(y, no, points[:12], False)
     assert engine.calls == []
+
+
+# ---------------------------------------------------------------------------
+# Which path the Demapper takes
+
+
+def test_runs_on_cpu_for_up_to_16_bits():
+    y = torch.zeros(1, dtype=torch.complex64)
+    assert ops.runs(y, torch.zeros(2**16, dtype=torch.complex64))
+    assert not ops.runs(y, torch.zeros(2**17, dtype=torch.complex64))
+
+
+def test_the_demapper_uses_the_engine_only_without_priors_or_trained_points(engine):
+    from sionna_rs.phy.mapping import Constellation, Demapper
+
+    y = torch.randn(10, dtype=torch.complex64)
+    Demapper("app", "qam", 4)(y, 0.1)
+    assert len(engine.calls) == 1
+
+    Demapper("app", "qam", 4)(y, 0.1, prior=torch.zeros(4))
+    points = torch.nn.Parameter(qam(4))
+    trained = Demapper("app", constellation=Constellation("custom", 4, points=points))
+    trained(y, 0.1)
+    assert len(engine.calls) == 1  # neither reached the engine
+
+    with torch.no_grad():  # no gradient to the points needed: the engine again
+        trained(y, 0.1)
+    assert len(engine.calls) == 2

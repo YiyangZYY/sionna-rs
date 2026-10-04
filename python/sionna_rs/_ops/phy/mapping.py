@@ -76,6 +76,18 @@ torch.library.register_autograd("sionna_rs::demap", _backward,
                                 setup_context=_setup_context)
 
 
+def runs(y: Tensor, points: Tensor) -> bool:
+    """Whether the engine runs `demap` for these inputs: on CPU up to 16 bits
+    per symbol; on a GPU only in a build with the kernels, in single
+    precision, and for 2, 4, 6 or 8 bits (the kernels handle bits in pairs).
+    The engine checks the same again and refuses the rest."""
+    k = _num_bits(points)
+    if y.device.type == "cpu":
+        return 1 <= k <= 16
+    return (y.device.type == "cuda" and _native.HAS_CUDA and y.dtype == torch.complex64
+            and k in (2, 4, 6, 8))
+
+
 def demap(y: Tensor, no: Tensor, points: Tensor, maxlog: bool) -> Tensor:
     """LLRs in Sionna's shapes: `y` `[..., n]` complex, `no` broadcastable to
     `y`, `points` `[2**k]` complex; returns `[..., n * k]` real."""
