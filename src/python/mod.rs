@@ -60,6 +60,9 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "cuda")]
     submodule(m, "kernel_cache", kernel_cache::register)?;
     submodule(m, "phy", |phy| {
-        submodule(phy, "mapping", crate::phy::mapping::python::register)
+        submodule(phy, "mapping", crate::phy::mapping::python::register)?;
+        submodule(phy, "fec", |fec| {
+            submodule(fec, "ldpc", crate::phy::fec::ldpc::python::register)
+        })
     })
 }

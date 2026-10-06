@@ -131,3 +131,44 @@ def test_5g_on_a_gpu():
     gpu_out = LDPC5GDecoder(LDPC5GEncoder(500, 1000, num_bits_per_symbol=4, device="cuda"),
                             hard_out=False, num_iter=10, device="cuda")(llr.cuda())
     assert rel(gpu_out, cpu.numpy()) < 1e-4
+
+
+# ---------------------------------------------------------------------------
+# The Rust engine against the PyTorch path
+
+def _pytorch(**kwargs):
+    """Forces the PyTorch path: a callback that changes nothing."""
+    return {"c2v_callbacks": [lambda m, it: m]} | kwargs
+
+
+@pytest.mark.parametrize("cn", ["boxplus-phi", "boxplus", "minsum", "offset-minsum"])
+@pytest.mark.parametrize("llr_max", [20.0, None])
+def test_engine_and_pytorch_agree(cn, llr_max):
+    options = {"cn_update": cn, "hard_out": False, "num_iter": 6, "llr_max": llr_max,
+               "return_state": True}
+    x, state = bp(**options)(LLR)
+    x_pt, state_pt = bp(**_pytorch(**options))(LLR)
+    assert rel(x, x_pt.numpy()) < 1e-12
+    assert rel(state, state_pt.numpy()) < 1e-12
+    resumed = bp(**options)(LLR, num_iter=2, msg_v2c=state)
+    resumed_pt = bp(**_pytorch(**options))(LLR, num_iter=2, msg_v2c=state)
+    assert rel(resumed[0], resumed_pt[0].numpy()) < 1e-12
+
+
+@pytest.mark.parametrize("cn", ["boxplus-phi", "minsum"])
+def test_engine_and_pytorch_agree_on_5g(cn):
+    enc = LDPC5GEncoder(1000, 1500, num_bits_per_symbol=4)
+    u = torch.randint(0, 2, (6, 1000), dtype=torch.float64)
+    llr = 2 * (2 * enc(u) - 1) + 2 * torch.randn(6, 1500, dtype=torch.float64)
+    options = {"cn_update": cn, "hard_out": False, "num_iter": 10, "return_infobits": False}
+    a = LDPC5GDecoder(enc, **options)(llr)
+    b = LDPC5GDecoder(enc, **_pytorch(**options))(llr)
+    assert rel(a, b.numpy()) < 1e-9  # rounding grows over the iterations
+
+
+def test_engine_in_single_precision_computes_in_double():
+    # The engine widens float32 to float64, so its result is the double one,
+    # rounded; PyTorch's float32 path drifts further from it.
+    x32 = bp(hard_out=False, num_iter=6)(LLR.float())
+    x64 = bp(hard_out=False, num_iter=6)(LLR.float().double())
+    assert torch.equal(x32, x64.float())

@@ -2,7 +2,16 @@
 recovery.
 
 Follows `LDPCBPDecoder` and `LDPC5GDecoder` in Sionna 2.2.1's
-`sionna/phy/fec/ldpc/decoding.py`. Plain PyTorch, differentiable by autograd.
+`sionna/phy/fec/ldpc/decoding.py`.
+
+Two paths decode the same way:
+- the Rust engine (`sionna_rs._ops.phy.fec.ldpc`): flooding schedule, one of
+  the four check-node rules, the "sum" variable-node update, no callbacks, on
+  CPU, without gradients; the maths is in `src/phy/fec/ldpc/decode.rs`. It
+  computes in double precision whatever the input's;
+- plain PyTorch, Sionna's formulation, differentiable by autograd: for
+  everything else (gradients, callbacks, custom rules and schedules, the GPU
+  until it has a kernel).
 
 Messages live on the edges of the Tanner graph, one per one in the parity-check
 matrix, as `[batch, num_edges]`. The edges are numbered by variable node, then
@@ -20,8 +29,15 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from sionna_rs._ops.phy.fec import ldpc as engine
 from sionna_rs.phy.fec.ldpc.encoding import LDPC5GEncoder
-from sionna_rs.phy.fec.ldpc.node_updates import CN_UPDATES, VN_UPDATES
+from sionna_rs.phy.fec.ldpc.node_updates import (CN_UPDATES, VN_UPDATES, cn_update_minsum,
+                                                 cn_update_offset_minsum, cn_update_phi,
+                                                 cn_update_tanh, vn_update_sum)
+
+# The check-node rules the engine has, by Sionna name.
+ENGINE_RULES = {cn_update_phi: "boxplus-phi", cn_update_tanh: "boxplus",
+                cn_update_minsum: "minsum", cn_update_offset_minsum: "offset-minsum"}
 from sionna_rs.phy.fec.ldpc.sparse_rows import padded_rows
 
 
@@ -93,6 +109,7 @@ class LDPCBPDecoder(nn.Module):
 
         cn, vn, self.num_cns, self.num_vns = edges(pcm)
         self.num_edges = len(cn)
+        self.register_buffer("cn_of_edge", cn.to(device))
         self.register_buffer("vn_of_edge", vn.to(device))
         # Each node's edges as padded rows; padding points at an extra edge
         # whose message is always 0.
@@ -140,10 +157,25 @@ class LDPCBPDecoder(nn.Module):
         updated = F.pad(msg_c2v, (0, 1)).index_copy(1, index.flatten(), msg.flatten(1))
         return updated[:, :-1]
 
+    def _engine_runs(self, llr_ch: Tensor, msg_v2c: Tensor | None) -> bool:
+        """Whether the Rust engine can decode this call (see the module header)."""
+        if (self.cn_update not in ENGINE_RULES or self.vn_update is not vn_update_sum
+                or self.v2c_callbacks or self.c2v_callbacks or self.schedule is not None):
+            return False
+        needs_grad = torch.is_grad_enabled() and (
+            llr_ch.requires_grad or (msg_v2c is not None and msg_v2c.requires_grad))
+        return not needs_grad and engine.runs(llr_ch, msg_v2c)
+
     def decode(self, llr_ch: Tensor, num_iter: int | None = None,
                msg_v2c: Tensor | None = None) -> tuple[Tensor, Tensor]:
         """Decodes `[batch, n]` logits; returns the output and the state."""
         num_iter = self.num_iter if num_iter is None else num_iter
+        if self._engine_runs(llr_ch, msg_v2c):
+            x, state = engine.decode(llr_ch, msg_v2c, self.cn_of_edge, self.vn_of_edge,
+                                     self.num_cns, ENGINE_RULES[self.cn_update], num_iter,
+                                     self.llr_max)
+            # A bit is 1 where its LLR is <= 0, i.e. where its logit is >= 0.
+            return ((x >= 0).to(x.dtype) if self.hard_out else x), state
         if self.llr_max is not None:
             llr_ch = llr_ch.clamp(-self.llr_max, self.llr_max)
         llr = -llr_ch  # logits to LLRs
