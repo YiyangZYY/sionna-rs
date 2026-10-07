@@ -143,6 +143,7 @@ pub(crate) fn variants() -> Vec<Variant> {
                     ("no", rows(&[])),
                     ("points", vec![m, 2]),
                 ],
+                scalars: Vec::new(),
             });
             out.push(Variant {
                 ast: demap_grad::demap_grad_kernel::__module_ast_self,
@@ -157,6 +158,7 @@ pub(crate) fn variants() -> Vec<Variant> {
                     ("no", rows(&[])),
                     ("points", vec![m, 2]),
                 ],
+                scalars: Vec::new(),
             });
         }
     }

@@ -28,8 +28,12 @@ pub(crate) struct Variant {
     pub module: &'static str,
     pub function: &'static str,
     pub generics: Vec<String>,
-    /// Each parameter's name and shape, in the kernel's order.
+    /// Each tensor parameter's name and shape, in the kernel's order.
     pub params: Vec<(&'static str, Vec<usize>)>,
+    /// The raw-pointer and integer parameters. Their launch hint is how they
+    /// divide by powers of two (up to 16), so the callers keep every pointer
+    /// 16-byte aligned and every integer a multiple of 16.
+    pub scalars: Vec<&'static str>,
 }
 
 /// The row count [`fill`] describes tensors with. Any multiple of [`BLOCK`]
@@ -43,7 +47,9 @@ pub(crate) fn rows(rest: &[usize]) -> Vec<usize> {
 
 /// Every kernel the engine launches.
 fn variants() -> Vec<Variant> {
-    crate::phy::mapping::cuda::variants()
+    let mut out = crate::phy::mapping::cuda::variants();
+    out.extend(crate::phy::fec::ldpc::cuda::variants());
+    out
 }
 
 /// Uses the cubin cache in `dir`, or none when `dir` is `None`. Never evicts:
@@ -87,7 +93,7 @@ pub fn fill(target: &str) -> Result<Vec<String>> {
     use cutile::compile_api::KernelCompiler;
     use cutile::cutile_compiler::cuda_tile_runtime_utils as rt;
     use cutile::cutile_compiler::hints::CompileOptions;
-    use cutile::cutile_compiler::specialization::compute_spec;
+    use cutile::cutile_compiler::specialization::{DivHint, compute_spec};
     use cutile::cutile_compiler::tile_library::link_tile_libraries;
 
     let err = |e: &dyn std::fmt::Debug| Error::Cuda(format!("{e:?}"));
@@ -129,12 +135,18 @@ pub fn fill(target: &str) -> Result<Vec<String>> {
             .zip(&shapes)
             .map(|((p, _), (sh, st))| (*p, compute_spec(ptr, sh, st, 4)))
             .collect();
+        let scalars: Vec<(&str, DivHint)> = v
+            .scalars
+            .iter()
+            .map(|&p| (p, DivHint::from_value(16)))
+            .collect();
         let compiler = || {
             KernelCompiler::new(v.ast, v.module, v.function)
                 .target(target)
                 .generics(v.generics.clone())
                 .strides(&strides)
                 .spec_args(&specs)
+                .scalar_hints(&scalars)
         };
 
         let key = compiler().l2_cache_key().map_err(|e| err(&e))?;

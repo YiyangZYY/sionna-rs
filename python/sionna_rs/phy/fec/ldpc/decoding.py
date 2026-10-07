@@ -6,12 +6,13 @@ Follows `LDPCBPDecoder` and `LDPC5GDecoder` in Sionna 2.2.1's
 
 Two paths decode the same way:
 - the Rust engine (`sionna_rs._ops.phy.fec.ldpc`): flooding schedule, one of
-  the four check-node rules, the "sum" variable-node update, no callbacks, on
-  CPU, without gradients; the maths is in `src/phy/fec/ldpc/decode.rs`. It
-  computes in double precision whatever the input's;
+  the four check-node rules, the "sum" variable-node update, no callbacks,
+  without gradients; the maths is in `src/phy/fec/ldpc/decode.rs`. On CPU it
+  computes in double precision whatever the input's; on a GPU its kernels run
+  in single precision, for node degrees up to 64;
 - plain PyTorch, Sionna's formulation, differentiable by autograd: for
-  everything else (gradients, callbacks, custom rules and schedules, the GPU
-  until it has a kernel).
+  everything else (gradients, callbacks, custom rules and schedules, double
+  precision on a GPU, and codes whose nodes the kernels' tiles cannot hold).
 
 Messages live on the edges of the Tanner graph, one per one in the parity-check
 matrix, as `[batch, num_edges]`. The edges are numbered by variable node, then
@@ -123,6 +124,12 @@ class LDPCBPDecoder(nn.Module):
             self.register_buffer(f"{name}_mask", valid.float().to(device))
             self.register_buffer(f"{name}_position", position.to(device))
 
+        # The engine's own view of the graph: each node's edges, padded with -1.
+        cn_table, vn_table = engine.tables(cn, vn, self.num_cns, self.num_vns)
+        self.register_buffer("cn_table", cn_table.to(device))
+        self.register_buffer("vn_table", vn_table.to(device))
+        self.max_degree = max(cn_table.shape[1], vn_table.shape[1])
+
         if isinstance(cn_schedule, str):
             if cn_schedule != "flooding":
                 raise ValueError(f"cn_schedule must be 'flooding' or an array, got {cn_schedule!r}")
@@ -164,15 +171,15 @@ class LDPCBPDecoder(nn.Module):
             return False
         needs_grad = torch.is_grad_enabled() and (
             llr_ch.requires_grad or (msg_v2c is not None and msg_v2c.requires_grad))
-        return not needs_grad and engine.runs(llr_ch, msg_v2c)
+        return not needs_grad and engine.runs(llr_ch, msg_v2c, self.max_degree)
 
     def decode(self, llr_ch: Tensor, num_iter: int | None = None,
                msg_v2c: Tensor | None = None) -> tuple[Tensor, Tensor]:
         """Decodes `[batch, n]` logits; returns the output and the state."""
         num_iter = self.num_iter if num_iter is None else num_iter
         if self._engine_runs(llr_ch, msg_v2c):
-            x, state = engine.decode(llr_ch, msg_v2c, self.cn_of_edge, self.vn_of_edge,
-                                     self.num_cns, ENGINE_RULES[self.cn_update], num_iter,
+            x, state = engine.decode(llr_ch, msg_v2c, self.cn_table, self.vn_table,
+                                     self.num_edges, ENGINE_RULES[self.cn_update], num_iter,
                                      self.llr_max)
             # A bit is 1 where its LLR is <= 0, i.e. where its logit is >= 0.
             return ((x >= 0).to(x.dtype) if self.hard_out else x), state

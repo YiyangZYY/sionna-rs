@@ -172,3 +172,72 @@ def test_engine_in_single_precision_computes_in_double():
     x32 = bp(hard_out=False, num_iter=6)(LLR.float())
     x64 = bp(hard_out=False, num_iter=6)(LLR.float().double())
     assert torch.equal(x32, x64.float())
+
+
+# ---------------------------------------------------------------------------
+# The kernels against the reference version, and the operation contract
+
+@gpu
+@pytest.mark.parametrize("cn", ["boxplus-phi", "boxplus", "minsum", "offset-minsum"])
+@pytest.mark.parametrize("llr_max", [20.0, None])
+def test_gpu_matches_the_reference(cn, llr_max):
+    # The kernels run in float32 where the CPU engine widens to float64, so
+    # they agree to single precision, not bit for bit.
+    options = {"cn_update": cn, "hard_out": False, "num_iter": 8, "llr_max": llr_max,
+               "return_state": True}
+    llr = LLR.float()
+    x_ref, state_ref = bp(**options)(llr)
+    x, state = LDPCBPDecoder(PCM, device="cuda", **options)(llr.cuda())
+    assert rel(x, x_ref.numpy()) < 1e-4
+    assert rel(state, state_ref.numpy()) < 1e-4
+
+
+@gpu
+def test_gpu_resumes_from_a_state():
+    options = {"hard_out": False, "num_iter": 3, "return_state": True}
+    llr = LLR.float()
+    _, state = bp(**options)(llr)
+    x_ref, state_ref = bp(**options)(llr, num_iter=2, msg_v2c=state)
+    dec = LDPCBPDecoder(PCM, device="cuda", **options)
+    x, state_out = dec(llr.cuda(), num_iter=2, msg_v2c=state.cuda())
+    assert rel(x, x_ref.numpy()) < 1e-4
+    assert rel(state_out, state_ref.numpy()) < 1e-4
+
+
+@gpu
+@pytest.mark.parametrize("batch", [1, 7, 64, 100])
+def test_gpu_decodes_any_batch_size(batch):
+    # The kernels work in blocks of 64 codewords; the padding is dropped.
+    torch.manual_seed(batch)
+    llr = torch.randn(batch, PCM.shape[1])
+    x_ref = bp(hard_out=False, num_iter=5)(llr)
+    x = LDPCBPDecoder(PCM, hard_out=False, num_iter=5, device="cuda")(llr.cuda())
+    assert rel(x, x_ref.numpy()) < 1e-4
+
+
+@gpu
+def test_a_gpu_code_with_degrees_over_64_decodes_in_pytorch():
+    # A check node of degree 65 does not fit the kernels' tiles, so the GPU
+    # takes the PyTorch path and must still agree with the CPU.
+    pcm = torch.zeros(2, 70)
+    pcm[0, :65], pcm[1, 60:] = 1, 1
+    llr = torch.randn(4, 70)
+    options = {"hard_out": False, "num_iter": 4}
+    expected = LDPCBPDecoder(pcm, **options)(llr)
+    got = LDPCBPDecoder(pcm, device="cuda", **options)(llr.cuda())
+    assert rel(got, expected.numpy()) < 1e-4
+
+
+@gpu
+def test_cuda_graph_capture_and_replay():
+    dec = LDPCBPDecoder(PCM, hard_out=False, num_iter=4, device="cuda")
+    llr = torch.randn(64, PCM.shape[1], device="cuda")
+    dec(llr)  # load the kernels before capturing
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        x = dec(llr)
+    llr.copy_(torch.randn_like(llr))
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(x, dec(llr))

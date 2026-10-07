@@ -12,6 +12,9 @@ mod check_node;
 mod decode;
 pub mod ops;
 
+#[cfg(feature = "cuda")]
+pub(crate) mod cuda;
+
 #[cfg(feature = "python")]
 pub(crate) mod python;
 
