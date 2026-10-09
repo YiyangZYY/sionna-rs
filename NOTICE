@@ -19,3 +19,6 @@ Data files copied unchanged from Sionna, each with a README in its folder:
 
   python/sionna_rs/phy/fec/ldpc/data/5G_bg1.csv, 5G_bg2.csv
     (from sionna/phy/fec/ldpc/codes/, the 3GPP TS 38.212 base graphs)
+
+  python/sionna_rs/phy/fec/polar/data/polar_5G.csv
+    (from sionna/phy/fec/polar/codes/, the 3GPP TS 38.212 polar sequence)
