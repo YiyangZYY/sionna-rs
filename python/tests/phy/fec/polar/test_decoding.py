@@ -5,14 +5,18 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-from conftest import gpu
+from conftest import gpu, rel
+from torch import Tensor
 
+from sionna_rs._ops.phy.fec import polar as engine
 from sionna_rs.phy.fec.polar import (
     Polar5GDecoder,
     Polar5GEncoder,
     PolarBPDecoder,
+    PolarEncoder,
     PolarSCDecoder,
     PolarSCLDecoder,
+    generate_5g_ranking,
 )
 
 FIXTURE = np.load(Path(__file__).parents[5] / "fixtures" / "phy" / "fec" / "polar" / "decoders.npz")
@@ -82,3 +86,55 @@ def test_5g_decoders_on_gpu(dec_type):
     u_hat, status = dec(llr)
     assert torch.equal(u_hat, u)
     assert status.all()
+
+
+# ---------------------------------------------------------------------------
+# The Rust engine against the PyTorch path
+
+def _noisy(n: int, batch: int, snr: float, seed: int) -> Tensor:
+    """Logits of random codewords of the (n, n/2) 5G code, with noise."""
+    g = torch.Generator().manual_seed(seed)
+    frozen = generate_5g_ranking(n // 2, n)[0]
+    u = torch.zeros(batch, n, dtype=torch.float64)
+    u[:, np.setdiff1d(np.arange(n), frozen)] = torch.randint(0, 2, (batch, n // 2), generator=g).double()
+    x = PolarEncoder(frozen, n)(u[:, np.setdiff1d(np.arange(n), frozen)])
+    return frozen, snr * (2 * x - 1) + torch.randn(batch, n, generator=g, dtype=torch.float64)
+
+
+@pytest.mark.parametrize("n", [32, 256])
+def test_engine_and_pytorch_agree_on_sc(n, monkeypatch):
+    frozen, llr = _noisy(n, 200, 1.0, n)
+    got = PolarSCDecoder(frozen, n)(llr)
+    monkeypatch.setattr(engine, "runs", lambda llr: False)
+    assert torch.equal(got, PolarSCDecoder(frozen, n)(llr))
+
+
+@pytest.mark.parametrize("n,list_size", [(32, 1), (64, 4), (256, 8)])
+def test_engine_and_pytorch_agree_on_scl(n, list_size, monkeypatch):
+    frozen, llr = _noisy(n, 200, 1.0, n + list_size)
+    dec = PolarSCLDecoder(frozen, n, list_size=list_size, crc_degree="CRC11",
+                          return_crc_status=True)
+    u_hat, ok = dec(llr)
+    bits, pm = engine.decode_scl(llr, dec._frozen_mask, list_size, dec.llr_max)
+    monkeypatch.setattr(engine, "runs", lambda llr: False)
+    u_pt, ok_pt = dec(llr)
+    assert torch.equal(u_hat, u_pt) and torch.equal(ok, ok_pt)
+    # PyTorch keeps every path twice (the 2L candidates of the next split), so
+    # its sorted metrics come in equal pairs; the engine's are one of each.
+    _, pm_pt = dec._decode((-llr).clamp(-dec.llr_max, dec.llr_max))
+    assert rel(pm, pm_pt[:, ::2].numpy()) < 1e-12
+
+
+@pytest.mark.parametrize("n", [32, 256])
+def test_engine_and_pytorch_agree_on_bp(n, monkeypatch):
+    frozen, llr = _noisy(n, 100, 1.0, n)
+    dec = PolarBPDecoder(frozen, n, num_iter=12, hard_out=False)
+    got = dec(llr)
+    monkeypatch.setattr(engine, "runs", lambda llr: False)
+    assert rel(got, dec(llr).numpy()) < 1e-12
+
+
+def test_engine_in_single_precision_computes_in_double():
+    frozen, llr = _noisy(64, 50, 1.0, 3)
+    dec = PolarBPDecoder(frozen, 64, num_iter=8, hard_out=False)
+    assert torch.equal(dec(llr.float()), dec(llr.float().double()).float())

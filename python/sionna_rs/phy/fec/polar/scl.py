@@ -9,6 +9,10 @@ a flat instruction tape with precomputed workspace offsets:
 - `llr[B, 2L, n - 1]`: intermediate stage LLRs (`stage s` at offset `2^s - 1`);
 - `uhat[B, 2L, 2n - 4]`: intermediate re-encoded bits for stages `1..n_stages-1`;
 - `bits[B, 2L, n]`: stage-0 leaf bit decisions.
+
+On CPU the Rust engine (`src/phy/fec/polar/scl.rs`) decodes instead, in double
+precision; it keeps `L` paths rather than `2L` and returns them best first. The
+tape is the GPU path, until the engine has kernels.
 """
 
 import enum
@@ -19,6 +23,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn.functional import softplus
 
+from sionna_rs._ops.phy.fec import polar as engine
 from sionna_rs.phy.fec.crc import CRCDecoder, CRCEncoder
 from sionna_rs.phy.fec.polar.encoding import polar_transform
 from sionna_rs.phy.fec.polar.utils import is_pow2
@@ -129,6 +134,7 @@ class PolarSCLDecoder(nn.Module):
         frozen_ind = np.zeros(n, dtype=np.int8)
         frozen_ind[frozen] = 1
         self._tape, self._llr_size, self._uhat_size = _build_tape(frozen_ind, n)
+        self._frozen_mask = engine.frozen_mask(frozen, n)  # the engine's, on CPU
 
         self.register_buffer("_info_pos", torch.tensor(self.info_pos, dtype=torch.int64, device=device))
         pm_init = torch.full((2 * list_size,), float("inf"), dtype=torch.float64, device=device)
@@ -260,8 +266,13 @@ class PolarSCLDecoder(nn.Module):
         if llr_ch.shape[-1] != self.n:
             raise ValueError(f"last dimension must be n={self.n}, got {llr_ch.shape[-1]}")
         shape = llr_ch.shape
-        llr = (-llr_ch.reshape(-1, self.n)).clamp(-self.llr_max, self.llr_max)
-        bits, pm = self._decode(llr)
+        x = llr_ch.reshape(-1, self.n)
+        llr = (-x).clamp(-self.llr_max, self.llr_max)
+        if engine.runs(x):  # hard decisions: no gradient to keep
+            bits, pm = engine.decode_scl(x.detach(), self._frozen_mask, self.list_size,
+                                         self.llr_max)
+        else:
+            bits, pm = self._decode(llr)
         info_pos = self._info_pos.to(llr.device)
 
         crc_valid = None

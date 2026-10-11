@@ -5,6 +5,13 @@ Follows `PolarSCDecoder`, `PolarBPDecoder`, and `Polar5GDecoder` in Sionna
 2.2.1's `sionna/phy/fec/polar/decoding.py`; `PolarSCLDecoder` lives in `scl.py`
 and is re-exported here.
 
+Two paths decode the same way:
+- the Rust engine (`sionna_rs._ops.phy.fec.polar`), on CPU, without gradients;
+  the maths is in `src/phy/fec/polar/`. It computes in double precision
+  whatever the input's;
+- plain PyTorch, Sionna's formulation, differentiable by autograd where Sionna
+  is (BP with soft outputs): on a GPU, and for gradients.
+
 Inputs are channel logits `ln(Pr(1) / Pr(0))` (flipped internally to LLRs
 `ln(Pr(0) / Pr(1))`, matching Sionna and the rest of sionna-rs).
 """
@@ -15,6 +22,7 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
+from sionna_rs._ops.phy.fec import polar as engine
 from sionna_rs.phy.fec.crc import CRCDecoder
 from sionna_rs.phy.fec.polar.encoding import (
     Polar5GEncoder,
@@ -60,6 +68,7 @@ class PolarSCDecoder(nn.Module):
         frozen_ind = np.zeros(n, dtype=bool)
         frozen_ind[frozen] = True
         self._frozen_ind = frozen_ind
+        self._frozen_mask = engine.frozen_mask(frozen, n)  # the engine's, on CPU
         self.register_buffer("_info_pos", torch.tensor(self.info_pos, dtype=torch.int64, device=device))
 
     def _sc(self, llr: Tensor, off: int, length: int) -> tuple[Tensor, Tensor]:
@@ -80,9 +89,12 @@ class PolarSCDecoder(nn.Module):
     def forward(self, llr_ch: Tensor) -> Tensor:
         if llr_ch.shape[-1] != self.n:
             raise ValueError(f"last dimension must be n={self.n}, got {llr_ch.shape[-1]}")
-        llr = -llr_ch.reshape(-1, self.n)
-        u_n, _ = self._sc(llr, 0, self.n)
-        return u_n[:, self._info_pos.to(llr.device)].reshape(*llr_ch.shape[:-1], self.k)
+        x = llr_ch.reshape(-1, self.n)
+        if engine.runs(x):  # hard decisions: no gradient to keep
+            u_n = engine.decode_sc(x.detach(), self._frozen_mask, self.llr_max)
+        else:
+            u_n, _ = self._sc(-x, 0, self.n)
+        return u_n[:, self._info_pos.to(x.device)].reshape(*llr_ch.shape[:-1], self.k)
 
 
 class PolarBPDecoder(nn.Module):
@@ -118,6 +130,7 @@ class PolarBPDecoder(nn.Module):
         self.hard_out = hard_out
         self.llr_max = self.LLR_MAX
         self._n_stages = n.bit_length() - 1
+        self._frozen_mask = engine.frozen_mask(frozen, n)  # the engine's, on CPU
 
         self.register_buffer("_info_pos", torch.tensor(self.info_pos, dtype=torch.int64, device=device))
         self.register_buffer("_frozen_pos", torch.tensor(frozen, dtype=torch.int64, device=device))
@@ -138,7 +151,15 @@ class PolarBPDecoder(nn.Module):
     def forward(self, llr_ch: Tensor) -> Tensor:
         if llr_ch.shape[-1] != self.n:
             raise ValueError(f"last dimension must be n={self.n}, got {llr_ch.shape[-1]}")
-        llr = -llr_ch.reshape(-1, self.n)
+        x = llr_ch.reshape(-1, self.n)
+        needs_grad = not self.hard_out and torch.is_grad_enabled() and x.requires_grad
+        if engine.runs(x) and not needs_grad:
+            u_llr = engine.decode_bp(x.detach(), self._frozen_mask, self.num_iter,
+                                     self.llr_max)[:, self._info_pos.to(x.device)]
+            out = (u_llr >= 0).to(x.dtype) if self.hard_out else u_llr
+            return out.reshape(*llr_ch.shape[:-1], self.k)
+
+        llr = -x
         b, dev, dt = llr.shape[0], llr.device, llr.dtype
 
         msg_r_in = torch.zeros((b, self.n), dtype=dt, device=dev)
