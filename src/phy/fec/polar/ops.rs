@@ -28,143 +28,279 @@ pub struct DecodeShape {
 }
 
 impl DecodeShape {
-    fn check(self, device: Device) -> Result<Self> {
+    fn check(self) -> Result<Self> {
         if !self.n.is_power_of_two() || self.n < 2 {
             return Err(Error::Invalid(format!(
                 "the codeword length must be a power of two of at least 2, got {}",
                 self.n
             )));
         }
-        if device != Device::Cpu {
-            return Err(Error::Unsupported(
-                "polar decoding has no GPU kernels yet".into(),
-            ));
-        }
         Ok(self)
     }
+}
+
+fn check_cuda<T: Real>(shape: DecodeShape) -> Result<()> {
+    if !cfg!(feature = "cuda") {
+        return Err(Error::Unsupported(
+            "this build of sionna-rs has no CUDA kernels".into(),
+        ));
+    }
+    if T::NAME != "float32" {
+        return Err(Error::Unsupported(format!(
+            "the GPU polar decoder runs in float32 only, got {}",
+            T::NAME
+        )));
+    }
+    if shape.n < 16 {
+        return Err(Error::Unsupported(format!(
+            "the GPU polar decoder takes power-of-two lengths >= 16, got {}",
+            shape.n
+        )));
+    }
+    Ok(())
 }
 
 /// SC-decodes `shape.batch` codewords.
 ///
 /// # Safety
-/// Every pointer must be valid on `device` for the sizes in the module header,
-/// and `u_hat` must not overlap the inputs.
+/// Every pointer must be valid on `device` for the sizes in the module header
+/// (`work` is `4 * n * batch` floats on GPU, null on CPU), and `u_hat` must
+/// not overlap the inputs.
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn decode_sc<T: Real>(
     u_hat: *mut T,
     llr: *const T,
     frozen: *const u8,
+    work: *mut T,
     shape: DecodeShape,
     llr_max: f64,
     device: Device,
 ) -> Result<()> {
-    let DecodeShape { batch, n } = shape.check(device)?;
-    if batch == 0 {
-        return Ok(()); // PyTorch's empty tensors may have null pointers
-    }
-    // SAFETY: the caller guarantees these sizes on the CPU (`check`).
-    let (u_hat, llr, frozen) = unsafe {
-        (
-            std::slice::from_raw_parts_mut(u_hat, batch * n),
-            std::slice::from_raw_parts(llr, batch * n),
-            frozen_mask(frozen, n),
-        )
-    };
-    u_hat
-        .par_chunks_mut(n)
-        .zip(llr.par_chunks(n))
-        .for_each(|(out, llr)| {
-            let mut bits = vec![0; n];
-            sc::decode(&widen(llr), &frozen, llr_max, &mut bits);
-            for (dst, &b) in out.iter_mut().zip(&bits) {
-                *dst = T::from_f64(f64::from(b));
+    let DecodeShape { batch, n } = shape.check()?;
+    match device {
+        Device::Cpu => {
+            if batch == 0 {
+                return Ok(()); // PyTorch's empty tensors may have null pointers
             }
-        });
-    Ok(())
+            // SAFETY: the caller guarantees these sizes on the CPU.
+            let (u_hat, llr, frozen) = unsafe {
+                (
+                    std::slice::from_raw_parts_mut(u_hat, batch * n),
+                    std::slice::from_raw_parts(llr, batch * n),
+                    frozen_mask(frozen, n),
+                )
+            };
+            u_hat
+                .par_chunks_mut(n)
+                .zip(llr.par_chunks(n))
+                .for_each(|(out, llr)| {
+                    let mut bits = vec![0; n];
+                    sc::decode(&widen(llr), &frozen, llr_max, &mut bits);
+                    for (dst, &b) in out.iter_mut().zip(&bits) {
+                        *dst = T::from_f64(f64::from(b));
+                    }
+                });
+            Ok(())
+        }
+        Device::Cuda { index, stream } => {
+            check_cuda::<T>(shape)?;
+            if batch == 0 {
+                return Ok(());
+            }
+            if work.is_null() {
+                return Err(Error::Invalid(
+                    "the GPU SC decoder needs a work buffer".into(),
+                ));
+            }
+            #[cfg(feature = "cuda")]
+            {
+                use super::cuda::{Launch, decode_sc as launch};
+                // SAFETY: forwarded from the caller; `T` is `f32` (`check_cuda`).
+                unsafe {
+                    launch(
+                        u_hat as u64,
+                        llr as u64,
+                        frozen as u64,
+                        work as u64,
+                        Launch { rows: batch, n },
+                        llr_max as f32,
+                        index,
+                        stream,
+                    )
+                }
+            }
+            #[cfg(not(feature = "cuda"))]
+            unreachable!("check_cuda refuses every call without the cuda feature: {index} {stream}")
+        }
+    }
 }
 
 /// Fast-SCL-decodes `shape.batch` codewords into `list_size` candidates each.
 ///
 /// # Safety
-/// As for [`decode_sc`].
+/// As for [`decode_sc`] (`tape` is `[tape_len, 8]` `i32` and `work` is
+/// `(8 * list_size * n + n + 3 * list_size) * batch` floats on GPU; both null
+/// on CPU).
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn decode_scl<T: Real>(
     u_hat: *mut u8,
     pm: *mut T,
     llr: *const T,
     frozen: *const u8,
+    tape: *const i32,
+    tape_len: usize,
+    work: *mut T,
     shape: DecodeShape,
     list_size: usize,
     llr_max: f64,
     device: Device,
 ) -> Result<()> {
-    let DecodeShape { batch, n } = shape.check(device)?;
+    let DecodeShape { batch, n } = shape.check()?;
     if list_size == 0 {
         return Err(Error::Invalid(
             "the list must hold at least one path".into(),
         ));
     }
-    if batch == 0 {
-        return Ok(()); // PyTorch's empty tensors may have null pointers
-    }
-    // SAFETY: the caller guarantees these sizes on the CPU (`check`).
-    let (u_hat, pm, llr, frozen) = unsafe {
-        (
-            std::slice::from_raw_parts_mut(u_hat, batch * list_size * n),
-            std::slice::from_raw_parts_mut(pm, batch * list_size),
-            std::slice::from_raw_parts(llr, batch * n),
-            frozen_mask(frozen, n),
-        )
-    };
-    u_hat
-        .par_chunks_mut(list_size * n)
-        .zip(pm.par_chunks_mut(list_size))
-        .zip(llr.par_chunks(n))
-        .for_each(|((u_hat, pm), llr)| {
-            let mut metric = vec![0.0; list_size];
-            scl::decode(&widen(llr), &frozen, list_size, llr_max, u_hat, &mut metric);
-            for (dst, &m) in pm.iter_mut().zip(&metric) {
-                *dst = T::from_f64(m);
+    match device {
+        Device::Cpu => {
+            if batch == 0 {
+                return Ok(()); // PyTorch's empty tensors may have null pointers
             }
-        });
-    Ok(())
+            // SAFETY: the caller guarantees these sizes on the CPU.
+            let (u_hat, pm, llr, frozen) = unsafe {
+                (
+                    std::slice::from_raw_parts_mut(u_hat, batch * list_size * n),
+                    std::slice::from_raw_parts_mut(pm, batch * list_size),
+                    std::slice::from_raw_parts(llr, batch * n),
+                    frozen_mask(frozen, n),
+                )
+            };
+            u_hat
+                .par_chunks_mut(list_size * n)
+                .zip(pm.par_chunks_mut(list_size))
+                .zip(llr.par_chunks(n))
+                .for_each(|((u_hat, pm), llr)| {
+                    let mut metric = vec![0.0; list_size];
+                    scl::decode(&widen(llr), &frozen, list_size, llr_max, u_hat, &mut metric);
+                    for (dst, &m) in pm.iter_mut().zip(&metric) {
+                        *dst = T::from_f64(m);
+                    }
+                });
+            Ok(())
+        }
+        Device::Cuda { index, stream } => {
+            check_cuda::<T>(shape)?;
+            if batch == 0 {
+                return Ok(());
+            }
+            if tape.is_null() || work.is_null() {
+                return Err(Error::Invalid(
+                    "the GPU SCL decoder needs a tape and a work buffer".into(),
+                ));
+            }
+            #[cfg(feature = "cuda")]
+            {
+                use super::cuda::{Launch, decode_scl as launch};
+                // SAFETY: forwarded from the caller; `T` is `f32` (`check_cuda`).
+                unsafe {
+                    launch(
+                        u_hat as u64,
+                        pm as u64,
+                        llr as u64,
+                        tape as u64,
+                        tape_len,
+                        work as u64,
+                        Launch { rows: batch, n },
+                        list_size,
+                        llr_max as f32,
+                        index,
+                        stream,
+                    )
+                }
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                let _ = (tape, tape_len, work, index, stream);
+                unreachable!("check_cuda refuses every call without the cuda feature")
+            }
+        }
+    }
 }
 
 /// BP-decodes `shape.batch` codewords with `num_iter` iterations.
 ///
 /// # Safety
-/// As for [`decode_sc`].
+/// As for [`decode_sc`] (`work` is `(2 * log2(n) + 1) * n * batch` floats on
+/// GPU, null on CPU).
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn decode_bp<T: Real>(
     u_llr: *mut T,
     llr: *const T,
     frozen: *const u8,
+    work: *mut T,
     shape: DecodeShape,
     num_iter: usize,
     llr_max: f64,
     device: Device,
 ) -> Result<()> {
-    let DecodeShape { batch, n } = shape.check(device)?;
-    if batch == 0 {
-        return Ok(()); // PyTorch's empty tensors may have null pointers
-    }
-    // SAFETY: the caller guarantees these sizes on the CPU (`check`).
-    let (u_llr, llr, frozen) = unsafe {
-        (
-            std::slice::from_raw_parts_mut(u_llr, batch * n),
-            std::slice::from_raw_parts(llr, batch * n),
-            frozen_mask(frozen, n),
-        )
-    };
-    u_llr
-        .par_chunks_mut(n)
-        .zip(llr.par_chunks(n))
-        .for_each(|(out, llr)| {
-            let mut x = vec![0.0; n];
-            bp::decode(&widen(llr), &frozen, num_iter, llr_max, &mut x);
-            for (dst, &v) in out.iter_mut().zip(&x) {
-                *dst = T::from_f64(v);
+    let DecodeShape { batch, n } = shape.check()?;
+    match device {
+        Device::Cpu => {
+            if batch == 0 {
+                return Ok(()); // PyTorch's empty tensors may have null pointers
             }
-        });
-    Ok(())
+            // SAFETY: the caller guarantees these sizes on the CPU.
+            let (u_llr, llr, frozen) = unsafe {
+                (
+                    std::slice::from_raw_parts_mut(u_llr, batch * n),
+                    std::slice::from_raw_parts(llr, batch * n),
+                    frozen_mask(frozen, n),
+                )
+            };
+            u_llr
+                .par_chunks_mut(n)
+                .zip(llr.par_chunks(n))
+                .for_each(|(out, llr)| {
+                    let mut x = vec![0.0; n];
+                    bp::decode(&widen(llr), &frozen, num_iter, llr_max, &mut x);
+                    for (dst, &v) in out.iter_mut().zip(&x) {
+                        *dst = T::from_f64(v);
+                    }
+                });
+            Ok(())
+        }
+        Device::Cuda { index, stream } => {
+            check_cuda::<T>(shape)?;
+            if batch == 0 {
+                return Ok(());
+            }
+            if work.is_null() {
+                return Err(Error::Invalid(
+                    "the GPU BP decoder needs a work buffer".into(),
+                ));
+            }
+            #[cfg(feature = "cuda")]
+            {
+                use super::cuda::{Launch, decode_bp as launch};
+                // SAFETY: forwarded from the caller; `T` is `f32` (`check_cuda`).
+                unsafe {
+                    launch(
+                        u_llr as u64,
+                        llr as u64,
+                        frozen as u64,
+                        work as u64,
+                        Launch { rows: batch, n },
+                        num_iter,
+                        llr_max as f32,
+                        index,
+                        stream,
+                    )
+                }
+            }
+            #[cfg(not(feature = "cuda"))]
+            unreachable!("check_cuda refuses every call without the cuda feature: {index} {stream}")
+        }
+    }
 }
 
 /// The frozen mask from its `[n]` bytes.
@@ -220,6 +356,7 @@ mod tests {
                 u.as_mut_ptr(),
                 llr.as_ptr(),
                 mask().as_ptr(),
+                std::ptr::null_mut(),
                 shape(2),
                 30.0,
                 Device::Cpu,
@@ -241,6 +378,9 @@ mod tests {
                 pm.as_mut_ptr(),
                 llr.as_ptr(),
                 mask().as_ptr(),
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
                 shape(2),
                 4,
                 30.0,
@@ -260,6 +400,7 @@ mod tests {
                 x.as_mut_ptr(),
                 llr.as_ptr(),
                 mask().as_ptr(),
+                std::ptr::null_mut(),
                 shape(2),
                 4,
                 19.3,
@@ -284,6 +425,7 @@ mod tests {
                 x32.as_mut_ptr(),
                 llr32.as_ptr(),
                 mask().as_ptr(),
+                std::ptr::null_mut(),
                 shape(2),
                 4,
                 19.3,
@@ -294,6 +436,7 @@ mod tests {
                 x64.as_mut_ptr(),
                 wide.as_ptr(),
                 mask().as_ptr(),
+                std::ptr::null_mut(),
                 shape(2),
                 4,
                 19.3,
@@ -313,6 +456,7 @@ mod tests {
                 u.as_mut_ptr(),
                 [].as_ptr(),
                 mask().as_ptr(),
+                std::ptr::null_mut(),
                 shape(0),
                 30.0,
                 Device::Cpu,
@@ -330,6 +474,7 @@ mod tests {
                 u.as_mut_ptr(),
                 llr.as_ptr(),
                 mask().as_ptr(),
+                std::ptr::null_mut(),
                 DecodeShape { batch: 1, n: 12 },
                 30.0,
                 Device::Cpu,
@@ -346,6 +491,7 @@ mod tests {
                 u.as_mut_ptr(),
                 llr.as_ptr(),
                 mask().as_ptr(),
+                std::ptr::null_mut(),
                 shape(0),
                 1,
                 19.3,
@@ -361,6 +507,9 @@ mod tests {
                 pm.as_mut_ptr(),
                 llr.as_ptr(),
                 mask().as_ptr(),
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
                 shape(1),
                 0,
                 30.0,

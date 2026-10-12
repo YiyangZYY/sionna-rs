@@ -134,7 +134,13 @@ class PolarSCLDecoder(nn.Module):
         frozen_ind = np.zeros(n, dtype=np.int8)
         frozen_ind[frozen] = 1
         self._tape, self._llr_size, self._uhat_size = _build_tape(frozen_ind, n)
-        self._frozen_mask = engine.frozen_mask(frozen, n)  # the engine's, on CPU
+        self.register_buffer("_frozen_mask", engine.frozen_mask(frozen, n).to(device))
+        # Flat `[tape_len, 8]` int32 tape padded to a multiple of 16 rows with -1 (NOP) for GPU.
+        padded_len = -(-max(len(self._tape), 1) // 16) * 16
+        tape_rows = [[int(e.op), e.stage, e.off, e.length, e.slot_a, e.slot_b, e.slot_c, 0]
+                     for e in self._tape]
+        tape_rows.extend([[-1, 0, 0, 0, 0, 0, 0, 0]] * (padded_len - len(tape_rows)))
+        self.register_buffer("_tape_t", torch.tensor(tape_rows, dtype=torch.int32, device=device))
 
         self.register_buffer("_info_pos", torch.tensor(self.info_pos, dtype=torch.int64, device=device))
         pm_init = torch.full((2 * list_size,), float("inf"), dtype=torch.float64, device=device)
@@ -268,9 +274,13 @@ class PolarSCLDecoder(nn.Module):
         shape = llr_ch.shape
         x = llr_ch.reshape(-1, self.n)
         llr = (-x).clamp(-self.llr_max, self.llr_max)
-        if engine.runs(x):  # hard decisions: no gradient to keep
-            bits, pm = engine.decode_scl(x.detach(), self._frozen_mask, self.list_size,
-                                         self.llr_max)
+        use_engine = engine.runs(x) and (
+            x.device.type == "cpu" or self.list_size <= engine.MAX_CUDA_LIST_SIZE
+        )
+        if use_engine:  # hard decisions: no gradient to keep
+            bits, pm = engine.decode_scl(x.detach(), self._frozen_mask.to(x.device),
+                                         self.list_size, self.llr_max,
+                                         tape=self._tape_t.to(x.device))
         else:
             bits, pm = self._decode(llr)
         info_pos = self._info_pos.to(llr.device)

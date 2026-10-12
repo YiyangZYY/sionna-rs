@@ -22,8 +22,8 @@ class Recorder:
 
     def __getattr__(self, name):
         def call(*args):
-            # The operation, then everything after the pointers.
-            pointers = {"decode_sc": 3, "decode_scl": 4, "decode_bp": 3}[name]
+            # The operation, then everything after the pointers (and tape_len/work).
+            pointers = {"decode_sc": 4, "decode_scl": 7, "decode_bp": 4}[name]
             self.calls.append((name, *args[pointers:]))
             getattr(self.engine, name)(*args)
         return call
@@ -104,8 +104,23 @@ def test_bad_inputs_are_refused():
 
 
 @gpu
-def test_a_gpu_decodes_in_pytorch(engine):
+def test_a_gpu_reaches_the_engine_with_padded_batch(engine):
     llr = torch.randn(4, 16, device="cuda")
-    PolarSCLDecoder(FROZEN, 16, device="cuda")(llr)
+    PolarSCDecoder(FROZEN, 16, device="cuda")(llr)
+    PolarSCLDecoder(FROZEN, 16, list_size=4, device="cuda")(llr)
+    PolarBPDecoder(FROZEN, 16, num_iter=5, device="cuda")(llr)
+    stream = torch.cuda.current_stream().cuda_stream
+    assert engine.calls == [
+        ("decode_sc", 64, 16, 30.0, "float32", "cuda", 0, stream),
+        ("decode_scl", 64, 16, 4, 30.0, "float32", "cuda", 0, stream),
+        ("decode_bp", 64, 16, 5, 19.3, "float32", "cuda", 0, stream),
+    ]
+
+
+@gpu
+def test_double_precision_and_large_list_on_gpu_decode_in_pytorch(engine):
+    llr = torch.randn(4, 16, device="cuda")
+    PolarSCDecoder(FROZEN, 16, device="cuda")(llr.double())
+    PolarSCLDecoder(FROZEN, 16, list_size=64, device="cuda")(llr)
     assert engine.calls == []
 

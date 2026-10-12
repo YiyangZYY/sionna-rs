@@ -138,3 +138,73 @@ def test_engine_in_single_precision_computes_in_double():
     frozen, llr = _noisy(64, 50, 1.0, 3)
     dec = PolarBPDecoder(frozen, 64, num_iter=8, hard_out=False)
     assert torch.equal(dec(llr.float()), dec(llr.float().double()).float())
+
+
+# ---------------------------------------------------------------------------
+# GPU kernels against the CPU reference, and the operation contract
+
+@gpu
+def test_gpu_sc_matches_reference():
+    u_ref = PolarSCDecoder(FROZEN, 64)(LLR.float())
+    u_gpu = PolarSCDecoder(FROZEN, 64, device="cuda")(LLR.float().cuda())
+    assert torch.equal(u_gpu.cpu(), u_ref)
+
+
+@gpu
+@pytest.mark.parametrize("list_size", [1, 4, 8])
+def test_gpu_scl_matches_reference(list_size):
+    u_ref = PolarSCLDecoder(FROZEN, 64, list_size=list_size)(LLR.float())
+    u_gpu = PolarSCLDecoder(FROZEN, 64, list_size=list_size, device="cuda")(LLR.float().cuda())
+    assert torch.equal(u_gpu.cpu(), u_ref)
+
+
+@gpu
+def test_gpu_scl_with_crc_matches_reference():
+    llr = torch.from_numpy(FIXTURE["scl_crc/llr"]).float()
+    u_ref, ok_ref = PolarSCLDecoder(FROZEN, 64, list_size=8, crc_degree="CRC11", return_crc_status=True)(llr)
+    u_gpu, ok_gpu = PolarSCLDecoder(FROZEN, 64, list_size=8, crc_degree="CRC11", return_crc_status=True, device="cuda")(llr.cuda())
+    assert torch.equal(u_gpu.cpu(), u_ref)
+    assert torch.equal(ok_gpu.cpu(), ok_ref)
+
+
+@gpu
+def test_gpu_bp_matches_reference():
+    soft_ref = PolarBPDecoder(FROZEN, 64, num_iter=10, hard_out=False)(LLR.float())
+    soft_gpu = PolarBPDecoder(FROZEN, 64, num_iter=10, hard_out=False, device="cuda")(LLR.float().cuda())
+    assert torch.allclose(soft_gpu.cpu(), soft_ref, rtol=1e-4, atol=1e-4)
+
+
+@gpu
+@pytest.mark.parametrize("batch", [1, 7, 64, 100])
+def test_gpu_decodes_any_batch_size(batch):
+    torch.manual_seed(batch)
+    llr = torch.randn(batch, 64)
+    assert torch.equal(
+        PolarSCDecoder(FROZEN, 64, device="cuda")(llr.cuda()).cpu(),
+        PolarSCDecoder(FROZEN, 64)(llr),
+    )
+    assert torch.equal(
+        PolarSCLDecoder(FROZEN, 64, list_size=4, device="cuda")(llr.cuda()).cpu(),
+        PolarSCLDecoder(FROZEN, 64, list_size=4)(llr),
+    )
+
+
+@gpu
+@pytest.mark.parametrize("kind", ["SC", "SCL", "BP"])
+def test_polar_cuda_graph_capture_and_replay(kind):
+    if kind == "SC":
+        dec = PolarSCDecoder(FROZEN, 64, device="cuda")
+    elif kind == "SCL":
+        dec = PolarSCLDecoder(FROZEN, 64, list_size=4, device="cuda")
+    else:
+        dec = PolarBPDecoder(FROZEN, 64, num_iter=6, hard_out=False, device="cuda")
+    llr = torch.randn(64, 64, device="cuda")
+    dec(llr)  # warm up kernel cache before capturing
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = dec(llr)
+    llr.copy_(torch.randn_like(llr))
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, dec(llr))

@@ -68,7 +68,7 @@ class PolarSCDecoder(nn.Module):
         frozen_ind = np.zeros(n, dtype=bool)
         frozen_ind[frozen] = True
         self._frozen_ind = frozen_ind
-        self._frozen_mask = engine.frozen_mask(frozen, n)  # the engine's, on CPU
+        self.register_buffer("_frozen_mask", engine.frozen_mask(frozen, n).to(device))
         self.register_buffer("_info_pos", torch.tensor(self.info_pos, dtype=torch.int64, device=device))
 
     def _sc(self, llr: Tensor, off: int, length: int) -> tuple[Tensor, Tensor]:
@@ -91,7 +91,7 @@ class PolarSCDecoder(nn.Module):
             raise ValueError(f"last dimension must be n={self.n}, got {llr_ch.shape[-1]}")
         x = llr_ch.reshape(-1, self.n)
         if engine.runs(x):  # hard decisions: no gradient to keep
-            u_n = engine.decode_sc(x.detach(), self._frozen_mask, self.llr_max)
+            u_n = engine.decode_sc(x.detach(), self._frozen_mask.to(x.device), self.llr_max)
         else:
             u_n, _ = self._sc(-x, 0, self.n)
         return u_n[:, self._info_pos.to(x.device)].reshape(*llr_ch.shape[:-1], self.k)
@@ -130,7 +130,7 @@ class PolarBPDecoder(nn.Module):
         self.hard_out = hard_out
         self.llr_max = self.LLR_MAX
         self._n_stages = n.bit_length() - 1
-        self._frozen_mask = engine.frozen_mask(frozen, n)  # the engine's, on CPU
+        self.register_buffer("_frozen_mask", engine.frozen_mask(frozen, n).to(device))
 
         self.register_buffer("_info_pos", torch.tensor(self.info_pos, dtype=torch.int64, device=device))
         self.register_buffer("_frozen_pos", torch.tensor(frozen, dtype=torch.int64, device=device))
@@ -154,7 +154,7 @@ class PolarBPDecoder(nn.Module):
         x = llr_ch.reshape(-1, self.n)
         needs_grad = not self.hard_out and torch.is_grad_enabled() and x.requires_grad
         if engine.runs(x) and not needs_grad:
-            u_llr = engine.decode_bp(x.detach(), self._frozen_mask, self.num_iter,
+            u_llr = engine.decode_bp(x.detach(), self._frozen_mask.to(x.device), self.num_iter,
                                      self.llr_max)[:, self._info_pos.to(x.device)]
             out = (u_llr >= 0).to(x.dtype) if self.hard_out else u_llr
             return out.reshape(*llr_ch.shape[:-1], self.k)

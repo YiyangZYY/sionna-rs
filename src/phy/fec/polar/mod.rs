@@ -15,5 +15,8 @@ pub mod ops;
 pub mod sc;
 pub mod scl;
 
+#[cfg(feature = "cuda")]
+pub(crate) mod cuda;
+
 #[cfg(feature = "python")]
 pub(crate) mod python;

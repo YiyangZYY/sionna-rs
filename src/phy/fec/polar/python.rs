@@ -29,15 +29,16 @@ fn by_dtype(
     result.map_err(py_err)
 }
 
-/// SC-decodes a batch into `u_hat`.
+/// SC-decodes a batch into `u_hat`; `work` is 0 on CPU.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (u_hat, llr, frozen, batch, n, llr_max, dtype, device_type, device_index, stream))]
+#[pyo3(signature = (u_hat, llr, frozen, work, batch, n, llr_max, dtype, device_type, device_index, stream))]
 fn decode_sc(
     py: Python<'_>,
     u_hat: usize,
     llr: usize,
     frozen: usize,
+    work: usize,
     batch: usize,
     n: usize,
     llr_max: f64,
@@ -48,7 +49,7 @@ fn decode_sc(
 ) -> PyResult<()> {
     let device = device(device_type, device_index, stream)?;
     let shape = DecodeShape { batch, n };
-    fn run<T: Real>(p: [usize; 3], shape: DecodeShape, llr_max: f64, device: Device) -> Result<()> {
+    fn run<T: Real>(p: [usize; 4], shape: DecodeShape, llr_max: f64, device: Device) -> Result<()> {
         // SAFETY: `sionna_rs._ops.phy.fec.polar` passes live, contiguous tensors
         // of these sizes, dtype and device, and keeps them alive for the call.
         unsafe {
@@ -56,13 +57,14 @@ fn decode_sc(
                 p[0] as *mut T,
                 p[1] as *const T,
                 p[2] as *const u8,
+                p[3] as *mut T,
                 shape,
                 llr_max,
                 device,
             )
         }
     }
-    let p = [u_hat, llr, frozen];
+    let p = [u_hat, llr, frozen, work];
     by_dtype(
         py,
         dtype,
@@ -71,17 +73,21 @@ fn decode_sc(
     )
 }
 
-/// Fast-SCL-decodes a batch into `u_hat` (`uint8`) and `pm`.
+/// Fast-SCL-decodes a batch into `u_hat` (`uint8`) and `pm`; `tape` and `work`
+/// are 0 on CPU.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (u_hat, pm, llr, frozen, batch, n, list_size, llr_max, dtype, device_type,
-                    device_index, stream))]
+#[pyo3(signature = (u_hat, pm, llr, frozen, tape, tape_len, work, batch, n, list_size, llr_max,
+                    dtype, device_type, device_index, stream))]
 fn decode_scl(
     py: Python<'_>,
     u_hat: usize,
     pm: usize,
     llr: usize,
     frozen: usize,
+    tape: usize,
+    tape_len: usize,
+    work: usize,
     batch: usize,
     n: usize,
     list_size: usize,
@@ -94,7 +100,8 @@ fn decode_scl(
     let device = device(device_type, device_index, stream)?;
     let shape = DecodeShape { batch, n };
     fn run<T: Real>(
-        p: [usize; 4],
+        p: [usize; 6],
+        tape_len: usize,
         shape: DecodeShape,
         list_size: usize,
         llr_max: f64,
@@ -107,6 +114,9 @@ fn decode_scl(
                 p[1] as *mut T,
                 p[2] as *const T,
                 p[3] as *const u8,
+                p[4] as *const i32,
+                tape_len,
+                p[5] as *mut T,
                 shape,
                 list_size,
                 llr_max,
@@ -114,25 +124,26 @@ fn decode_scl(
             )
         }
     }
-    let p = [u_hat, pm, llr, frozen];
+    let p = [u_hat, pm, llr, frozen, tape, work];
     by_dtype(
         py,
         dtype,
-        || run::<f32>(p, shape, list_size, llr_max, device),
-        || run::<f64>(p, shape, list_size, llr_max, device),
+        || run::<f32>(p, tape_len, shape, list_size, llr_max, device),
+        || run::<f64>(p, tape_len, shape, list_size, llr_max, device),
     )
 }
 
-/// BP-decodes a batch into `u_llr`.
+/// BP-decodes a batch into `u_llr`; `work` is 0 on CPU.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (u_llr, llr, frozen, batch, n, num_iter, llr_max, dtype, device_type,
+#[pyo3(signature = (u_llr, llr, frozen, work, batch, n, num_iter, llr_max, dtype, device_type,
                     device_index, stream))]
 fn decode_bp(
     py: Python<'_>,
     u_llr: usize,
     llr: usize,
     frozen: usize,
+    work: usize,
     batch: usize,
     n: usize,
     num_iter: usize,
@@ -145,7 +156,7 @@ fn decode_bp(
     let device = device(device_type, device_index, stream)?;
     let shape = DecodeShape { batch, n };
     fn run<T: Real>(
-        p: [usize; 3],
+        p: [usize; 4],
         shape: DecodeShape,
         num_iter: usize,
         llr_max: f64,
@@ -157,6 +168,7 @@ fn decode_bp(
                 p[0] as *mut T,
                 p[1] as *const T,
                 p[2] as *const u8,
+                p[3] as *mut T,
                 shape,
                 num_iter,
                 llr_max,
@@ -164,7 +176,7 @@ fn decode_bp(
             )
         }
     }
-    let p = [u_llr, llr, frozen];
+    let p = [u_llr, llr, frozen, work];
     by_dtype(
         py,
         dtype,
