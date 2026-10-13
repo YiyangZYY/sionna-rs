@@ -65,5 +65,12 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
             submodule(fec, "ldpc", crate::phy::fec::ldpc::python::register)?;
             submodule(fec, "polar", crate::phy::fec::polar::python::register)
         })
+    })?;
+    submodule(m, "links", |links| {
+        submodule(
+            links,
+            "coded_qam",
+            crate::links::coded_qam::python::register,
+        )
     })
 }

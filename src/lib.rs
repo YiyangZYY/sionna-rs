@@ -15,8 +15,10 @@
 
 mod device;
 mod error;
+pub mod philox;
 mod real;
 
+pub mod links;
 pub mod phy;
 
 #[cfg(feature = "cuda")]
