@@ -1,8 +1,12 @@
-"""Fused coded-QAM link over AWGN (kind c).
+"""Fused coded-QAM link over AWGN or Rayleigh fading (kind c).
 
 Combines a 5G FEC encoder (`LDPC5GEncoder` or `Polar5GEncoder`, or uncoded),
-the fused `map -> Philox AWGN -> demap` engine kernel, and the matching Rust/CUDA
-FEC decoder into one Monte Carlo simulation link.
+the fused `map -> Philox channel -> demap` engine kernel, and the matching
+Rust/CUDA FEC decoder into one Monte Carlo simulation link.
+
+Over Rayleigh, every symbol gets its own i.i.d. `CN(0, 1)` gain (fast fading,
+as Sionna's `FlatFadingChannel` with one antenna gives), and the receiver knows
+it. `Eb/N0` is the average over the fading, since `E[|h|^2] = 1`.
 """
 
 import torch
@@ -21,7 +25,7 @@ def ebno_db_to_no(ebno_db: float, num_bits_per_symbol: int, coderate: float = 1.
 
 
 class CodedQAMLink(nn.Module):
-    """End-to-end coded-QAM over AWGN link for BER/BLER Monte Carlo runs.
+    """End-to-end coded-QAM link for BER/BLER Monte Carlo runs.
 
     :param k: information bits per codeword.
     :param n: coded bits per codeword (must be a multiple of `num_bits_per_symbol`).
@@ -32,12 +36,14 @@ class CodedQAMLink(nn.Module):
     :param polar_dec_type: `"SC"`, `"SCL"`, or `"BP"` when `fec="polar"`.
     :param list_size: list size when `fec="polar"` and `polar_dec_type="SCL"`.
     :param cn_update: LDPC check-node rule (`"boxplus-phi"`, `"minsum"`, ...).
+    :param channel: `"awgn"` or `"rayleigh"`.
     """
 
     def __init__(self, k: int, n: int, num_bits_per_symbol: int = 4,
                  fec: str | None = "ldpc", demapping_method: str = "app",
                  num_iter: int = 20, polar_dec_type: str = "SCL", list_size: int = 8,
-                 cn_update: str = "boxplus-phi", device: torch.device | str | None = None):
+                 cn_update: str = "boxplus-phi", channel: str = "awgn",
+                 device: torch.device | str | None = None):
         super().__init__()
         if n % num_bits_per_symbol != 0:
             raise ValueError(f"n={n} must be divisible by num_bits_per_symbol={num_bits_per_symbol}")
@@ -47,6 +53,9 @@ class CodedQAMLink(nn.Module):
         self.coderate = 1.0 if fec is None else self.k / self.n
         self.fec = fec
         self.demapping_method = demapping_method
+        if channel not in fused_channel.CHANNELS:
+            raise ValueError(f"channel must be one of {fused_channel.CHANNELS}, got {channel!r}")
+        self.channel = channel
         self.device = torch.device("cpu" if device is None else device)
 
         const = Constellation("qam", self.num_bits_per_symbol, device=self.device)
@@ -78,8 +87,9 @@ class CodedQAMLink(nn.Module):
         c = u if self.encoder is None else self.encoder(u)
         no = ebno_db_to_no(ebno_db, self.num_bits_per_symbol, self.coderate)
         c_syms = c.reshape(batch_size * self.num_symbols, self.num_bits_per_symbol)
-        llr = fused_channel.map_awgn_demap(
+        llr = fused_channel.map_channel_demap(
             c_syms, self._points, no, seed=seed, offset=offset, method=self.demapping_method,
+            channel=self.channel,
         ).reshape(batch_size, self.n)
         u_hat = (llr >= 0).to(u.dtype) if self.decoder is None else self.decoder(llr)
         return u, u_hat

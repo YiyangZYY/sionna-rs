@@ -1,5 +1,6 @@
 """Tests for `links/coded_qam`: Philox CPU/GPU parity, CUDA-graph capture,
-analytical uncoded QPSK BER, and 5G LDPC / Polar coded-QAM links."""
+analytical uncoded QPSK BER over AWGN and Rayleigh, and 5G LDPC / Polar
+coded-QAM links against Sionna."""
 
 import math
 
@@ -16,32 +17,57 @@ from sionna_rs.phy.mapping import Constellation
 @gpu
 @pytest.mark.parametrize("num_bits", [2, 4, 6, 8])
 @pytest.mark.parametrize("method", ["app", "maxlog"])
-def test_gpu_matches_cpu_philox_channel_and_demapper(num_bits, method):
+@pytest.mark.parametrize("channel", ["awgn", "rayleigh"])
+def test_gpu_matches_cpu_philox_channel_and_demapper(num_bits, method, channel):
     torch.manual_seed(num_bits)
     const = Constellation("qam", num_bits)
     pts = torch.view_as_real(const.points).contiguous()
     bits = torch.randint(0, 2, (100, num_bits), dtype=torch.uint8)
-    llr_cpu = fused_channel.map_awgn_demap(bits, pts, no=0.35, seed=12345, offset=77, method=method)
-    llr_gpu = fused_channel.map_awgn_demap(bits.cuda(), pts.cuda(), no=0.35, seed=12345, offset=77,
-                                           method=method)
+    kw = dict(no=0.35, seed=12345, offset=77, method=method, channel=channel)
+    llr_cpu = fused_channel.map_channel_demap(bits, pts, **kw)
+    llr_gpu = fused_channel.map_channel_demap(bits.cuda(), pts.cuda(), **kw)
     assert torch.allclose(llr_gpu.cpu(), llr_cpu, rtol=1e-4, atol=1e-4)
 
 
 @gpu
-def test_coded_qam_channel_cuda_graph_capture_and_replay():
+@pytest.mark.parametrize("channel", ["awgn", "rayleigh"])
+def test_coded_qam_channel_cuda_graph_capture_and_replay(channel):
     const = Constellation("qam", 4, device="cuda")
     pts = torch.view_as_real(const.points).contiguous()
     bits = torch.randint(0, 2, (64, 4), dtype=torch.uint8, device="cuda")
-    fused_channel.map_awgn_demap(bits, pts, no=0.25, seed=9, offset=0, method="app")
+    kw = dict(no=0.25, seed=9, offset=0, method="app", channel=channel)
+    fused_channel.map_channel_demap(bits, pts, **kw)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        out = fused_channel.map_awgn_demap(bits, pts, no=0.25, seed=9, offset=0, method="app")
+        out = fused_channel.map_channel_demap(bits, pts, **kw)
     bits.copy_(torch.randint(0, 2, (64, 4), dtype=torch.uint8, device="cuda"))
     graph.replay()
     torch.cuda.synchronize()
-    expected = fused_channel.map_awgn_demap(bits, pts, no=0.25, seed=9, offset=0, method="app")
+    expected = fused_channel.map_channel_demap(bits, pts, **kw)
     assert torch.equal(out, expected)
+
+
+def test_rayleigh_fading_matches_its_closed_form_and_differs_from_awgn():
+    # Uncoded BPSK-like QPSK over Rayleigh with perfect CSI has bit error rate
+    # (1 - sqrt(g / (1 + g))) / 2 at Eb/N0 = g (Proakis 14.3).
+    ebno_db = 6.0
+    link = CodedQAMLink(k=400, n=400, num_bits_per_symbol=2, fec=None, channel="rayleigh")
+    ber, _ = simulate_ber(link, [ebno_db], batch_size=250, max_mc_iter=10, seed=4)
+    g = 10.0 ** (ebno_db / 10.0)
+    expected = 0.5 * (1.0 - math.sqrt(g / (1.0 + g)))  # 0.0367 with 10^6 bits: SE 2e-4
+    assert abs(float(ber[0]) - expected) < 0.002
+    awgn = CodedQAMLink(k=400, n=400, num_bits_per_symbol=2, fec=None)
+    assert float(simulate_ber(awgn, [ebno_db], 250, 10, seed=4)[0][0]) < expected / 5
+
+
+def test_an_unknown_channel_is_refused():
+    with pytest.raises(ValueError, match="channel"):
+        CodedQAMLink(k=100, n=200, channel="rician")
+    bits = torch.zeros(4, 2, dtype=torch.uint8)
+    pts = torch.view_as_real(Constellation("qam", 2).points).contiguous()
+    with pytest.raises(ValueError, match="channel"):
+        fused_channel.map_channel_demap(bits, pts, no=0.1, channel="rician")
 
 
 def test_uncoded_qpsk_ber_matches_analytical_erfc():
@@ -81,8 +107,10 @@ def test_awgn_variance_and_ebno_conversion():
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=gpu)])
-def test_coded_qam_bler_matches_sionna(device):
-    ref = load("links/coded_qam/bler.npz")
+@pytest.mark.parametrize("channel,fixture", [("awgn", "bler.npz"),
+                                             ("rayleigh", "bler_rayleigh.npz")])
+def test_coded_qam_bler_matches_sionna(device, channel, fixture):
+    ref = load(f"links/coded_qam/{fixture}")
     ebno_db = [float(x) for x in ref["ebno_db"]]
     n_ref = int(ref["num_blocks"])
     batch_size, max_mc_iter = 128, 8
@@ -96,6 +124,7 @@ def test_coded_qam_bler_matches_sionna(device):
         num_iter=int(ref["num_iter"]),
         cn_update="boxplus-phi",
         demapping_method="app",
+        channel=channel,
         device=device,
     )
     _, bler = simulate_ber(
@@ -107,6 +136,6 @@ def test_coded_qam_bler_matches_sionna(device):
         var = max(pooled * (1.0 - pooled), 1.0 / n_test)
         se = math.sqrt(var * (1.0 / n_test + 1.0 / n_ref))
         assert abs(p_rs - p_ref) <= 4.0 * se, (
-            f"BLER mismatch at {snr:.1f} dB on {device}: "
+            f"BLER mismatch over {channel} at {snr:.1f} dB on {device}: "
             f"sionna-rs={p_rs:.4f}, Sionna={p_ref:.4f}, 4*SE={4.0 * se:.4f}"
         )

@@ -1,5 +1,5 @@
-"""Fused QAM map -> Philox AWGN -> demap as a PyTorch custom operation,
-`sionna_rs::coded_qam_awgn_demap`.
+"""Fused QAM map -> Philox channel (AWGN or Rayleigh fading) -> demap as a
+PyTorch custom operation, `sionna_rs::coded_qam_channel`.
 
 Registered with `torch.library.custom_op` so it works with `torch.compile` and
 CUDA-graph capture. On GPU, symbol counts are padded to a multiple of
@@ -16,6 +16,7 @@ from sionna_rs._ops.launch import aligned, padded, raw
 
 _coded_qam = _native.links.coded_qam
 GPU_BITS = (2, 4, 6, 8)
+CHANNELS = ("awgn", "rayleigh")
 
 
 def _rng_words(seed: int, offset: int, device: torch.device) -> Tensor:
@@ -31,9 +32,9 @@ def _rng_words(seed: int, offset: int, device: torch.device) -> Tensor:
     return out.to(torch.uint32)
 
 
-@torch.library.custom_op("sionna_rs::coded_qam_awgn_demap", mutates_args=())
-def _map_awgn_demap(bits: Tensor, points: Tensor, no: float, seed: int, offset: int,
-                    method: str) -> Tensor:
+@torch.library.custom_op("sionna_rs::coded_qam_channel", mutates_args=())
+def _map_channel_demap(bits: Tensor, points: Tensor, no: float, seed: int, offset: int,
+                       method: str, channel: str) -> Tensor:
     num_symbols, num_bits = bits.shape
     if num_symbols == 0:
         return points.new_empty(0, num_bits)
@@ -47,16 +48,16 @@ def _map_awgn_demap(bits: Tensor, points: Tensor, no: float, seed: int, offset: 
         rng_ptr = rng.data_ptr()
     else:
         rng_ptr = 0
-    _coded_qam.map_awgn_demap(
+    _coded_qam.map_channel_demap(
         llr.data_ptr(), bits_p.data_ptr(), pts.data_ptr(), rng_ptr,
         padded_syms, num_bits, float(no), int(seed) & 0xFFFF_FFFF_FFFF_FFFF,
-        int(offset) & 0xFFFF_FFFF_FFFF_FFFF, method, *raw(llr),
+        int(offset) & 0xFFFF_FFFF_FFFF_FFFF, method, channel, *raw(llr),
     )
     return llr[:num_symbols]
 
 
-@_map_awgn_demap.register_fake
-def _(bits, points, no, seed, offset, method):
+@_map_channel_demap.register_fake
+def _(bits, points, no, seed, offset, method, channel):
     return points.new_empty(bits.shape[0], bits.shape[1])
 
 
@@ -68,16 +69,22 @@ def runs(points: Tensor, num_bits: int) -> bool:
             and points.dtype == torch.float32 and num_bits in GPU_BITS)
 
 
-def map_awgn_demap(bits: Tensor, points: Tensor, no: float, seed: int = 0,
-                   offset: int = 0, method: str = "app") -> Tensor:
+def map_channel_demap(bits: Tensor, points: Tensor, no: float, seed: int = 0,
+                      offset: int = 0, method: str = "app", channel: str = "awgn") -> Tensor:
     """Maps `[..., num_bits]` binary bits through QAM `points` (`[2^K, 2]` real
-    pairs), adds Philox AWGN of variance `no`, and returns `[..., num_bits]`
-    demapped logits."""
+    pairs), passes them through `channel` with Philox AWGN of variance `no`, and
+    returns `[..., num_bits]` demapped logits.
+
+    `channel` is "awgn" (`y = x + n`) or "rayleigh" (`y = h x + n`, an i.i.d.
+    `CN(0, 1)` gain `h` per symbol that the demapper knows). Symbol `s` draws
+    its noise and gain from Philox at counter `offset + s`."""
+    if channel not in CHANNELS:
+        raise ValueError(f"channel must be one of {CHANNELS}, got {channel!r}")
     if points.dim() != 2 or points.shape[1] != 2:
         raise ValueError("points must have shape [2^num_bits, 2]")
     num_bits = bits.shape[-1]
     if points.shape[0] != (1 << num_bits):
         raise ValueError(f"expected {1 << num_bits} constellation points, got {points.shape[0]}")
-    out = _map_awgn_demap(bits.reshape(-1, num_bits), points, float(no), int(seed), int(offset),
-                          method)
+    out = _map_channel_demap(bits.reshape(-1, num_bits), points, float(no), int(seed),
+                             int(offset), method, channel)
     return out.reshape(bits.shape)

@@ -1,4 +1,4 @@
-//! Fused QAM map -> Philox-4x32-10 AWGN -> demap as one cutile-rs kernel.
+//! Fused QAM map -> Philox-4x32-10 channel -> demap as one cutile-rs kernel.
 //!
 //! The maths and its readable version are in `../channel.rs` and
 //! `src/philox.rs`, which this kernel is tested against.
@@ -6,9 +6,11 @@
 //! Each kernel block handles `BLOCK` symbols in parallel:
 //! 1. Reads `K` bits per symbol and gathers the constellation point `(x_re, x_im)`;
 //! 2. Runs Philox-4x32-10 + Box-Muller in registers from `rng = [seed_lo,
-//!    seed_hi, off_lo, off_hi]` to produce complex AWGN `n ~ CN(0, 1)`;
-//! 3. Forms `y = x + sigma * n` in registers (no intermediate symbol/noise DRAM);
-//! 4. Demaps `y` against all `M = 2^K` constellation points (`app` or `maxlog`)
+//!    seed_hi, off_lo, off_hi]` to produce complex AWGN `n ~ CN(0, 1)` (output
+//!    words 0 and 1) and, over Rayleigh, the gain `h ~ CN(0, 1)` (words 2, 3);
+//! 3. Forms `y = h x + sigma * n` in registers (`h = 1` over AWGN; no
+//!    intermediate symbol/noise DRAM);
+//! 4. Demaps `y` against all `M = 2^K` faded points `h p` (`app` or `maxlog`)
 //!    and writes the `K` bit logits directly to `llr`.
 
 #[cutile::module]
@@ -108,13 +110,15 @@ pub mod channel_kernel {
         };
     }
 
-    /// Maps `BLOCK` symbols of `K` bits, adds Philox AWGN, and writes `K` LLRs per symbol.
+    /// Maps `BLOCK` symbols of `K` bits, passes them through the Philox
+    /// channel (AWGN, or Rayleigh if `RAYLEIGH == 1`), and writes `K` LLRs per symbol.
     #[cutile::entry()]
-    pub unsafe fn map_awgn_demap<
+    pub unsafe fn map_channel_demap<
         const BLOCK: i32,
         const K: i32,
         const M: i32,
         const MAXLOG: i32,
+        const RAYLEIGH: i32,
     >(
         llr: *mut f32,
         bits: *const u8,
@@ -198,6 +202,19 @@ pub mod channel_kernel {
         let n_re: Tile<f32, { [BLOCK] }> = rad * cos(theta);
         let n_im: Tile<f32, { [BLOCK] }> = rad * sin(theta);
 
+        // The Rayleigh gain h ~ CN(0, 1), Box-Muller on the other two words.
+        let c2_24: Tile<u32, { [BLOCK] }> = shri(c2, sh8);
+        let c3_24: Tile<u32, { [BLOCK] }> = shri(c3, sh8);
+        let f2: Tile<f32, { [BLOCK] }> = convert_tile(c2_24);
+        let f3: Tile<f32, { [BLOCK] }> = convert_tile(c3_24);
+        let u2: Tile<f32, { [BLOCK] }> = (f2 + half) * inv24;
+        let u3: Tile<f32, { [BLOCK] }> = (f3 + half) * inv24;
+        let rad_h: Tile<f32, { [BLOCK] }> =
+            sqrt(zero_sym - log(u2), rounding::NearestEven, ftz::Disabled);
+        let theta_h: Tile<f32, { [BLOCK] }> = tau * u3;
+        let h_re: Tile<f32, { [BLOCK] }> = rad_h * cos(theta_h);
+        let h_im: Tile<f32, { [BLOCK] }> = rad_h * sin(theta_h);
+
         // 2. Map K bits per symbol to constellation index `sym_idx` (MSB first).
         let k_tile: Tile<i32, { [BLOCK] }> = K.broadcast(per_sym);
         let two_i: Tile<i32, { [BLOCK] }> = constant(2i32, per_sym);
@@ -215,10 +232,20 @@ pub mod channel_kernel {
         let x_im: Tile<f32, { [BLOCK] }> =
             unsafe { gather_f32::<BLOCK>(points, sym_idx * two_i + one_i) };
 
-        // 3. Add AWGN in registers: y = x + sigma * n.
+        // 3. Fade and add AWGN in registers: y = h x + sigma * n.
+        let hx_re: Tile<f32, { [BLOCK] }> = if RAYLEIGH == 1i32 {
+            h_re * x_re - h_im * x_im
+        } else {
+            x_re
+        };
+        let hx_im: Tile<f32, { [BLOCK] }> = if RAYLEIGH == 1i32 {
+            h_re * x_im + h_im * x_re
+        } else {
+            x_im
+        };
         let sig_tile: Tile<f32, { [BLOCK] }> = sigma.broadcast(per_sym);
-        let y_re: Tile<f32, { [BLOCK] }> = x_re + sig_tile * n_re;
-        let y_im: Tile<f32, { [BLOCK] }> = x_im + sig_tile * n_im;
+        let y_re: Tile<f32, { [BLOCK] }> = hx_re + sig_tile * n_re;
+        let y_im: Tile<f32, { [BLOCK] }> = hx_im + sig_tile * n_im;
 
         // 4. Load constellation points [M] (real and imag) and demap.
         let p_shape: Shape<{ [M] }> = shape![M];
@@ -261,13 +288,28 @@ pub mod channel_kernel {
             p_re_l.0.reshape(shape![1, M]).broadcast(per_point);
         let p_im_2d: Tile<f32, { [BLOCK, M] }> =
             p_im_l.0.reshape(shape![1, M]).broadcast(per_point);
+        // The faded points h p each symbol's receiver compares y with.
+        let h_re_2d: Tile<f32, { [BLOCK, M] }> =
+            h_re.reshape(shape![BLOCK, 1]).broadcast(per_point);
+        let h_im_2d: Tile<f32, { [BLOCK, M] }> =
+            h_im.reshape(shape![BLOCK, 1]).broadcast(per_point);
+        let q_re_2d: Tile<f32, { [BLOCK, M] }> = if RAYLEIGH == 1i32 {
+            h_re_2d * p_re_2d - h_im_2d * p_im_2d
+        } else {
+            p_re_2d
+        };
+        let q_im_2d: Tile<f32, { [BLOCK, M] }> = if RAYLEIGH == 1i32 {
+            h_re_2d * p_im_2d + h_im_2d * p_re_2d
+        } else {
+            p_im_2d
+        };
 
         let zero_p: Tile<f32, { [BLOCK, M] }> = constant(0.0f32, per_point);
         let huge: Tile<f32, { [BLOCK, M] }> = constant(1.0e30f32, per_point);
         let neg_inf: Tile<f32, { [BLOCK, M] }> = zero_p - huge;
         let no_2d: Tile<f32, { [BLOCK, M] }> = no.broadcast(per_point);
-        let d_re: Tile<f32, { [BLOCK, M] }> = y_re_2d - p_re_2d;
-        let d_im: Tile<f32, { [BLOCK, M] }> = y_im_2d - p_im_2d;
+        let d_re: Tile<f32, { [BLOCK, M] }> = y_re_2d - q_re_2d;
+        let d_im: Tile<f32, { [BLOCK, M] }> = y_im_2d - q_im_2d;
         let z: Tile<f32, { [BLOCK, M] }> = zero_p - (d_re * d_re + d_im * d_im) / no_2d;
 
         let point_idx: Tile<i32, { [BLOCK, M] }> = p_idx.reshape(shape![1, M]).broadcast(per_point);
