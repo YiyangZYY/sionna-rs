@@ -14,12 +14,30 @@ from sionna_rs.phy.channel.ofdm_channel import OFDMChannel
 from sionna_rs.phy.channel.rayleigh_block_fading import RayleighBlockFading
 from sionna_rs.phy.channel.spatial_correlation import KroneckerModel, PerColumnModel
 from sionna_rs.phy.channel.time_channel import TimeChannel
+from sionna_rs.phy.channel.topology import (
+    drop_uts_in_sector,
+    gen_single_sector_topology,
+    gen_single_sector_topology_interferers,
+    generate_uts_topology,
+    random_ut_properties,
+    relocate_uts,
+    set_3gpp_scenario_parameters,
+)
 from sionna_rs.phy.channel.utils import (
     cir_to_ofdm_channel,
     cir_to_time_channel,
+    deg_2_rad,
+    exp_corr_mat,
+    ofdm_to_delay_doppler_channel,
+    ofdm_to_time_channel,
+    one_ring_corr_mat,
+    rad_2_deg,
     subcarrier_frequencies,
     time_frequency_vector,
     time_lag_discrete_time_channel,
+    time_to_doppler_channel,
+    time_to_ofdm_channel,
+    wrap_angle_0_360,
 )
 
 __all__ = [
@@ -38,7 +56,23 @@ __all__ = [
     "TimeChannel",
     "cir_to_ofdm_channel",
     "cir_to_time_channel",
+    "deg_2_rad",
+    "drop_uts_in_sector",
+    "exp_corr_mat",
+    "gen_single_sector_topology",
+    "gen_single_sector_topology_interferers",
+    "generate_uts_topology",
+    "ofdm_to_delay_doppler_channel",
+    "ofdm_to_time_channel",
+    "one_ring_corr_mat",
+    "rad_2_deg",
+    "random_ut_properties",
+    "relocate_uts",
+    "set_3gpp_scenario_parameters",
     "subcarrier_frequencies",
     "time_frequency_vector",
     "time_lag_discrete_time_channel",
+    "time_to_doppler_channel",
+    "time_to_ofdm_channel",
+    "wrap_angle_0_360",
 ]
