@@ -22,3 +22,6 @@ Data files copied unchanged from Sionna, each with a README in its folder:
 
   python/sionna_rs/phy/fec/polar/data/polar_5G.csv
     (from sionna/phy/fec/polar/codes/, the 3GPP TS 38.212 polar sequence)
+
+  python/sionna_rs/phy/channel/tr38901/data/{v19_2,v16_1,ts_38_101_4_v19_2_2}/TDL-*.json
+    (from sionna/phy/channel/tr38901/models/, the 3GPP TR 38.901 / TS 38.101-4 TDL profiles)

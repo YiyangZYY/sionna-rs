@@ -13,6 +13,7 @@ from sionna_rs.phy.channel.generate_time_channel import GenerateTimeChannel
 from sionna_rs.phy.channel.ofdm_channel import OFDMChannel
 from sionna_rs.phy.channel.rayleigh_block_fading import RayleighBlockFading
 from sionna_rs.phy.channel.spatial_correlation import KroneckerModel, PerColumnModel
+from sionna_rs.phy.channel import tr38901
 from sionna_rs.phy.channel.time_channel import TimeChannel
 from sionna_rs.phy.channel.topology import (
     drop_uts_in_sector,
@@ -74,5 +75,6 @@ __all__ = [
     "time_lag_discrete_time_channel",
     "time_to_doppler_channel",
     "time_to_ofdm_channel",
+    "tr38901",
     "wrap_angle_0_360",
 ]
