@@ -71,6 +71,11 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
             links,
             "coded_qam",
             crate::links::coded_qam::python::register,
+        )?;
+        submodule(
+            links,
+            "coded_ofdm",
+            crate::links::coded_ofdm::python::register,
         )
     })
 }
