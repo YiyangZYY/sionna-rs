@@ -1,4 +1,4 @@
-"""OFDM resource grid, pilot patterns, modulation, channel estimation and equalization.
+"""OFDM resource grid, pilot patterns, modulation, channel estimation, equalization and detection.
 
 Mirrors `sionna.phy.ofdm`.
 """
@@ -12,6 +12,16 @@ from sionna_rs.phy.ofdm.channel_estimation import (
     NearestNeighborInterpolator,
 )
 from sionna_rs.phy.ofdm.demodulator import OFDMDemodulator
+from sionna_rs.phy.ofdm.detection import (
+    EPDetector,
+    KBestDetector,
+    LinearDetector,
+    MMSEPICDetector,
+    MaximumLikelihoodDetector,
+    MaximumLikelihoodDetectorWithPrior,
+    OFDMDetector,
+    OFDMDetectorWithPrior,
+)
 from sionna_rs.phy.ofdm.equalization import (
     LMMSEEqualizer,
     MFEqualizer,
@@ -35,14 +45,22 @@ __all__ = [
     "BaseChannelEstimator",
     "BaseChannelInterpolator",
     "BasePilotChannelEstimator",
+    "EPDetector",
     "EmptyPilotPattern",
+    "KBestDetector",
     "KroneckerPilotPattern",
     "LMMSEEqualizer",
     "LSChannelEstimator",
+    "LinearDetector",
     "LinearInterpolator",
     "MFEqualizer",
+    "MMSEPICDetector",
+    "MaximumLikelihoodDetector",
+    "MaximumLikelihoodDetectorWithPrior",
     "NearestNeighborInterpolator",
     "OFDMDemodulator",
+    "OFDMDetector",
+    "OFDMDetectorWithPrior",
     "OFDMEqualizer",
     "OFDMModulator",
     "PilotPattern",

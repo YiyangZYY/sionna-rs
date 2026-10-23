@@ -1,11 +1,10 @@
-"""MIMO utility functions: complex-to-real transforms and channel whitening.
+"""MIMO utility functions: complex-to-real transforms, whitening, and list-to-LLR.
 
-Follows `complex2real_*`, `real2complex_*`, and `whiten_channel` in Sionna 2.2.1's
-`sionna/phy/mimo/utils.py` (kind a, plain PyTorch).
+Follows `sionna/phy/mimo/utils.py` in Sionna 2.2.1 (kind a, plain PyTorch).
 """
 
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 
 __all__ = [
     "complex2real_vector",
@@ -17,6 +16,8 @@ __all__ = [
     "complex2real_channel",
     "real2complex_channel",
     "whiten_channel",
+    "List2LLR",
+    "List2LLRSimple",
 ]
 
 
@@ -79,3 +80,70 @@ def whiten_channel(
         sw = torch.eye(m, dtype=s.dtype, device=s.device).expand(*s.shape[:-2], m, m)
         return yw, hw, sw
     return yw, hw
+
+
+class List2LLR(nn.Module):
+    """Abstract base class for converting a list of candidate MIMO paths to LLRs."""
+
+    def forward(
+        self,
+        y: Tensor,
+        r: Tensor,
+        dists: Tensor,
+        path_inds: Tensor,
+        path_syms: Tensor,
+    ) -> Tensor:
+        raise NotImplementedError
+
+
+class List2LLRSimple(List2LLR):
+    """Max-log LLR computation from a list of candidate MIMO solutions.
+
+    For each bit `(k, i)`:
+    `LLR(k, i) = clip(min_{j: b_{k,i}=0} d_j - min_{j: b_{k,i}=1} d_j, ±llr_clip_val)`.
+    """
+
+    def __init__(
+        self,
+        num_bits_per_symbol: int,
+        llr_clip_val: float = 20.0,
+        device=None,
+    ) -> None:
+        super().__init__()
+        self._num_bits = int(num_bits_per_symbol)
+        self._llr_clip_val = float(llr_clip_val)
+        shifts = torch.arange(self._num_bits - 1, -1, -1, dtype=torch.int64, device=device)
+        self.register_buffer("_shifts", shifts, persistent=False)
+
+    @property
+    def llr_clip_val(self) -> float:
+        return self._llr_clip_val
+
+    @llr_clip_val.setter
+    def llr_clip_val(self, value: float) -> None:
+        self._llr_clip_val = float(value)
+
+    def forward(
+        self,
+        y: Tensor,
+        r: Tensor,
+        dists: Tensor,
+        path_inds: Tensor,
+        path_syms: Tensor,
+    ) -> Tensor:
+        if not y.is_complex():
+            dists = dists * 0.5
+
+        shifts = self._shifts.to(path_inds.device)
+        # bits: [..., num_paths, num_streams, num_bits_per_symbol]
+        b1 = ((path_inds.to(torch.int64).unsqueeze(-1) >> shifts) & 1) == 1
+        b0 = ~b1
+
+        # Broadcast dists [..., num_paths] -> [..., num_paths, 1, 1]
+        d = dists.unsqueeze(-1).unsqueeze(-1)
+        d0 = torch.where(b0, d, float("inf"))
+        d1 = torch.where(b1, d, float("inf"))
+
+        l0 = d0.min(dim=-3).values
+        l1 = d1.min(dim=-3).values
+        return (l0 - l1).clamp(-self._llr_clip_val, self._llr_clip_val)

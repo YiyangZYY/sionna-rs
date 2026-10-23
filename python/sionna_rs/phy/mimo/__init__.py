@@ -1,5 +1,12 @@
-"""MIMO stream management, equalization and utilities, mirroring `sionna.phy.mimo`."""
+"""MIMO stream management, equalization, detection and utilities, mirroring `sionna.phy.mimo`."""
 
+from sionna_rs.phy.mimo.detection import (
+    EPDetector,
+    KBestDetector,
+    LinearDetector,
+    MMSEPICDetector,
+    MaximumLikelihoodDetector,
+)
 from sionna_rs.phy.mimo.equalization import (
     lmmse_equalizer,
     lmmse_matrix,
@@ -8,6 +15,8 @@ from sionna_rs.phy.mimo.equalization import (
 )
 from sionna_rs.phy.mimo.stream_management import StreamManagement
 from sionna_rs.phy.mimo.utils import (
+    List2LLR,
+    List2LLRSimple,
     complex2real_channel,
     complex2real_covariance,
     complex2real_matrix,
@@ -20,6 +29,13 @@ from sionna_rs.phy.mimo.utils import (
 )
 
 __all__ = [
+    "EPDetector",
+    "KBestDetector",
+    "LinearDetector",
+    "List2LLR",
+    "List2LLRSimple",
+    "MMSEPICDetector",
+    "MaximumLikelihoodDetector",
     "StreamManagement",
     "complex2real_channel",
     "complex2real_covariance",
