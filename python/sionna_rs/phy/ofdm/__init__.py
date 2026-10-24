@@ -1,4 +1,5 @@
-"""OFDM resource grid, pilot patterns, modulation, channel estimation, equalization and detection.
+"""OFDM resource grid, pilot patterns, modulation, channel estimation,
+equalization, detection, and precoding.
 
 Mirrors `sionna.phy.ofdm`.
 """
@@ -7,9 +8,12 @@ from sionna_rs.phy.ofdm.channel_estimation import (
     BaseChannelEstimator,
     BaseChannelInterpolator,
     BasePilotChannelEstimator,
+    LMMSEChannelEstimator,
     LinearInterpolator,
     LSChannelEstimator,
     NearestNeighborInterpolator,
+    tdl_freq_cov_mat,
+    tdl_time_cov_mat,
 )
 from sionna_rs.phy.ofdm.demodulator import OFDMDemodulator
 from sionna_rs.phy.ofdm.detection import (
@@ -34,6 +38,13 @@ from sionna_rs.phy.ofdm.pilot_pattern import (
     KroneckerPilotPattern,
     PilotPattern,
 )
+from sionna_rs.phy.ofdm.precoding import (
+    CBFPrecodedChannel,
+    EyePrecodedChannel,
+    PrecodedChannel,
+    RZFPrecodedChannel,
+    RZFPrecoder,
+)
 from sionna_rs.phy.ofdm.resource_grid import (
     RemoveNulledSubcarriers,
     ResourceGrid,
@@ -45,10 +56,13 @@ __all__ = [
     "BaseChannelEstimator",
     "BaseChannelInterpolator",
     "BasePilotChannelEstimator",
+    "CBFPrecodedChannel",
     "EPDetector",
     "EmptyPilotPattern",
+    "EyePrecodedChannel",
     "KBestDetector",
     "KroneckerPilotPattern",
+    "LMMSEChannelEstimator",
     "LMMSEEqualizer",
     "LSChannelEstimator",
     "LinearDetector",
@@ -64,9 +78,14 @@ __all__ = [
     "OFDMEqualizer",
     "OFDMModulator",
     "PilotPattern",
+    "PrecodedChannel",
+    "RZFPrecodedChannel",
+    "RZFPrecoder",
     "RemoveNulledSubcarriers",
     "ResourceGrid",
     "ResourceGridDemapper",
     "ResourceGridMapper",
     "ZFEqualizer",
+    "tdl_freq_cov_mat",
+    "tdl_time_cov_mat",
 ]

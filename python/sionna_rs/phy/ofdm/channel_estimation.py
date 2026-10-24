@@ -1,17 +1,19 @@
-"""OFDM channel estimation: LS estimator with nearest-neighbor and linear interpolation.
+"""OFDM channel estimation: LS and LMMSE estimators with nearest-neighbor,
+linear, and separable 1D LMMSE interpolation, plus TDL covariance helpers.
 
-Follows `BaseChannelEstimator`, `BasePilotChannelEstimator`, `LSChannelEstimator`,
-`BaseChannelInterpolator`, `NearestNeighborInterpolator`, and `LinearInterpolator`
-in Sionna 2.2.1's `sionna/phy/ofdm/channel_estimation.py` (kind a, plain PyTorch).
+Follows `sionna/phy/ofdm/channel_estimation.py` in Sionna 2.2.1 (kind a, plain PyTorch).
 """
 
 from abc import ABC, abstractmethod
+import itertools
+import math
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from sionna_rs.phy.channel.tr38901.tdl import SPEED_OF_LIGHT, _load_tdl_json
 from sionna_rs.phy.ofdm.pilot_pattern import PilotPattern
 from sionna_rs.phy.ofdm.resource_grid import RemoveNulledSubcarriers, ResourceGrid
 
@@ -19,9 +21,12 @@ __all__ = [
     "BaseChannelEstimator",
     "BasePilotChannelEstimator",
     "LSChannelEstimator",
+    "LMMSEChannelEstimator",
     "BaseChannelInterpolator",
     "NearestNeighborInterpolator",
     "LinearInterpolator",
+    "tdl_freq_cov_mat",
+    "tdl_time_cov_mat",
 ]
 
 
@@ -337,3 +342,411 @@ class LSChannelEstimator(BasePilotChannelEstimator):
 
     def estimate_at_pilot_locations(self, y_pilots: Tensor, no: float | Tensor) -> tuple[Tensor, Tensor]:
         return _estimate_ls_at_pilot_locations(y_pilots, no, self._pilot_pattern.pilots)
+
+
+class _LMMSEEstimator1D(nn.Module):
+    """Separable 1D LMMSE channel interpolation across the last dimension (`M`),
+    used internally by `LMMSEChannelEstimator`."""
+
+    def __init__(
+        self,
+        pilot_mask: np.ndarray,
+        cov_mat: Tensor,
+        last_step: bool,
+    ) -> None:
+        super().__init__()
+        if not cov_mat.is_complex():
+            raise ValueError("`cov_mat` must be complex")
+
+        cdtype = cov_mat.dtype
+        dev = cov_mat.device
+        num_tx, num_streams, outer_dim, inner_dim = pilot_mask.shape
+        self._inner_dim_size = inner_dim
+        self._outer_dim_size = outer_dim
+        self._last_step = last_step
+
+        self.register_buffer("_cov_mat", cov_mat.clone(), persistent=False)
+
+        pilot_indices: list[list[list[list[int]]]] = []
+        max_num_pil = 0
+        vp_tx, vp_st, vp_oi, vp_ii, vp_pil = [], [], [], [], []
+        for tx in range(num_tx):
+            pilot_indices.append([])
+            for st in range(num_streams):
+                pilot_indices[-1].append([])
+                for oi in range(outer_dim):
+                    pilot_indices[-1][-1].append([])
+                    num_pil = 0
+                    for ii in range(inner_dim):
+                        if pilot_mask[tx, st, oi, ii] == 1:
+                            pilot_indices[tx][st][oi].append(ii)
+                            vp_tx.append(tx)
+                            vp_st.append(st)
+                            vp_oi.append(oi)
+                            vp_ii.append(ii)
+                            vp_pil.append(num_pil)
+                            num_pil += 1
+                    max_num_pil = max(max_num_pil, num_pil)
+
+        for name, vals in [
+            ("_vp_tx", vp_tx),
+            ("_vp_st", vp_st),
+            ("_vp_oi", vp_oi),
+            ("_vp_ii", vp_ii),
+            ("_vp_pil", vp_pil),
+        ]:
+            self.register_buffer(name, torch.tensor(vals, dtype=torch.int64, device=dev), persistent=False)
+
+        cov_np = cov_mat.detach().cpu().numpy()
+        pil_cov = np.zeros((num_tx, num_streams, outer_dim, max_num_pil, max_num_pil), dtype=np.complex128)
+        b_mat = np.zeros((num_tx, num_streams, outer_dim, max_num_pil, inner_dim), dtype=np.complex128)
+        pil_loc_row = np.full((num_tx, num_streams, outer_dim, inner_dim, max_num_pil), inner_dim, dtype=np.int64)
+        pil_loc_col = np.full((num_tx, num_streams, outer_dim, inner_dim, max_num_pil), inner_dim, dtype=np.int64)
+        err_var_mat = np.zeros((num_tx, num_streams, outer_dim, inner_dim, inner_dim), dtype=np.complex128)
+
+        for tx, st, oi in itertools.product(range(num_tx), range(num_streams), range(outer_dim)):
+            pil_ind = pilot_indices[tx][st][oi]
+            n_pil = len(pil_ind)
+            if n_pil > 0:
+                sub = np.take(cov_np, pil_ind, axis=0)
+                pil_cov[tx, st, oi, :n_pil, :n_pil] = np.take(sub, pil_ind, axis=1)
+                b_mat[tx, st, oi, :n_pil, :] = sub
+                for p_i, col_i in enumerate(pil_ind):
+                    pil_loc_row[tx, st, oi, :, p_i] = np.arange(inner_dim)
+                    pil_loc_col[tx, st, oi, :, p_i] = col_i
+                m_vec = np.zeros((inner_dim, 1), dtype=np.complex128)
+                m_vec[pil_ind, 0] = 1.0
+                err_var_mat[tx, st, oi] = cov_np * m_vec
+
+        self.register_buffer("_pil_cov_mat", torch.tensor(pil_cov, dtype=cdtype, device=dev), persistent=False)
+        self.register_buffer("_b_mat", torch.tensor(b_mat, dtype=cdtype, device=dev), persistent=False)
+        self.register_buffer("_pil_loc_row", torch.tensor(pil_loc_row, dtype=torch.int64, device=dev), persistent=False)
+        self.register_buffer("_pil_loc_col", torch.tensor(pil_loc_col, dtype=torch.int64, device=dev), persistent=False)
+        self.register_buffer("_err_var_mat", torch.tensor(err_var_mat, dtype=cdtype, device=dev), persistent=False)
+
+    def forward(self, h_hat: Tensor, err_var: Tensor) -> tuple[Tensor, Tensor]:
+        batch_size, num_rx, num_rx_ant, num_tx, num_tx_stream = h_hat.shape[:5]
+        outer_dim = self._outer_dim_size
+        inner_dim = self._inner_dim_size
+        cdtype = h_hat.dtype
+        rdtype = h_hat.real.dtype
+        dev = h_hat.device
+
+        pil_cov = _expand_to_rank(self._pil_cov_mat.to(dtype=cdtype, device=dev), 8, 0).expand(
+            batch_size, num_rx, num_rx_ant, -1, -1, -1, -1, -1
+        )
+        pil_cov_t = pil_cov.permute(3, 4, 5, 6, 7, 0, 1, 2).clone()
+        err_var_t = err_var.to(cdtype).permute(3, 4, 5, 6, 0, 1, 2)
+        if self._vp_tx.numel() > 0:
+            pil_cov_t[self._vp_tx, self._vp_st, self._vp_oi, self._vp_pil, self._vp_pil] += err_var_t[
+                self._vp_tx, self._vp_st, self._vp_oi, self._vp_ii
+            ]
+        a_mat = pil_cov_t.permute(5, 6, 7, 0, 1, 2, 3, 4)
+
+        b_mat = _expand_to_rank(self._b_mat.to(dtype=cdtype, device=dev), 8, 0).expand(
+            batch_size, num_rx, num_rx_ant, -1, -1, -1, -1, -1
+        )
+
+        # Precision-dependent Tikhonov regularization for high-SNR stability
+        eps = torch.finfo(rdtype).eps
+        rcond = eps * a_mat.shape[-1]
+        diag_mean = a_mat.diagonal(dim1=-2, dim2=-1).abs().mean(dim=-1, keepdim=True).unsqueeze(-1)
+        eye = torch.eye(a_mat.shape[-1], dtype=cdtype, device=dev)
+        a_mat_reg = a_mat + rcond * diag_mean * eye
+
+        chol, _ = torch.linalg.cholesky_ex(a_mat_reg, check_errors=False)
+        y_sol = torch.linalg.solve_triangular(chol, b_mat, upper=False)
+        ext_mat = torch.linalg.solve_triangular(chol.mH, y_sol, upper=True).mH
+
+        # Scatter from [..., inner_dim, max_num_pil] to [..., inner_dim, inner_dim]
+        ext_mat_t = ext_mat.permute(3, 4, 5, 6, 7, 0, 1, 2)
+        ext_full = torch.zeros(
+            num_tx, num_tx_stream, outer_dim, inner_dim + 1, inner_dim + 1,
+            batch_size, num_rx, num_rx_ant, dtype=cdtype, device=dev,
+        )
+        tx_i = torch.arange(num_tx, device=dev)[:, None, None, None, None]
+        st_i = torch.arange(num_tx_stream, device=dev)[None, :, None, None, None]
+        oi_i = torch.arange(outer_dim, device=dev)[None, None, :, None, None]
+        ext_full[tx_i, st_i, oi_i, self._pil_loc_row, self._pil_loc_col] = ext_mat_t
+        ext_mat = ext_full[:, :, :, :inner_dim, :inner_dim, :, :, :].permute(5, 6, 7, 0, 1, 2, 3, 4)
+
+        h_hat_out = (ext_mat @ h_hat.unsqueeze(-1)).squeeze(-1)
+
+        cov_mat = _expand_to_rank(self._cov_mat.to(dtype=cdtype, device=dev), 8, 0)
+        err_var_mat_t = _expand_to_rank(
+            self._err_var_mat.to(dtype=cdtype, device=dev), 8, 0
+        ).transpose(-1, -2)
+        h_var = cov_mat.diagonal(dim1=-2, dim2=-1)
+        err_var_out = (h_var - (ext_mat * err_var_mat_t).sum(dim=-1)).real.clamp(min=0.0)
+
+        if not self._last_step:
+            ext_mat_h = ext_mat.mH
+            h_hat_var_1 = (ext_mat * (cov_mat @ ext_mat_h).transpose(-1, -2)).sum(dim=-1)
+            h_hat_var_2 = (
+                ext_mat * (err_var.to(cdtype).unsqueeze(-1) * ext_mat_h).transpose(-1, -2)
+            ).sum(dim=-1)
+            h_hat_var = h_hat_var_1 + h_hat_var_2
+
+            err_var_c = err_var_out.to(cdtype)
+            denom = h_hat_var + h_var - err_var_c
+            s = torch.where(denom.abs() > 1e-12, 2.0 * h_var / denom, torch.zeros_like(denom))
+            h_hat_out = s * h_hat_out
+            err_var_out = (
+                s * (s - 1.0) * h_hat_var + (1.0 - s) * h_var + s * err_var_c
+            ).real.clamp(min=0.0)
+
+        return h_hat_out, err_var_out
+
+
+class _SpatialLMMSEEstimator1D(nn.Module):
+    """Spatial LMMSE smoothing across receive antennas (no interpolation)."""
+
+    def __init__(self, cov_mat: Tensor, last_step: bool) -> None:
+        super().__init__()
+        if not cov_mat.is_complex():
+            raise ValueError("`cov_mat` must be complex")
+        self.register_buffer("_cov_mat", cov_mat.clone(), persistent=False)
+        self._last_step = last_step
+
+    def forward(self, h_hat: Tensor, err_var: Tensor) -> tuple[Tensor, Tensor]:
+        cdtype = h_hat.dtype
+        rdtype = h_hat.real.dtype
+        dev = h_hat.device
+        cov_mat = self._cov_mat.to(dtype=cdtype, device=dev)
+        cov_exp = _expand_to_rank(cov_mat, h_hat.dim() + 1, 0)
+
+        lmmse_mat = cov_exp + torch.diag_embed(err_var.to(cdtype))
+        eps = torch.finfo(rdtype).eps
+        rcond = eps * lmmse_mat.shape[-1]
+        diag_mean = lmmse_mat.diagonal(dim1=-2, dim2=-1).abs().mean(dim=-1, keepdim=True).unsqueeze(-1)
+        lmmse_mat = lmmse_mat + rcond * diag_mean * torch.eye(lmmse_mat.shape[-1], dtype=cdtype, device=dev)
+
+        chol, _ = torch.linalg.cholesky_ex(lmmse_mat, check_errors=False)
+        y_sol = torch.linalg.solve_triangular(chol, cov_exp, upper=False)
+        lmmse_mat = torch.linalg.solve_triangular(chol.mH, y_sol, upper=True).mH
+
+        h_hat_out = (lmmse_mat @ h_hat.unsqueeze(-1)).squeeze(-1)
+
+        cov_t_exp = _expand_to_rank(cov_mat.T, lmmse_mat.dim(), 0)
+        h_var = cov_exp.diagonal(dim1=-2, dim2=-1)
+        err_var_out = (h_var - (cov_t_exp * lmmse_mat).sum(dim=-1)).real.clamp(min=0.0)
+
+        if not self._last_step:
+            lmmse_h = lmmse_mat.mH
+            h_hat_var_1 = (lmmse_mat * (cov_exp @ lmmse_h).transpose(-1, -2)).sum(dim=-1)
+            h_hat_var_2 = (
+                lmmse_mat * (err_var.to(cdtype).unsqueeze(-1) * lmmse_h).transpose(-1, -2)
+            ).sum(dim=-1)
+            h_hat_var = h_hat_var_1 + h_hat_var_2
+
+            err_var_c = err_var_out.to(cdtype)
+            denom = h_hat_var + h_var - err_var_c
+            s = torch.where(denom.abs() > 1e-12, 2.0 * h_var / denom, torch.zeros_like(denom))
+            h_hat_out = s * h_hat_out
+            err_var_out = (
+                s * (s - 1.0) * h_hat_var + (1.0 - s) * h_var + s * err_var_c
+            ).real.clamp(min=0.0)
+
+        return h_hat_out, err_var_out
+
+
+class LMMSEChannelEstimator(BaseChannelEstimator):
+    """Separable LMMSE OFDM channel estimator across time, frequency, and
+    (optionally) space, controlled by `order` (e.g. `"t-f"`, `"f-t"`, `"t-f-s"`)."""
+
+    def __init__(
+        self,
+        resource_grid: ResourceGrid,
+        cov_mat_time: Tensor,
+        cov_mat_freq: Tensor,
+        cov_mat_space: Tensor | None = None,
+        order: str = "t-f",
+    ) -> None:
+        super().__init__(resource_grid)
+        order_list = order.split("-")
+        if not 2 <= len(order_list) <= 3:
+            raise ValueError("Invalid order for filtering.")
+        seen: set[str] = set()
+        for o in order_list:
+            if o not in ("s", "f", "t"):
+                raise ValueError(f"Unknown dimension {o!r} in `order`")
+            if o in seen:
+                raise ValueError(f"Duplicate dimension {o!r} in `order`")
+            seen.add(o)
+        if "f" not in seen or "t" not in seen:
+            raise ValueError("Both frequency ('f') and time ('t') filtering are required")
+        if "s" in seen and cov_mat_space is None:
+            raise ValueError("A spatial covariance matrix is required for spatial filtering")
+
+        self._order = order_list
+        self._num_ofdm_symbols = self._pilot_pattern.num_ofdm_symbols
+        self._num_effective_subcarriers = self._pilot_pattern.num_effective_subcarriers
+
+        dev = cov_mat_freq.device
+        rdtype = cov_mat_freq.real.dtype
+        pilot_mask = self._build_pilot_mask(self._pilot_pattern)
+        scatter = self._build_scatter_indices(pilot_mask)
+        for col, name in enumerate(("_scatter_tx", "_scatter_st", "_scatter_p", "_scatter_sb", "_scatter_sc")):
+            self.register_buffer(name, torch.tensor(scatter[:, col], dtype=torch.int64, device=dev), persistent=False)
+
+        filters: list[nn.Module] = []
+        for i, o in enumerate(order_list):
+            last_step = i == len(order_list) - 1
+            if o == "f":
+                filt: nn.Module = _LMMSEEstimator1D(pilot_mask, cov_mat_freq, last_step=last_step)
+                pilot_mask = self._update_pilot_mask_interp(pilot_mask)
+            elif o == "t":
+                pm_t = np.transpose(pilot_mask, (0, 1, 3, 2))
+                filt = _LMMSEEstimator1D(pm_t, cov_mat_time, last_step=last_step)
+                pilot_mask = np.transpose(self._update_pilot_mask_interp(pm_t), (0, 1, 3, 2))
+            else:
+                assert cov_mat_space is not None
+                filt = _SpatialLMMSEEstimator1D(cov_mat_space, last_step=last_step)
+            filters.append(filt)
+            self.register_buffer(
+                f"_err_var_mask_{i}",
+                torch.tensor(pilot_mask == 1, dtype=rdtype, device=dev),
+                persistent=False,
+            )
+
+        self._filters = nn.ModuleList(filters)
+
+    @staticmethod
+    def _build_pilot_mask(pilot_pattern: PilotPattern) -> np.ndarray:
+        mask = pilot_pattern.mask.cpu().numpy()
+        pilots = pilot_pattern.pilots.cpu().numpy()
+        num_tx, num_streams, num_sym, num_sc = mask.shape
+        pilot_mask = np.zeros((num_tx, num_streams, num_sym, num_sc), dtype=np.int64)
+        for tx, st in itertools.product(range(num_tx), range(num_streams)):
+            p_i = 0
+            for sb, sc in itertools.product(range(num_sym), range(num_sc)):
+                if mask[tx, st, sb, sc] == 1:
+                    pilot_mask[tx, st, sb, sc] = 1 if np.abs(pilots[tx, st, p_i]) > 0.0 else 2
+                    p_i += 1
+        return pilot_mask
+
+    @staticmethod
+    def _build_scatter_indices(pilot_mask: np.ndarray) -> np.ndarray:
+        num_tx, num_streams, num_sym, num_sc = pilot_mask.shape
+        rows = []
+        for tx, st in itertools.product(range(num_tx), range(num_streams)):
+            p_i = 0
+            for sb, sc in itertools.product(range(num_sym), range(num_sc)):
+                val = pilot_mask[tx, st, sb, sc]
+                if val == 0:
+                    continue
+                if val == 1:
+                    rows.append([tx, st, p_i, sb, sc])
+                p_i += 1
+        return np.array(rows, dtype=np.int64)
+
+    @staticmethod
+    def _update_pilot_mask_interp(pilot_mask: np.ndarray) -> np.ndarray:
+        return np.where(np.any(pilot_mask == 1, axis=-1, keepdims=True), 1, pilot_mask)
+
+    def forward(self, y: Tensor, no: float | Tensor) -> tuple[Tensor, Tensor]:
+        y_pilots = self._extract_pilots(y)
+        h_ls, err_var_ls = _estimate_ls_at_pilot_locations(y_pilots, no, self._pilot_pattern.pilots)
+
+        out_shape = (*h_ls.shape[:-1], self._num_ofdm_symbols, self._num_effective_subcarriers)
+        h_hat = h_ls.new_zeros(out_shape)
+        err_var = err_var_ls.new_zeros(out_shape)
+
+        h_hat[:, :, :, self._scatter_tx, self._scatter_st, self._scatter_sb, self._scatter_sc] = h_ls[
+            :, :, :, self._scatter_tx, self._scatter_st, self._scatter_p
+        ]
+        err_var[:, :, :, self._scatter_tx, self._scatter_st, self._scatter_sb, self._scatter_sc] = err_var_ls[
+            :, :, :, self._scatter_tx, self._scatter_st, self._scatter_p
+        ]
+
+        for i, (o, filt) in enumerate(zip(self._order, self._filters)):
+            ev_mask = _expand_to_rank(
+                getattr(self, f"_err_var_mask_{i}").to(dtype=err_var.dtype, device=err_var.device),
+                err_var.dim(),
+                0,
+            )
+            if o == "f":
+                h_hat, err_var = filt(h_hat, err_var)
+                err_var = err_var * ev_mask
+            elif o == "t":
+                h_hat, err_var = filt(
+                    h_hat.permute(0, 1, 2, 3, 4, 6, 5),
+                    err_var.permute(0, 1, 2, 3, 4, 6, 5),
+                )
+                h_hat = h_hat.permute(0, 1, 2, 3, 4, 6, 5)
+                err_var = err_var.permute(0, 1, 2, 3, 4, 6, 5) * ev_mask
+            else:
+                h_hat, err_var = filt(
+                    h_hat.permute(0, 1, 3, 4, 5, 6, 2),
+                    err_var.permute(0, 1, 3, 4, 5, 6, 2),
+                )
+                h_hat = h_hat.permute(0, 1, 6, 2, 3, 4, 5)
+                err_var = err_var.permute(0, 1, 6, 2, 3, 4, 5) * ev_mask
+
+        return h_hat, err_var
+
+
+def tdl_freq_cov_mat(
+    model: str,
+    subcarrier_spacing: float,
+    fft_size: int,
+    delay_spread: float,
+    dtype: torch.dtype = torch.complex64,
+    device: torch.device | str | None = None,
+) -> Tensor:
+    """Frequency covariance matrix `[fft_size, fft_size]` of a 3GPP TDL model (`"A"`–`"E"`)."""
+    if model not in ("A", "B", "C", "D", "E"):
+        raise ValueError("model must be one of: 'A', 'B', 'C', 'D', 'E'")
+    params = _load_tdl_json(f"TDL-{model}.json", fixed_profile=False, spec_version="19.2")
+
+    los = bool(params["los"])
+    delays = np.asarray(params["delays"], dtype=np.float64) * delay_spread
+    mean_powers = np.power(10.0, np.asarray(params["powers"], dtype=np.float64) / 10.0)
+    if los:
+        mean_powers[0] = mean_powers[0] + mean_powers[1]
+        mean_powers = np.concatenate([mean_powers[:1], mean_powers[2:]], axis=0)
+        delays = delays[1:]
+    mean_powers = mean_powers / np.sum(mean_powers)
+
+    n = np.arange(fft_size, dtype=np.float64)[None, :]
+    phase = np.exp(-2j * np.pi * subcarrier_spacing * delays[:, None] * n)[:, :, None]
+    cov_mat = np.sum(mean_powers[:, None, None] * (phase @ np.conj(phase).transpose(0, 2, 1)), axis=0)
+    return torch.tensor(cov_mat, dtype=dtype, device=device)
+
+
+def tdl_time_cov_mat(
+    model: str,
+    speed: float,
+    carrier_frequency: float,
+    ofdm_symbol_duration: float,
+    num_ofdm_symbols: int,
+    los_angle_of_arrival: float = math.acos(0.7),
+    dtype: torch.dtype = torch.complex64,
+    device: torch.device | str | None = None,
+) -> Tensor:
+    """Time covariance matrix `[num_ofdm_symbols, num_ofdm_symbols]` of a 3GPP TDL model (`"A"`–`"E"`)."""
+    if model not in ("A", "B", "C", "D", "E"):
+        raise ValueError("model must be one of: 'A', 'B', 'C', 'D', 'E'")
+    params = _load_tdl_json(f"TDL-{model}.json", fixed_profile=False, spec_version="19.2")
+
+    los = bool(params["los"])
+    mean_powers = np.power(10.0, np.asarray(params["powers"], dtype=np.float64) / 10.0)
+    mean_powers = mean_powers / np.sum(mean_powers)
+    if los:
+        los_power = float(mean_powers[0])
+        nlos_power = float(np.sum(mean_powers[1:]))
+    else:
+        los_power = 0.0
+        nlos_power = float(np.sum(mean_powers))
+
+    doppler_spread = 2.0 * math.pi * speed / SPEED_OF_LIGHT * carrier_frequency
+    idx = torch.arange(num_ofdm_symbols, dtype=torch.float64, device=device)
+    exp_arg = doppler_spread * ofdm_symbol_duration * (idx[:, None] - idx[None, :])
+    cov_nlos = torch.special.bessel_j0(exp_arg) * nlos_power
+
+    if los:
+        los_phase = exp_arg * math.cos(los_angle_of_arrival)
+        cov_mat = torch.complex(cov_nlos + torch.cos(los_phase) * los_power, torch.sin(los_phase) * los_power)
+    else:
+        cov_mat = torch.complex(cov_nlos, torch.zeros_like(cov_nlos))
+    return cov_mat.to(dtype=dtype)
