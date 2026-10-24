@@ -28,8 +28,10 @@ from sionna_rs.phy.ofdm.detection import (
 )
 from sionna_rs.phy.ofdm.equalization import (
     LMMSEEqualizer,
+    LMMSEPostEqualizationSINR,
     MFEqualizer,
     OFDMEqualizer,
+    PostEqualizationSINR,
     ZFEqualizer,
 )
 from sionna_rs.phy.ofdm.modulator import OFDMModulator
@@ -64,6 +66,7 @@ __all__ = [
     "KroneckerPilotPattern",
     "LMMSEChannelEstimator",
     "LMMSEEqualizer",
+    "LMMSEPostEqualizationSINR",
     "LSChannelEstimator",
     "LinearDetector",
     "LinearInterpolator",
@@ -76,6 +79,7 @@ __all__ = [
     "OFDMDetector",
     "OFDMDetectorWithPrior",
     "OFDMEqualizer",
+    "PostEqualizationSINR",
     "OFDMModulator",
     "PilotPattern",
     "PrecodedChannel",

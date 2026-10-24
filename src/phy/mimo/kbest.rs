@@ -144,3 +144,110 @@ pub fn kbest_search<T: Real>(
             }
         });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::philox::complex_normal;
+
+    const QPSK: [f64; 8] = [1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0];
+
+    /// A random complex upper-triangular `R [s, s, 2]`, with a diagonal well away from zero.
+    fn upper(seed: u64, s: usize) -> Vec<f64> {
+        let mut r = vec![0.0; 2 * s * s];
+        for i in 0..s {
+            for j in i..s {
+                let (re, im) = complex_normal(seed, (i * s + j) as u64);
+                let k = 2 * (i * s + j);
+                r[k] = f64::from(re) + if i == j { 3.0 } else { 0.0 };
+                r[k + 1] = f64::from(im);
+            }
+        }
+        r
+    }
+
+    /// `||y - R x||^2` for complex `R` and QPSK indices `idx`.
+    fn distance(y: &[f64], r: &[f64], idx: &[i32], s: usize) -> f64 {
+        (0..s)
+            .map(|i| {
+                let (mut re, mut im) = (y[2 * i], y[2 * i + 1]);
+                for j in 0..s {
+                    let (rr, ri) = (r[2 * (i * s + j)], r[2 * (i * s + j) + 1]);
+                    let (xr, xi) = (QPSK[2 * idx[j] as usize], QPSK[2 * idx[j] as usize + 1]);
+                    re -= rr * xr - ri * xi;
+                    im -= rr * xi + ri * xr;
+                }
+                re * re + im * im
+            })
+            .sum()
+    }
+
+    #[test]
+    fn with_k_equal_to_every_candidate_it_returns_them_all_sorted() {
+        let (s, p) = (2, 4);
+        let k = p * p;
+        let r = upper(1, s);
+        let y: Vec<f64> = (0..s as u64)
+            .flat_map(|i| {
+                let (re, im) = complex_normal(2, i);
+                [f64::from(re), f64::from(im)]
+            })
+            .collect();
+        let (mut dists, mut inds) = (vec![0.0; k], vec![0; k * s]);
+        kbest_search(&mut dists, &mut inds, &y, &r, &QPSK, 1, s, k, p, true);
+
+        let mut seen = vec![false; k];
+        for path in 0..k {
+            let idx = &inds[path * s..(path + 1) * s];
+            seen[idx[0] as usize * p + idx[1] as usize] = true;
+            assert!(
+                (dists[path] - distance(&y, &r, idx, s)).abs() < 1e-10,
+                "path {path}"
+            );
+            if path > 0 {
+                assert!(dists[path] >= dists[path - 1]);
+            }
+        }
+        assert!(seen.iter().all(|&v| v));
+    }
+
+    #[test]
+    fn noiseless_complex_and_real_searches_find_the_sent_symbols() {
+        // Complex: 3 streams of QPSK, keeping 4 paths.
+        let (s, p, k) = (3, 4, 4);
+        let r = upper(3, s);
+        let sent = [2i32, 0, 3];
+        let mut y = vec![0.0; 2 * s];
+        for i in 0..s {
+            for j in 0..s {
+                let (rr, ri) = (r[2 * (i * s + j)], r[2 * (i * s + j) + 1]);
+                let (xr, xi) = (QPSK[2 * sent[j] as usize], QPSK[2 * sent[j] as usize + 1]);
+                y[2 * i] += rr * xr - ri * xi;
+                y[2 * i + 1] += rr * xi + ri * xr;
+            }
+        }
+        let (mut dists, mut inds) = (vec![0.0; k], vec![0; k * s]);
+        kbest_search(&mut dists, &mut inds, &y, &r, &QPSK, 1, s, k, p, true);
+        assert!(dists[0].abs() < 1e-12);
+        assert_eq!(inds[..s], sent);
+
+        // Real: 4-PAM, 4 streams, keeping 2 paths.
+        let pam = [-3.0, -1.0, 1.0, 3.0];
+        let (s, k) = (4, 2);
+        let mut rr = vec![0.0; s * s];
+        for i in 0..s {
+            for j in i..s {
+                let v = f64::from(complex_normal(4, (i * s + j) as u64).0);
+                rr[i * s + j] = v + if i == j { 3.0 } else { 0.0 };
+            }
+        }
+        let sent = [3i32, 0, 1, 2];
+        let y: Vec<f64> = (0..s)
+            .map(|i| (0..s).map(|j| rr[i * s + j] * pam[sent[j] as usize]).sum())
+            .collect();
+        let (mut dists, mut inds) = (vec![0.0; k], vec![0; k * s]);
+        kbest_search(&mut dists, &mut inds, &y, &rr, &pam, 1, s, k, 4, false);
+        assert!(dists[0].abs() < 1e-12);
+        assert_eq!(inds[..s], sent);
+    }
+}

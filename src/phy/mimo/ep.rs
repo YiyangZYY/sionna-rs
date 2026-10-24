@@ -179,3 +179,98 @@ pub fn ep_loop<T: Real>(
             }
         });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::philox::complex_normal;
+
+    /// A random real `[rows, cols]` matrix, scaled by `scale`.
+    fn randn(seed: u64, rows: usize, cols: usize, scale: f64) -> Vec<f64> {
+        (0..(rows * cols) as u64)
+            .map(|i| f64::from(complex_normal(seed, i).0) * scale)
+            .collect()
+    }
+
+    fn gram(h: &[f64], m: usize, n: usize) -> Vec<f64> {
+        let mut g = vec![0.0; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                g[i * n + j] = (0..m).map(|k| h[k * n + i] * h[k * n + j]).sum();
+            }
+        }
+        g
+    }
+
+    #[test]
+    fn cholesky_helpers_factor_solve_and_invert() {
+        let n = 5;
+        let mut a = gram(&randn(1, n, n, 1.0), n, n);
+        for i in 0..n {
+            a[i * n + i] += 1.0;
+        }
+        let mut l = a.clone();
+        cholesky_lower(&mut l, n);
+        for i in 0..n {
+            for j in 0..n {
+                let llt: f64 = (0..n).map(|k| l[i * n + k] * l[j * n + k]).sum();
+                assert!((llt - a[i * n + j]).abs() < 1e-12);
+            }
+        }
+        let b = randn(2, n, 1, 1.0);
+        let mut x = vec![0.0; n];
+        cholesky_solve(&l, &b, &mut x, n);
+        for i in 0..n {
+            let ax: f64 = (0..n).map(|k| a[i * n + k] * x[k]).sum();
+            assert!((ax - b[i]).abs() < 1e-12);
+        }
+        let mut l_inv = vec![0.0; n * n];
+        invert_lower(&l, &mut l_inv, n);
+        for i in 0..n {
+            for j in 0..n {
+                let v: f64 = (0..n).map(|k| l[i * n + k] * l_inv[k * n + j]).sum();
+                assert!((v - if i == j { 1.0 } else { 0.0 }).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn noiseless_high_snr_detection_recovers_the_sent_pam_symbols() {
+        // Real-valued 6x4 system with 4-PAM; noise variance is 0.5, so a large H is high SNR.
+        let (m, n, p) = (6, 4, 4);
+        let pam = [-3.0, -1.0, 1.0, 3.0];
+        let es = 5.0;
+        let h = randn(3, m, n, 10.0);
+        let h_t_h = gram(&h, m, n);
+        let sent = [1usize, 3, 0, 2];
+        let y: Vec<f64> = (0..m)
+            .map(|k| (0..n).map(|j| h[k * n + j] * pam[sent[j]]).sum())
+            .collect();
+        let h_t_y: Vec<f64> = (0..n)
+            .map(|j| (0..m).map(|k| h[k * n + j] * y[k]).sum())
+            .collect();
+
+        for num_iter in [1, 10] {
+            let mut logits = vec![0.0; n * p];
+            ep_loop(
+                &mut logits,
+                &h_t_h,
+                &h_t_y,
+                &pam,
+                1,
+                n,
+                p,
+                num_iter,
+                0.9,
+                es,
+                1e-12,
+            );
+            assert!(logits.iter().all(|v| v.is_finite()));
+            for (i, &s) in sent.iter().enumerate() {
+                let row = &logits[i * p..(i + 1) * p];
+                let best = (0..p).max_by(|&a, &b| row[a].total_cmp(&row[b])).unwrap();
+                assert_eq!(best, s, "stream {i} after {num_iter} iterations");
+            }
+        }
+    }
+}

@@ -273,3 +273,127 @@ pub fn mmse_pic_loop<T: Real>(
             }
         });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::philox::complex_normal;
+
+    // QPSK labelled by index bits (MSB first): bit 1 is a negative component.
+    const QPSK: [f64; 8] = [1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0];
+
+    /// The matched-filter inputs for `y = H x` with noise variance 1: `y_mf = H^H y`,
+    /// `g = H^H H` (complex) and `gr`, its real `[[Re, -Im], [Im, Re]]` form.
+    struct Inputs {
+        y_mf: Vec<f64>,
+        g: Vec<f64>,
+        gr: Vec<f64>,
+    }
+
+    fn inputs(h: &[f64], sent: &[usize], m: usize, s: usize) -> Inputs {
+        let hc = |r: usize, c: usize| (h[2 * (r * s + c)], h[2 * (r * s + c) + 1]);
+        let mut y = vec![(0.0, 0.0); m];
+        for (r, yr) in y.iter_mut().enumerate() {
+            for (c, &i) in sent.iter().enumerate() {
+                let ((a, b), (xr, xi)) = (hc(r, c), (QPSK[2 * i], QPSK[2 * i + 1]));
+                yr.0 += a * xr - b * xi;
+                yr.1 += a * xi + b * xr;
+            }
+        }
+        let (mut y_mf, mut g) = (vec![0.0; 2 * s], vec![0.0; 2 * s * s]);
+        for i in 0..s {
+            for (r, &(yr, yi)) in y.iter().enumerate() {
+                let (a, b) = hc(r, i); // conj(h_ri) = a - jb
+                y_mf[2 * i] += a * yr + b * yi;
+                y_mf[2 * i + 1] += a * yi - b * yr;
+                for j in 0..s {
+                    let (c, d) = hc(r, j);
+                    g[2 * (i * s + j)] += a * c + b * d;
+                    g[2 * (i * s + j) + 1] += a * d - b * c;
+                }
+            }
+        }
+        let n = 2 * s;
+        let mut gr = vec![0.0; n * n];
+        for i in 0..s {
+            for j in 0..s {
+                let (re, im) = (g[2 * (i * s + j)], g[2 * (i * s + j) + 1]);
+                gr[i * n + j] = re;
+                gr[i * n + j + s] = -im;
+                gr[(i + s) * n + j] = im;
+                gr[(i + s) * n + j + s] = re;
+            }
+        }
+        Inputs { y_mf, g, gr }
+    }
+
+    #[test]
+    fn noiseless_high_snr_extrinsic_llrs_point_to_the_sent_bits() {
+        let (m, s, num_bits) = (4, 2, 2);
+        let h: Vec<f64> = (0..(m * s) as u64)
+            .flat_map(|i| {
+                let (re, im) = complex_normal(1, i);
+                [f64::from(re) * 5.0, f64::from(im) * 5.0]
+            })
+            .collect();
+        let sent = [2usize, 1];
+        let Inputs { y_mf, g, gr } = inputs(&h, &sent, m, s);
+        let prior = vec![0.0; s * num_bits];
+        for (maxlog, num_iter) in [(true, 1), (false, 1), (false, 3)] {
+            let mut llr = vec![0.0; s * num_bits];
+            mmse_pic_loop(
+                &mut llr, &y_mf, &g, &gr, &prior, &QPSK, 1, s, num_bits, num_iter, maxlog, 1e-4,
+            );
+            for (st, &i) in sent.iter().enumerate() {
+                for bit in 0..num_bits {
+                    let one = (i >> (num_bits - 1 - bit)) & 1 == 1;
+                    let v = llr[st * num_bits + bit];
+                    assert!(
+                        v.is_finite() && (v > 0.0) == one && v.abs() > 5.0,
+                        "stream {st} bit {bit}: {v} (maxlog={maxlog}, iter={num_iter})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_batch_item_is_detected_on_its_own() {
+        let (m, s, num_bits, sk) = (3, 2, 2, 4);
+        let channel = |seed| -> Vec<f64> {
+            (0..(m * s) as u64)
+                .flat_map(|i| {
+                    let (re, im) = complex_normal(seed, i);
+                    [f64::from(re), f64::from(im)]
+                })
+                .collect()
+        };
+        let a = inputs(&channel(2), &[0, 3], m, s);
+        let b = inputs(&channel(3), &[1, 2], m, s);
+        let prior = [0.4, -1.0, 2.0, 0.0, -0.3, 0.7, 0.0, 1.5];
+        let run = |items: &[&Inputs], pr: &[f64]| {
+            let y_mf: Vec<f64> = items.iter().flat_map(|x| x.y_mf.clone()).collect();
+            let g: Vec<f64> = items.iter().flat_map(|x| x.g.clone()).collect();
+            let gr: Vec<f64> = items.iter().flat_map(|x| x.gr.clone()).collect();
+            let mut llr = vec![0.0; items.len() * sk];
+            mmse_pic_loop(
+                &mut llr,
+                &y_mf,
+                &g,
+                &gr,
+                pr,
+                &QPSK,
+                items.len(),
+                s,
+                num_bits,
+                2,
+                false,
+                1e-4,
+            );
+            llr
+        };
+        let both = run(&[&a, &b], &prior);
+        assert_eq!(both[..sk], run(&[&a], &prior[..sk])[..]);
+        assert_eq!(both[sk..], run(&[&b], &prior[sk..])[..]);
+    }
+}

@@ -1,7 +1,8 @@
-"""OFDM MIMO linear equalizers: `OFDMEqualizer`, `LMMSEEqualizer`, `ZFEqualizer`, `MFEqualizer`.
+"""OFDM MIMO linear equalizers and the SINR after LMMSE equalization.
 
-Follows `OFDMEqualizer`, `LMMSEEqualizer`, `ZFEqualizer`, and `MFEqualizer` in
-Sionna 2.2.1's `sionna/phy/ofdm/equalization.py` (kind a, plain PyTorch).
+Follows `OFDMEqualizer`, `LMMSEEqualizer`, `ZFEqualizer`, `MFEqualizer`,
+`PostEqualizationSINR` and `LMMSEPostEqualizationSINR` in Sionna 2.2.1's
+`sionna/phy/ofdm/equalization.py` (kind a, plain PyTorch).
 """
 
 from collections.abc import Callable
@@ -9,7 +10,12 @@ from collections.abc import Callable
 import torch
 from torch import Tensor, nn
 
-from sionna_rs.phy.mimo.equalization import lmmse_equalizer, mf_equalizer, zf_equalizer
+from sionna_rs.phy.mimo.equalization import (
+    lmmse_equalizer,
+    lmmse_matrix,
+    mf_equalizer,
+    zf_equalizer,
+)
 from sionna_rs.phy.mimo.stream_management import StreamManagement
 from sionna_rs.phy.ofdm.resource_grid import RemoveNulledSubcarriers, ResourceGrid
 
@@ -18,6 +24,8 @@ __all__ = [
     "LMMSEEqualizer",
     "ZFEqualizer",
     "MFEqualizer",
+    "PostEqualizationSINR",
+    "LMMSEPostEqualizationSINR",
 ]
 
 
@@ -144,3 +152,110 @@ class MFEqualizer(OFDMEqualizer):
 
     def __init__(self, resource_grid: ResourceGrid, stream_management: StreamManagement):
         super().__init__(mf_equalizer, resource_grid, stream_management)
+
+
+class PostEqualizationSINR(nn.Module):
+    """Per-stream SINR after a linear receive filter `F` on every resource element.
+
+    For receiver `j` with desired channels `H_d` (one column per stream it
+    detects), interfering channels `H_u` and noise variances `no` per antenna,
+    stream `m` gets
+
+        SINR_m = |f_m h_m|^2 / (sum_k |f_m h_k|^2 - |f_m h_m|^2 + sum_a |f_ma|^2 no_a)
+
+    where `k` runs over all desired and interfering streams. Subclasses choose `F`.
+    """
+
+    def __init__(self, resource_grid: ResourceGrid, stream_management: StreamManagement):
+        super().__init__()
+        self.resource_grid = resource_grid
+        self.stream_management = stream_management
+
+    def get_per_rx_channels(self, h_eff: Tensor) -> tuple[Tensor, Tensor]:
+        """Splits `h_eff` into the desired and interfering channels of each receiver.
+
+        :param h_eff: `[batch, num_rx, num_rx_ant, num_tx, num_streams_per_tx, num_ofdm_symbols, num_eff_sc]`.
+        :return: `[batch, num_rx, num_ofdm_symbols, num_eff_sc, num_rx_ant, num_streams_per_rx]` and the
+            same with `num_interfering_streams_per_rx` columns.
+        """
+        sm = self.stream_management
+        # [num_rx * num_tx * num_streams_per_tx, batch, num_rx_ant, num_ofdm_symbols, num_eff_sc]
+        h = h_eff.permute(1, 3, 4, 0, 2, 5, 6).flatten(0, 2)
+        desired = torch.as_tensor(sm.detection_desired_ind, device=h.device).long()
+        undesired = torch.as_tensor(sm.detection_undesired_ind, device=h.device).long()
+        h_d = h[desired].unflatten(0, (sm.num_rx, sm.num_streams_per_rx))
+        h_u = h[undesired].unflatten(0, (sm.num_rx, -1))
+        return h_d.permute(2, 0, 4, 5, 3, 1), h_u.permute(2, 0, 4, 5, 3, 1)
+
+    def compute_interference_covariance_matrix(self, no: Tensor | None = None,
+                                               h_eff_undesired: Tensor | None = None):
+        """`diag(no) + H_u H_u^H`, either term optional."""
+        s = 0.0
+        if no is not None:
+            s = torch.diag_embed(no.to(_complex(no.dtype)))
+        if h_eff_undesired is not None:
+            s = s + h_eff_undesired @ h_eff_undesired.mH
+        return s
+
+    def compute_desired_signal_power(self, h_eff_desired: Tensor, f: Tensor) -> Tensor:
+        """`|f_m h_m|^2` for each stream `m`."""
+        return torch.einsum("...mn,...nm->...m", f, h_eff_desired).abs().square()
+
+    def compute_total_power(self, h_eff_desired: Tensor, h_eff_undesired: Tensor, f: Tensor) -> Tensor:
+        """`sum_k |f_m h_k|^2` over all desired and interfering streams `k`."""
+        h = torch.cat([h_eff_desired, h_eff_undesired], dim=-1)
+        return (f @ h).abs().square().sum(dim=-1)
+
+    def compute_noise_power(self, no: Tensor, f: Tensor) -> Tensor:
+        """`sum_a |f_ma|^2 no_a`."""
+        return (f.abs().square() * no.real.unsqueeze(-2)).sum(dim=-1)
+
+    def compute_sinr(self, h_eff_desired: Tensor, h_eff_undesired: Tensor, no: Tensor,
+                     f: Tensor) -> Tensor:
+        """SINR `[batch, num_ofdm_symbols, num_eff_sc, num_rx, num_streams_per_rx]`."""
+        signal = self.compute_desired_signal_power(h_eff_desired, f)
+        total = self.compute_total_power(h_eff_desired, h_eff_undesired, f)
+        interference = torch.clamp(total - signal, min=0.0)  # rounding can make it negative
+        noise = self.compute_noise_power(no, f)
+        denom = interference + noise
+        sinr = torch.where(denom > 0, signal / denom, torch.zeros_like(signal))
+        return sinr.permute(0, 2, 3, 1, 4)
+
+
+class LMMSEPostEqualizationSINR(PostEqualizationSINR):
+    """SINR after LMMSE equalization.
+
+    Inputs:
+    - `h_eff`: `[batch, num_rx, num_rx_ant, num_tx, num_streams_per_tx, num_ofdm_symbols, num_eff_sc]`
+      effective (precoded) channel.
+    - `no`: noise variance, `[batch, num_rx, num_rx_ant, num_ofdm_symbols, num_eff_sc]` or its first dims.
+    - `h_eff_hat`: the channel the receiver believes in, which designs the filter; `h_eff` if None.
+    - `interference_whitening`: whether the filter accounts for the interfering streams.
+
+    Output: `[batch, num_ofdm_symbols, num_eff_sc, num_rx, num_streams_per_rx]` real SINR.
+    """
+
+    def forward(self, h_eff: Tensor, no, h_eff_hat: Tensor | None = None,
+                interference_whitening: bool = True) -> Tensor:
+        if h_eff_hat is None:
+            h_eff_hat = h_eff
+        b, n_rx, n_ant, _, _, n_sym, n_sc = h_eff.shape
+        no = torch.as_tensor(no, dtype=h_eff.real.dtype, device=h_eff.device)
+        no = _expand_trailing(no, 5).broadcast_to(b, n_rx, n_ant, n_sym, n_sc)
+        no = no.permute(0, 1, 3, 4, 2)  # [batch, num_rx, num_ofdm_symbols, num_eff_sc, num_rx_ant]
+
+        h_d, h_u = self.get_per_rx_channels(h_eff_hat)
+        s = self.compute_interference_covariance_matrix(
+            no=no, h_eff_undesired=h_u if interference_whitening else None)
+        # Whiten with L^{-1}, where S = L L^H, so the noise becomes white with unit power.
+        chol, _ = torch.linalg.cholesky_ex(s, check_errors=False)
+        eye = torch.eye(chol.shape[-1], dtype=chol.dtype, device=chol.device)
+        l_inv = torch.linalg.solve_triangular(chol, eye.expand_as(chol), upper=False)
+        h_d, h_u = l_inv @ h_d, l_inv @ h_u
+
+        f = lmmse_matrix(h_d)
+        return self.compute_sinr(h_d, h_u, torch.ones_like(no), f)
+
+
+def _complex(dtype: torch.dtype) -> torch.dtype:
+    return dtype if dtype.is_complex else dtype.to_complex()

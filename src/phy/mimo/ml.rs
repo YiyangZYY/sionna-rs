@@ -120,3 +120,94 @@ pub fn ml_logits<T: Real>(
             }
         });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::philox::complex_normal;
+
+    const QPSK: [f64; 8] = [1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, -1.0];
+
+    fn randn(seed: u64, n: usize) -> Vec<f64> {
+        (0..n as u64)
+            .flat_map(|i| {
+                let (re, im) = complex_normal(seed, i);
+                [f64::from(re), f64::from(im)]
+            })
+            .collect()
+    }
+
+    /// `y = H x` for complex `h [m, s]` and the QPSK points `idx [s]`.
+    fn noiseless(h: &[f64], idx: &[usize], m: usize, s: usize) -> Vec<f64> {
+        let mut y = vec![0.0; 2 * m];
+        for row in 0..m {
+            for col in 0..s {
+                let (hr, hi) = (h[2 * (row * s + col)], h[2 * (row * s + col) + 1]);
+                let (xr, xi) = (QPSK[2 * idx[col]], QPSK[2 * idx[col] + 1]);
+                y[2 * row] += hr * xr - hi * xi;
+                y[2 * row + 1] += hr * xi + hi * xr;
+            }
+        }
+        y
+    }
+
+    #[test]
+    fn one_stream_logits_are_minus_the_distance_to_each_point() {
+        let (batch, m, p) = (3, 2, 4);
+        let (y, h) = (randn(1, batch * m), randn(2, batch * m));
+        for maxlog in [true, false] {
+            let mut out = vec![0.0; batch * p];
+            ml_logits(&mut out, &y, &h, &QPSK, None, batch, m, 1, p, maxlog);
+            for b in 0..batch {
+                for i in 0..p {
+                    let mut d = 0.0;
+                    for row in 0..m {
+                        let k = 2 * (b * m + row);
+                        let (hr, hi) = (h[k], h[k + 1]);
+                        let (xr, xi) = (QPSK[2 * i], QPSK[2 * i + 1]);
+                        d += (y[k] - (hr * xr - hi * xi)).powi(2)
+                            + (y[k + 1] - (hr * xi + hi * xr)).powi(2);
+                    }
+                    assert!((out[b * p + i] + d).abs() < 1e-12, "b={b} i={i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn noiseless_2x2_puts_the_maximum_on_the_sent_points() {
+        let (m, s, p) = (2, 2, 4);
+        let h = randn(3, m * s);
+        for sent in [[0, 3], [2, 1], [1, 1]] {
+            let y = noiseless(&h, &sent, m, s);
+            let (mut maxlog, mut app) = (vec![0.0; s * p], vec![0.0; s * p]);
+            ml_logits(&mut maxlog, &y, &h, &QPSK, None, 1, m, s, p, true);
+            ml_logits(&mut app, &y, &h, &QPSK, None, 1, m, s, p, false);
+            for st in 0..s {
+                for i in 0..p {
+                    let v = maxlog[st * p + i];
+                    if i == sent[st] {
+                        assert_eq!(v, 0.0);
+                    } else {
+                        assert!(v < 0.0);
+                    }
+                    // log-sum-exp is never below the max of its terms.
+                    assert!(app[st * p + i] >= v - 1e-12);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_prior_adds_to_the_logits() {
+        let (m, p) = (2, 4);
+        let (y, h) = (randn(4, m), randn(5, m));
+        let prior = [0.5, -1.0, 2.0, 0.0];
+        let (mut plain, mut with) = (vec![0.0; p], vec![0.0; p]);
+        ml_logits(&mut plain, &y, &h, &QPSK, None, 1, m, 1, p, true);
+        ml_logits(&mut with, &y, &h, &QPSK, Some(&prior), 1, m, 1, p, true);
+        for i in 0..p {
+            assert!((with[i] - plain[i] - prior[i]).abs() < 1e-12);
+        }
+    }
+}
