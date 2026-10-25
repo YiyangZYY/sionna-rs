@@ -25,3 +25,6 @@ Data files copied unchanged from Sionna, each with a README in its folder:
 
   python/sionna_rs/phy/channel/tr38901/data/{v19_2,v16_1,ts_38_101_4_v19_2_2}/{TDL,CDL}-*.json
     (from sionna/phy/channel/tr38901/models/, the 3GPP TR 38.901 / TS 38.101-4 TDL and CDL profiles)
+
+  python/sionna_rs/phy/fec/data/turbo_coeffs.csv
+    (from sionna/phy/fec/turbo/coeffs/, the 3GPP TS 36.212 turbo interleaver coefficients)
