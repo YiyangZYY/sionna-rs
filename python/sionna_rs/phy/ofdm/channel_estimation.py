@@ -644,9 +644,12 @@ class LMMSEChannelEstimator(BaseChannelEstimator):
     def _update_pilot_mask_interp(pilot_mask: np.ndarray) -> np.ndarray:
         return np.where(np.any(pilot_mask == 1, axis=-1, keepdims=True), 1, pilot_mask)
 
+    def _estimate_ls_at_pilot_locations(self, y_pilots: Tensor, no: float | Tensor) -> tuple[Tensor, Tensor]:
+        return _estimate_ls_at_pilot_locations(y_pilots, no, self._pilot_pattern.pilots)
+
     def forward(self, y: Tensor, no: float | Tensor) -> tuple[Tensor, Tensor]:
         y_pilots = self._extract_pilots(y)
-        h_ls, err_var_ls = _estimate_ls_at_pilot_locations(y_pilots, no, self._pilot_pattern.pilots)
+        h_ls, err_var_ls = self._estimate_ls_at_pilot_locations(y_pilots, no)
 
         out_shape = (*h_ls.shape[:-1], self._num_ofdm_symbols, self._num_effective_subcarriers)
         h_hat = h_ls.new_zeros(out_shape)

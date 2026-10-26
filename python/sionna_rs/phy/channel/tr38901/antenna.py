@@ -36,11 +36,9 @@ def _radiation_pattern_38901_table(
     """Radiation power pattern from TR 38.901 Tables 7.3-1 / 7.3-2."""
     theta_3db = theta_3db_deg * (math.pi / 180.0)
     phi_3db = phi_3db_deg * (math.pi / 180.0)
-    sla_v = torch.as_tensor(sla_v_db, dtype=theta.dtype, device=theta.device)
-    a_max = torch.as_tensor(a_max_db, dtype=theta.dtype, device=theta.device)
-    a_v = -torch.minimum(12.0 * ((theta - math.pi / 2.0) / theta_3db) ** 2, sla_v)
-    a_h = -torch.minimum(12.0 * (phi / phi_3db) ** 2, a_max)
-    a_db = -torch.minimum(-(a_v + a_h), a_max) + g_e_max_db
+    a_v = -torch.clamp(12.0 * ((theta - math.pi / 2.0) / theta_3db) ** 2, max=sla_v_db)
+    a_h = -torch.clamp(12.0 * (phi / phi_3db) ** 2, max=a_max_db)
+    a_db = -torch.clamp(-(a_v + a_h), max=a_max_db) + g_e_max_db
     return torch.pow(10.0, a_db / 10.0)
 
 
