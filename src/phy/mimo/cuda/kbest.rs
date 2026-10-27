@@ -263,7 +263,9 @@ pub mod kbest_kernel {
         let shape: Shape<{ [BLOCK] }> = shape![BLOCK];
         let zero: Tile<f32, { [BLOCK] }> = constant(0.0f32, shape);
         let inf: Tile<f32, { [BLOCK] }> = constant(1.0e30f32, shape);
+        let neg_inf: Tile<f32, { [BLOCK] }> = constant(-1.0e30f32, shape);
         let zero_i: Tile<i32, { [BLOCK] }> = constant(0i32, shape);
+        let neg_one_i: Tile<i32, { [BLOCK] }> = constant(-1i32, shape);
         let two_i: Tile<i32, { [BLOCK] }> = constant(2i32, shape);
         let one_i: Tile<i32, { [BLOCK] }> = constant(1i32, shape);
 
@@ -388,6 +390,12 @@ pub mod kbest_kernel {
             let s_tile: Tile<i32, { [BLOCK] }> = s.broadcast(shape);
             let cur_i_off_tile: Tile<i32, { [BLOCK] }> = cur_i_off.broadcast(shape);
 
+            // Walk the candidates in ascending `(distance, index)` order, one step
+            // per output path. Taking the successor of the last winner leaves the
+            // candidate distances untouched, so the scratch array is only ever read.
+            let mut prev_d: Tile<f32, { [BLOCK] }> = neg_inf;
+            let mut prev_c: Tile<i32, { [BLOCK] }> = neg_one_i;
+
             for out_p in 0i32..num_paths_next {
                 let mut best_d: Tile<f32, { [BLOCK] }> = inf;
                 let mut best_c: Tile<i32, { [BLOCK] }> = zero_i;
@@ -396,27 +404,17 @@ pub mod kbest_kernel {
                         unsafe { load_slot_f32_tok::<BLOCK>(work_f, cand_off + c, rows, b0, tok) };
                     let cd: Tile<f32, { [BLOCK] }> = ld_c.0;
                     tok = ld_c.1;
-                    let better: Tile<bool, { [BLOCK] }> = lt_tile(cd, best_d);
+                    let c_tile: Tile<i32, { [BLOCK] }> = c.broadcast(shape);
+                    // Not yet taken: `(cd, c)` is after `(prev_d, prev_c)`.
+                    let after: Tile<bool, { [BLOCK] }> =
+                        gt_tile(cd, prev_d) | (eq_tile(cd, prev_d) & gt_tile(c_tile, prev_c));
+                    // Ties keep the first `c`, since `c` ascends and the test is strict.
+                    let better: Tile<bool, { [BLOCK] }> = after & lt_tile(cd, best_d);
                     best_d = select(better, cd, best_d);
-                    best_c = select(better, c.broadcast(shape), best_c);
+                    best_c = select(better, c_tile, best_c);
                 }
-                for c in 0i32..num_cand {
-                    let ld_c: (Tile<f32, { [BLOCK] }>, Token) =
-                        unsafe { load_slot_f32_tok::<BLOCK>(work_f, cand_off + c, rows, b0, tok) };
-                    let cd: Tile<f32, { [BLOCK] }> = ld_c.0;
-                    tok = ld_c.1;
-                    let chosen: Tile<bool, { [BLOCK] }> = eq_tile(best_c, c.broadcast(shape));
-                    tok = unsafe {
-                        store_slot_f32_tok::<BLOCK>(
-                            work_f,
-                            cand_off + c,
-                            rows,
-                            b0,
-                            select(chosen, inf, cd),
-                            tok,
-                        )
-                    };
-                }
+                prev_d = best_d;
+                prev_c = best_c;
 
                 tok = unsafe {
                     store_slot_f32_tok::<BLOCK>(work_f, next_d_off + out_p, rows, b0, best_d, tok)

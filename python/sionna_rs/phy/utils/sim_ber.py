@@ -1,0 +1,167 @@
+"""The Monte-Carlo BER and BLER sweep.
+
+Follows `sim_ber` in Sionna 2.2.1's `sionna/phy/utils/misc.py` (kind py: it
+drives the blocks, which do the work).
+"""
+
+import time
+from collections.abc import Callable, Sequence
+from enum import IntEnum
+
+import numpy as np
+import torch
+from torch import Tensor
+
+from sionna_rs.phy.utils.metrics import count_block_errors, count_errors
+from sionna_rs.phy.utils.misc import hard_decisions
+
+__all__ = ["sim_ber", "SimStatus"]
+
+
+class SimStatus(IntEnum):
+    """Why a given Eb/N0 point stopped."""
+
+    NOT_RUN = 0
+    REACHED_TARGET_BIT_ERRORS = 1
+    REACHED_TARGET_BLOCK_ERRORS = 2
+    REACHED_MAX_ITER = 3
+    NO_ERRORS = 4  # error free, so early stopping ends the sweep
+    REACHED_TARGET_BER = 5
+    REACHED_TARGET_BLER = 6
+    STOPPED_BY_CALLBACK = 7
+
+
+_HEADER = (f"{'EbNo [dB]':>10}{'BER':>12}{'BLER':>12}{'bit errors':>13}{'bits':>13}"
+           f"{'block errors':>15}{'blocks':>13}{'time [s]':>11}{'status':>28}")
+
+
+def _row(ebno_db: float, bit_err: int, blk_err: int, n_bits: int, n_blocks: int,
+         secs: float, status: SimStatus) -> str:
+    ber = bit_err / n_bits if n_bits else 0.0
+    bler = blk_err / n_blocks if n_blocks else 0.0
+    return (f"{ebno_db:>10.3f}{ber:>12.4e}{bler:>12.4e}{bit_err:>13d}{n_bits:>13d}"
+            f"{blk_err:>15d}{n_blocks:>13d}{secs:>11.1f}{status.name:>28}")
+
+
+def sim_ber(
+    mc_fun: Callable[..., tuple[Tensor, Tensor]],
+    ebno_dbs: Sequence[float] | np.ndarray | Tensor,
+    batch_size: int,
+    max_mc_iter: int,
+    soft_estimates: bool = False,
+    num_target_bit_errors: int | None = None,
+    num_target_block_errors: int | None = None,
+    target_ber: float | None = None,
+    target_bler: float | None = None,
+    early_stop: bool = True,
+    verbose: bool = True,
+    forward_keyboard_interrupt: bool = True,
+    callback: Callable | None = None,
+    dtype: torch.dtype = torch.float64,
+    device: torch.device | str | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Simulates `mc_fun` over `ebno_dbs` and returns the BER and BLER at each point.
+
+    At every Eb/N0, batches of `batch_size` run until enough errors have been
+    counted or `max_mc_iter` batches are done; the sweep itself stops early at
+    the first point that is error free or that meets `target_ber` / `target_bler`.
+
+    :param mc_fun: called as `mc_fun(batch_size=..., ebno_db=...)`, returning the
+        transmitted bits and the receiver's estimate, both of the same shape.
+        Blocks are the rows along the last axis.
+    :param soft_estimates: the second return value is LLRs, to be hard-decided here.
+    :param num_target_bit_errors, num_target_block_errors: move to the next point
+        once a count is reached.
+    :param target_ber, target_bler: end the sweep at the first point below these;
+        they need `early_stop`.
+    :param callback: called as `callback(mc_iter, snr_idx, ebno_dbs, bit_errors,
+        block_errors, nb_bits, nb_blocks)`; returning `"next"` moves to the next
+        point and `"stop"` ends the sweep.
+    :return: `(ber, bler)`, each `[len(ebno_dbs)]`. Points not reached hold zero.
+    """
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size}")
+    if max_mc_iter <= 0:
+        raise ValueError(f"max_mc_iter must be positive, got {max_mc_iter}")
+    if not early_stop and (target_ber is not None or target_bler is not None):
+        print("Warning: target_ber and target_bler are ignored without early_stop.")
+
+    ebno_dbs = torch.as_tensor(np.asarray(ebno_dbs, dtype=np.float64)).to(dtype=dtype, device=device)
+    num_points = ebno_dbs.shape[0]
+    bit_errors, block_errors = np.zeros(num_points, np.int64), np.zeros(num_points, np.int64)
+    nb_bits, nb_blocks = np.zeros(num_points, np.int64), np.zeros(num_points, np.int64)
+    status = [SimStatus.NOT_RUN] * num_points
+
+    def counts() -> tuple[Tensor, ...]:
+        return tuple(torch.from_numpy(a.copy()) for a in (bit_errors, block_errors, nb_bits, nb_blocks))
+
+    snr_idx = 0
+    try:
+        for snr_idx in range(num_points):
+            start = time.perf_counter()
+            stop_sweep = False
+            for mc_iter in range(max_mc_iter):
+                with torch.no_grad():
+                    b, b_hat = mc_fun(batch_size=batch_size, ebno_db=ebno_dbs[snr_idx])
+                if not (isinstance(b, Tensor) and isinstance(b_hat, Tensor)):
+                    raise TypeError("mc_fun must return two tensors")
+                if b.ndim == 0 or b.numel() == 0:
+                    raise ValueError("mc_fun must return a non-empty bit dimension")
+                if soft_estimates:
+                    b_hat = hard_decisions(b_hat)
+
+                bit_errors[snr_idx] += int(count_errors(b, b_hat))
+                block_errors[snr_idx] += int(count_block_errors(b, b_hat))
+                nb_bits[snr_idx] += b.numel()
+                nb_blocks[snr_idx] += b[..., -1].numel()
+
+                if callback is not None:
+                    action = callback(mc_iter, snr_idx, ebno_dbs, *counts())
+                    if action in ("next", "stop"):
+                        status[snr_idx] = SimStatus.STOPPED_BY_CALLBACK
+                        stop_sweep = action == "stop"
+                        break
+
+                if num_target_bit_errors is not None and bit_errors[snr_idx] >= num_target_bit_errors:
+                    status[snr_idx] = SimStatus.REACHED_TARGET_BIT_ERRORS
+                    break
+                if num_target_block_errors is not None and block_errors[snr_idx] >= num_target_block_errors:
+                    status[snr_idx] = SimStatus.REACHED_TARGET_BLOCK_ERRORS
+                    break
+            else:
+                status[snr_idx] = SimStatus.REACHED_MAX_ITER
+
+            if early_stop and status[snr_idx] is SimStatus.REACHED_MAX_ITER:
+                ber_i = bit_errors[snr_idx] / nb_bits[snr_idx]
+                bler_i = block_errors[snr_idx] / nb_blocks[snr_idx]
+                if bit_errors[snr_idx] == 0 and block_errors[snr_idx] == 0:
+                    status[snr_idx], stop_sweep = SimStatus.NO_ERRORS, True
+                elif target_ber is not None and ber_i < target_ber:
+                    status[snr_idx], stop_sweep = SimStatus.REACHED_TARGET_BER, True
+                elif target_bler is not None and bler_i < target_bler:
+                    status[snr_idx], stop_sweep = SimStatus.REACHED_TARGET_BLER, True
+
+            if verbose:
+                if snr_idx == 0:
+                    print(_HEADER)
+                    print("-" * len(_HEADER))
+                print(_row(float(ebno_dbs[snr_idx]), int(bit_errors[snr_idx]), int(block_errors[snr_idx]),
+                           int(nb_bits[snr_idx]), int(nb_blocks[snr_idx]),
+                           time.perf_counter() - start, status[snr_idx]))
+
+            if stop_sweep:
+                if verbose:
+                    print(f"\nSimulation stopped at Eb/N0 = {float(ebno_dbs[snr_idx]):.1f} dB "
+                          f"({status[snr_idx].name}).\n")
+                break
+
+    except KeyboardInterrupt:
+        if forward_keyboard_interrupt:
+            raise
+        print(f"\nSimulation stopped by the user at Eb/N0 = {float(ebno_dbs[snr_idx]):.1f} dB.")
+
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ber = np.nan_to_num(bit_errors / nb_bits, nan=0.0, posinf=0.0)
+        bler = np.nan_to_num(block_errors / nb_blocks, nan=0.0, posinf=0.0)
+    to_t = lambda a: torch.from_numpy(a).to(dtype=dtype, device=device)  # noqa: E731
+    return to_t(ber), to_t(bler)
