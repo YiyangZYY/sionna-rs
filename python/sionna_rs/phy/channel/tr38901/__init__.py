@@ -13,7 +13,15 @@ from sionna_rs.phy.channel.tr38901.channel_coefficients import (
     Rays,
     Topology,
 )
+from sionna_rs.phy.channel.tr38901.lsp import LSP, LSPGenerator
+from sionna_rs.phy.channel.tr38901.rays import RaysGenerator
+from sionna_rs.phy.channel.tr38901.spatial_consistency import (
+    spatial_consistency_correlation_matrix,
+    spatial_consistency_matrix_sqrt,
+)
+from sionna_rs.phy.channel.tr38901.system_level_scenario import SystemLevelScenario
 from sionna_rs.phy.channel.tr38901.tdl import TDL
+from sionna_rs.phy.channel.tr38901.uma_scenario import UMaScenario
 
 __all__ = [
     "Antenna",
@@ -22,8 +30,15 @@ __all__ = [
     "AntennaPanel",
     "CDL",
     "ChannelCoefficientsGenerator",
+    "LSP",
+    "LSPGenerator",
     "PanelArray",
     "Rays",
+    "RaysGenerator",
+    "SystemLevelScenario",
     "TDL",
     "Topology",
+    "UMaScenario",
+    "spatial_consistency_correlation_matrix",
+    "spatial_consistency_matrix_sqrt",
 ]
