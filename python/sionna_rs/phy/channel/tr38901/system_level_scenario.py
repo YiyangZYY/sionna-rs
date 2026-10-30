@@ -39,6 +39,8 @@ class SystemLevelScenario(nn.Module):
 
     # Scenario family, which selects the spatial-consistency distances.
     KIND = ""
+    # Which UTs sit in a car, `[batch, num_ut]`. Only RMa has cars.
+    in_car = None
 
     def __init__(
         self,

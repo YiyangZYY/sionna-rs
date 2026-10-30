@@ -5,9 +5,8 @@ Follows `LSP` and `LSPGenerator` in Sionna 2.2.1's
 log-normal, so they are drawn in the log domain, correlated there both across
 LSPs of one link (Step 4) and across UTs by distance (WINNER II 3.3.1), then
 mapped back. Path loss follows Section 7.4.1 with the O2I penetration of
-Section 7.4.3.
-
-The RMa car-penetration loss of Section 7.4.3.2 arrives with the RMa scenario.
+Section 7.4.3, and the car penetration loss of Section 7.4.3.2 for RMa UTs
+that sit in a car.
 """
 
 from dataclasses import dataclass
@@ -121,12 +120,24 @@ class LSPGenerator(nn.Module):
         return LSP(**values, pathloss=pathloss)
 
     def pathloss(self) -> Tensor:
-        """Total path loss [dB] of each link: basic plus O2I penetration."""
+        """Total path loss [dB] of each link: basic, O2I and car penetration."""
         s = self._scenario
-        pl_b = s.basic_pathloss
-        if not s.o2i_pathloss_enabled:
-            return pl_b
-        return pl_b + self._o2i_loss()
+        pl = s.basic_pathloss
+        if s.o2i_pathloss_enabled:
+            pl = pl + self._o2i_loss()
+        if s.in_car is not None:
+            pl = pl + self._car_loss()
+        return pl
+
+    def _car_loss(self) -> Tensor:
+        """The car penetration loss [dB] of Section 7.4.3.2, zero outside a car.
+
+        Normal with a 5 dB std around the window type's mean, drawn once per UT
+        and shared by all of its links.
+        """
+        s = self._scenario
+        sample = 5.0 * self._randn((s.batch_size, 1, s.num_ut)) + s.car_penetration_loss_mean
+        return sample.expand(-1, s.num_bs, -1) * s.in_car.unsqueeze(1).to(self._dtype)
 
     # ------------------------------------------------------- O2I penetration
 
