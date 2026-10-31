@@ -13,6 +13,10 @@ from sionna_rs.phy.channel.tr38901.channel_coefficients import (
     Rays,
     Topology,
 )
+from sionna_rs.phy.channel.tr38901.inf import InF
+from sionna_rs.phy.channel.tr38901.inf_scenario import InFScenario
+from sionna_rs.phy.channel.tr38901.inh import InH
+from sionna_rs.phy.channel.tr38901.inh_scenario import InHScenario
 from sionna_rs.phy.channel.tr38901.lsp import LSP, LSPGenerator
 from sionna_rs.phy.channel.tr38901.rays import RaysGenerator
 from sionna_rs.phy.channel.tr38901.rma import RMa
@@ -36,6 +40,10 @@ __all__ = [
     "AntennaPanel",
     "CDL",
     "ChannelCoefficientsGenerator",
+    "InF",
+    "InFScenario",
+    "InH",
+    "InHScenario",
     "LSP",
     "LSPGenerator",
     "PanelArray",

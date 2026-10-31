@@ -24,6 +24,7 @@ from sionna_rs.phy.channel.utils import rad_2_deg, wrap_angle_0_360
 __all__ = ["SystemLevelScenario"]
 
 # The correlation distance of the LoS state itself, per scenario (Table 7.6.3.1-2).
+# InF derives its own from the clutter size.
 _LOS_STATE_CORR_DIST = {"umi": 50.0, "uma": 50.0, "rma": 60.0, "inh": 10.0}
 # The correlation distance of the indoor depth (Section 7.6.3.1).
 _INDOOR_DEPTH_CORR_DIST = 25.0
@@ -122,6 +123,22 @@ class SystemLevelScenario(nn.Module):
     @property
     def o2i_pathloss_enabled(self) -> bool:
         return True
+
+    @property
+    def native_indoor(self) -> bool:
+        """The whole scenario is indoors (InH, InF).
+
+        Every UT must then be indoor, every link lies entirely inside, and all
+        UTs share one spatial-correlation region.
+        """
+        return False
+
+    @property
+    def los_state_correlation_distance(self) -> Tensor:
+        """The correlation distance of the LoS state [m] (Table 7.6.3.1-2)."""
+        if self.KIND not in _LOS_STATE_CORR_DIST:
+            raise ValueError(f"no LoS-state correlation distance for scenario {self.KIND!r}")
+        return self._real(_LOS_STATE_CORR_DIST[self.KIND])
 
     # Named by the subclass.
     los_parameter_file = ""
@@ -227,6 +244,8 @@ class SystemLevelScenario(nn.Module):
                 raise TypeError("in_state must be a bool tensor")
             if in_state.shape != self.ut_loc.shape[:2]:
                 raise ValueError("in_state must have shape [batch, num_ut]")
+            if self.native_indoor and not bool(in_state.all()):
+                raise ValueError(f"every UT of an {type(self).__name__} must be indoor")
             self.indoor = in_state
             updated = True
         elif self.indoor is None:
@@ -240,12 +259,17 @@ class SystemLevelScenario(nn.Module):
             self.ut_spatial_region_ids = self._per_ut_ids(ut_spatial_region_ids,
                                                    "ut_spatial_region_ids")
             updated = True
+        elif self.ut_spatial_region_ids is None and self.native_indoor:
+            self.ut_spatial_region_ids = torch.zeros_like(self.indoor, dtype=torch.int64)
         elif self.ut_spatial_region_ids is None:
             # One region per 3 m floor, which separates floors but not buildings.
             floors = torch.round((self.h_ut - 1.5) / 3.0).to(torch.int64)
             self.ut_spatial_region_ids = torch.where(self.indoor, floors,
                                               torch.zeros_like(floors))
 
+        if distance_2d_in is not None and self.native_indoor:
+            raise ValueError(f"distance_2d_in does not apply to {type(self).__name__}, "
+                             "whose links lie entirely indoors")
         if los is not None or distance_2d_in is not None:
             updated = True
         if los is not None:
@@ -410,18 +434,20 @@ class SystemLevelScenario(nn.Module):
 
     def _sample_correlated_los(self) -> Tensor:
         """Draw the LoS state from a spatially correlated Gaussian copula."""
-        if self.KIND not in _LOS_STATE_CORR_DIST:
-            raise ValueError(f"no LoS-state correlation distance for scenario {self.KIND!r}")
         uniform = correlated_uniform(
             (self.batch_size, self.num_bs, self.num_ut, 1),
             self.matrix_ut_distance_2d.unsqueeze(1),
-            self._real(_LOS_STATE_CORR_DIST[self.KIND]),
+            self.los_state_correlation_distance,
             states=self.ut_spatial_region_ids.unsqueeze(1), generator=self._generator,
         )
         return uniform.squeeze(-1) < self.los_probability
 
     def _sample_indoor_distance(self, distance_2d_in: Tensor | None) -> None:
         """Draw how far an indoor UT sits inside its building (Section 7.4.3.1)."""
+        if self.native_indoor:
+            # The whole link is inside; there is no outdoor part.
+            self.distance_2d_in, self.distance_3d_in = self.distance_2d, self.distance_3d
+            return
         if distance_2d_in is not None:
             self._raw_distance_2d_in = self._expand_given_indoor_distance(distance_2d_in)
         elif self._raw_distance_2d_in is None:
