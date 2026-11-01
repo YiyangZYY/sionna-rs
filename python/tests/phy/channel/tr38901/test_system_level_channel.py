@@ -72,14 +72,26 @@ def fixture_channel(model, direction, device="cpu"):
     return channel
 
 
-@pytest.mark.parametrize("model, direction",
-                         [("uma", "downlink"), ("uma", "uplink"), ("rma", "downlink")])
+@pytest.mark.parametrize("model, direction, blockage",
+                         [("uma", "downlink", None), ("uma", "uplink", None),
+                          ("rma", "downlink", None), ("uma", "downlink", "a"),
+                          ("uma", "uplink", "b")])
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=gpu)])
-def test_composition_matches_sionna(f, model, direction, device):
-    prefix = f"{model}_{direction}"
+def test_composition_matches_sionna(f, model, direction, blockage, device):
+    prefix = f"{model}_{direction}" + (f"_blockage_{blockage}" if blockage else "")
     as_tensor = lambda name: torch.from_numpy(f[name]).to(device, torch.float64)  # noqa: E731
     lsp = LSP(**{name: as_tensor(f"{prefix}_lsp_{name}") for name in LSP_NAMES})
     rays = Rays(**{name: as_tensor(f"{prefix}_rays_{name}") for name in RAY_NAMES})
+    if blockage:
+        # Recorded in the downlink view, before the channel turns them round.
+        rays.strongest_clusters = torch.from_numpy(
+            f[f"{prefix}_rays_strongest_cluster_indices"]).to(device)
+        rays.los_blockage_loss_db = as_tensor(f"{prefix}_rays_los_blockage_loss_db")
+        rays.blockage_in_powers = bool(f[f"{prefix}_rays_blockage_in_powers"])
+        loss = as_tensor(f"{prefix}_rays_blockage_loss_db")
+        # Model A's loss is per cluster, already in the powers.
+        rays.blockage_loss_db = (loss.unsqueeze(-1).expand_as(rays.aoa)
+                                 if rays.blockage_in_powers else loss)
 
     channel = fixture_channel(model, direction, device)
     a, tau, _ = channel._channel(lsp, rays, NUM_TIME_STEPS, SAMPLING_FREQUENCY)

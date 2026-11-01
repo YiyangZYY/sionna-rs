@@ -16,11 +16,11 @@ Differences from Sionna:
   `(batch_size, num_time_steps, sampling_frequency)`, so
   `GenerateOFDMChannel` and `GenerateTimeChannel` can drive it. The batch size
   is the topology's.
-- spatial consistency is the scenario's `spatial_consistency` argument.
+- spatial consistency is the scenario's `spatial_consistency` argument, and
+  blockage a model object, `blockage=BlockageModelA("portrait")`, instead of
+  Sionna's `enable_blockage` and `blockage_*` arguments.
 - no `show_topology` (plotting stays out of the engine), and no
   pre-allocated topology buffers (CUDA-graph capture lives in `links/`).
-
-TODO: the blockage of Section 7.6.4 (`blockage.py`) is not ported yet.
 """
 
 from dataclasses import replace
@@ -51,6 +51,8 @@ class SystemLevelChannel(nn.Module):
     :param scenario: a `UMaScenario`, `UMiScenario` or `RMaScenario`.
     :param always_generate_lsp: draw fresh LSPs on every call. Otherwise one
         LSP realisation is drawn per topology and reused until it changes.
+    :param blockage: a `BlockageModelA` or `BlockageModelB` (Section 7.6.4), or
+        `None` for no blockage.
 
     Call `set_topology` first. A call returns `(a, tau)`, plus the rays in the
     TX/RX view when `return_rays` is set:
@@ -59,13 +61,13 @@ class SystemLevelChannel(nn.Module):
     - `tau`: `[batch, num_rx, num_tx, num_paths]`, path delays [s].
     """
 
-    def __init__(self, scenario, always_generate_lsp: bool = False):
+    def __init__(self, scenario, always_generate_lsp: bool = False, blockage=None):
         super().__init__()
         self.scenario = scenario
         self.always_generate_lsp = bool(always_generate_lsp)
         self.return_rays = False
         self._lsp_generator = LSPGenerator(scenario)
-        self._rays_generator = RaysGenerator(scenario)
+        self._rays_generator = RaysGenerator(scenario, blockage=blockage)
         if scenario.direction == "uplink":
             tx_array, rx_array = scenario.ut_array, scenario.bs_array
         else:
@@ -127,13 +129,16 @@ class SystemLevelChannel(nn.Module):
 
         if s.direction == "uplink":
             # The UT transmits: what arrived at the UT now departs from it.
+            optional = lambda x: None if x is None else _swap_bs_ut(x)  # noqa: E731
             rays = replace(
                 rays,
                 delays=_swap_bs_ut(rays.delays), powers=_swap_bs_ut(rays.powers),
                 aoa=_swap_bs_ut(rays.aod), aod=_swap_bs_ut(rays.aoa),
                 zoa=_swap_bs_ut(rays.zod), zod=_swap_bs_ut(rays.zoa),
-                xpr=_swap_bs_ut(rays.xpr),
-                phases=None if rays.phases is None else _swap_bs_ut(rays.phases),
+                xpr=_swap_bs_ut(rays.xpr), phases=optional(rays.phases),
+                strongest_clusters=optional(rays.strongest_clusters),
+                blockage_loss_db=optional(rays.blockage_loss_db),
+                los_blockage_loss_db=optional(rays.los_blockage_loss_db),
             )
             topology = replace(
                 topology,

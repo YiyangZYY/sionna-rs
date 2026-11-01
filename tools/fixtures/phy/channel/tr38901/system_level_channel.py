@@ -6,10 +6,12 @@ realisation of each, with the initial phases of Step 10 fixed too, and the
 channel Sionna builds from them. Given the same LSPs, rays and phases, the
 channel is deterministic: the test feeds them to sionna-rs and expects the same
 coefficients and delays. It covers the uplink transposition, the moving end,
-the orientations of each end, and Step 12.
+the orientations of each end, Step 12, and blockage: model A (losses folded
+into the cluster powers) on a downlink, model B (per-ray losses) on an uplink.
 
-The random inputs are rounded to float32 before Sionna uses them, so they can
-be stored as float32 without changing what either side computes.
+The random inputs are rounded to float32 (the phases to float16) before Sionna
+uses them, so they can be stored that way without changing what either side
+computes.
 
     python tools/fixtures/phy/channel/tr38901/system_level_channel.py
 """
@@ -45,6 +47,12 @@ IN_STATE = [[False, False, True]]
 LOS = [[[True, False, False], [False, True, False]]]
 DISTANCE_2D_IN = [[0.0, 0.0, 6.0]]
 IN_CAR = [[True, False, False]]
+# Model B screens: a person between UT 0 and BS 0, and a truck beside UT 1.
+SCREEN_CENTERS = [[75.0, 28.1, 1.5], [-146.0, 216.0, 2.0]]
+SCREEN_WIDTHS = [1.0, 8.0]
+SCREEN_HEIGHTS = [2.0, 3.5]
+# The optional ray fields blockage adds.
+BLOCKAGE_NAMES = ("strongest_cluster_indices", "blockage_loss_db", "los_blockage_loss_db")
 
 
 def round_to_float32(x):
@@ -63,11 +71,21 @@ class RecordingRays(torch.nn.Module):
     def forward(self, lsp):
         rays = self.inner(lsp)
         rays.phases = (torch.rand((*rays.aoa.shape, 4), generator=self.generator, **F64)
-                       * (2.0 * math.pi) - math.pi)
+                       * (2.0 * math.pi) - math.pi).to(torch.float16).to(torch.float64)
         for name in RAY_NAMES:
             setattr(rays, name, round_to_float32(getattr(rays, name)))
+        for name in BLOCKAGE_NAMES[1:]:
+            if getattr(rays, name) is not None:
+                setattr(rays, name, round_to_float32(getattr(rays, name)))
         # The channel transposes the rays in place for the uplink, so copy now.
         self.recorded = {name: getattr(rays, name).clone() for name in RAY_NAMES}
+        if rays.blockage_loss_db is not None:
+            self.recorded.update({name: getattr(rays, name).clone() for name in BLOCKAGE_NAMES})
+            self.recorded["blockage_in_powers"] = torch.tensor(
+                rays.blockage_loss_applied_to_powers)
+            if rays.blockage_loss_applied_to_powers:
+                # Model A: one loss per cluster, repeated over its rays.
+                self.recorded["blockage_loss_db"] = self.recorded["blockage_loss_db"][..., 0]
         return rays
 
 
@@ -81,11 +99,22 @@ def antenna_arrays():
     return ut_array, bs_array
 
 
-def run(model, direction, seed):
+def run(model, direction, seed, blockage=None):
     torch.manual_seed(seed)
     ut_array, bs_array = antenna_arrays()
+    if blockage == "A":
+        blockage_args = dict(enable_blockage=True, blockage_model="A",
+                             blockage_self_blocking="portrait")
+    elif blockage == "B":
+        blockage_args = dict(enable_blockage=True, blockage_model="B",
+                             blockage_screen_centers=torch.tensor(SCREEN_CENTERS, **F64),
+                             blockage_screen_widths=torch.tensor(SCREEN_WIDTHS, **F64),
+                             blockage_screen_heights=torch.tensor(SCREEN_HEIGHTS, **F64))
+    else:
+        blockage_args = {}
     if model == "uma":
-        channel = UMa(CARRIER_FREQUENCY, "low", ut_array, bs_array, direction, **D)
+        channel = UMa(CARRIER_FREQUENCY, "low", ut_array, bs_array, direction, **D,
+                      **blockage_args)
         extra = {}
     else:
         channel = RMa(CARRIER_FREQUENCY, ut_array, bs_array, direction, **D)
@@ -104,12 +133,14 @@ def run(model, direction, seed):
     channel._ray_sampler = recorder
     a, tau = channel(NUM_TIME_STEPS, SAMPLING_FREQUENCY)
 
-    prefix = f"{model}_{direction}"
+    prefix = f"{model}_{direction}" + (f"_blockage_{blockage.lower()}" if blockage else "")
     out = {f"{prefix}_a": a.numpy(), f"{prefix}_tau": tau.numpy()}
     for name in LSP_NAMES:
         out[f"{prefix}_lsp_{name}"] = getattr(channel._lsp, name).to(torch.float32).numpy()
     for name, value in recorder.recorded.items():
-        out[f"{prefix}_rays_{name}"] = value.to(torch.float32).numpy()
+        if value.is_floating_point():
+            value = value.to(torch.float16 if name == "phases" else torch.float32)
+        out[f"{prefix}_rays_{name}"] = value.numpy()
     return out
 
 
@@ -119,6 +150,8 @@ def main():
         (("uma", "downlink"), ("uma", "uplink"), ("rma", "downlink"))
     ):
         arrays.update(run(model, direction, seed))
+    arrays.update(run("uma", "downlink", 3, blockage="A"))
+    arrays.update(run("uma", "uplink", 4, blockage="B"))
 
     OUT.mkdir(parents=True, exist_ok=True)
     path = OUT / "system_level_channel.npz"

@@ -7,6 +7,7 @@ from sionna_rs.phy.channel.tr38901.antenna import (
     AntennaPanel,
     PanelArray,
 )
+from sionna_rs.phy.channel.tr38901.blockage import BlockageModelA, BlockageModelB
 from sionna_rs.phy.channel.tr38901.cdl import CDL
 from sionna_rs.phy.channel.tr38901.channel_coefficients import (
     ChannelCoefficientsGenerator,
@@ -38,6 +39,8 @@ __all__ = [
     "AntennaArray",
     "AntennaElement",
     "AntennaPanel",
+    "BlockageModelA",
+    "BlockageModelB",
     "CDL",
     "ChannelCoefficientsGenerator",
     "InF",

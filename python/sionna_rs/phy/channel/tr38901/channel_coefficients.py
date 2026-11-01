@@ -18,7 +18,16 @@ SPEED_OF_LIGHT = 299_792_458.0
 
 @dataclass
 class Rays:
-    """Cluster delays, powers, ray arrival/departure angles and XPR."""
+    """Cluster delays, powers, ray arrival/departure angles and XPR.
+
+    The optional fields come from the system-level `RaysGenerator`:
+    `phases` the Step 10 initial phases (drawn here when `None`),
+    `strongest_clusters` the two clusters Step 11 splits into sub-clusters
+    (the two most powerful when `None`), and the blockage of Section 7.6.4:
+    `blockage_loss_db` per ray, `[..., num_clusters, num_rays]`, applied here
+    as an amplitude unless `blockage_in_powers` says it is already in
+    `powers`, and `los_blockage_loss_db` for the LoS ray, `[batch, tx, rx]`.
+    """
 
     delays: Tensor
     powers: Tensor
@@ -28,6 +37,10 @@ class Rays:
     zod: Tensor
     xpr: Tensor
     phases: Tensor | None = None
+    strongest_clusters: Tensor | None = None
+    blockage_loss_db: Tensor | None = None
+    blockage_in_powers: bool = False
+    los_blockage_loss_db: Tensor | None = None
 
 
 @dataclass
@@ -255,6 +268,8 @@ class ChannelCoefficientsGenerator(nn.Module):
         h_array = self._array_offsets(topology, rays.aoa, rays.aod, rays.zoa, rays.zod)
         h_doppler = self._doppler_matrix(topology, rays.aoa, rays.aod, rays.zoa, rays.zod, t)
         h_full = (h_field * h_array).unsqueeze(-1) * h_doppler.unsqueeze(-2).unsqueeze(-2)
+        if rays.blockage_loss_db is not None and not rays.blockage_in_powers:
+            h_full = h_full * self._amplitude(rays.blockage_loss_db, h_full.dim())
         p_scale = torch.sqrt(rays.powers / h_full.shape[4])
         for _ in range(h_full.dim() - p_scale.dim()):
             p_scale = p_scale.unsqueeze(-1)
@@ -264,7 +279,13 @@ class ChannelCoefficientsGenerator(nn.Module):
                              c_ds: Tensor | None) -> tuple[Tensor, Tensor]:
         if self._subclustering:
             assert c_ds is not None
-            strongest = torch.argsort(rays.powers, dim=-1, descending=True)
+            if rays.strongest_clusters is None:
+                strongest = torch.argsort(rays.powers, dim=-1, descending=True)
+            else:
+                # Chosen before blockage weakened them; the rest by power.
+                rest = rays.powers.scatter(-1, rays.strongest_clusters, -math.inf)
+                rest = torch.argsort(rest, dim=-1, descending=True)[..., :-2]
+                strongest = torch.cat([rays.strongest_clusters, rest], dim=-1)
             s2, s_rest = strongest[..., :2], strongest[..., 2:]
             d_sorted = torch.gather(rays.delays, dim=3, index=strongest)
             offsets = self._sub_cl_delay_offsets.reshape([1] * (d_sorted.dim() - 1) + [-1, 1])
@@ -310,11 +331,18 @@ class ChannelCoefficientsGenerator(nn.Module):
         h_delay = h_delay.unsqueeze(3).unsqueeze(4).unsqueeze(5).unsqueeze(6)
         return h_field * h_array * h_doppler * h_delay
 
+    def _amplitude(self, loss_db: Tensor, ndim: int) -> Tensor:
+        """The amplitude factor of a loss [dB], padded to `ndim` dimensions."""
+        amplitude = torch.pow(10.0, -loss_db / 20.0).to(self._cdtype)
+        return amplitude.reshape(*amplitude.shape, *([1] * (ndim - amplitude.dim())))
+
     def _step_11(self, phi: Tensor, topology: Topology, k_factor: Tensor,
                  rays: Rays, t: Tensor, c_ds: Tensor | None) -> tuple[Tensor, Tensor]:
         h_full = self._step_11_nlos(phi, topology, rays, t)
         h_nlos, delays_nlos = self._step_11_reduce_nlos(h_full, rays, c_ds)
         h_los_comp = self._step_11_los(topology, t)
+        if rays.los_blockage_loss_db is not None:
+            h_los_comp = h_los_comp * self._amplitude(rays.los_blockage_loss_db, h_los_comp.dim())
 
         kf = k_factor
         for _ in range(h_los_comp.dim() - kf.dim()):

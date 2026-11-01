@@ -12,7 +12,10 @@ spatially correlated field instead of an independent one (Sections 7.6.3.1 and
 7.6.3.4). The fields belong to one topology snapshot and are not kept across
 updates.
 
-The blockage of Section 7.6.4 arrives with `blockage.py`.
+With a `blockage` model (Section 7.6.4, `blockage.py`) the arrival angles at
+the UT are turned into losses after Step 8: model A's cluster losses scale the
+cluster powers, model B's ray losses go to Step 11 with the rays. The two
+clusters Step 11 splits are chosen before blockage weakens them.
 """
 
 import math
@@ -48,12 +51,14 @@ class RaysGenerator(nn.Module):
 
     `topology_updated()` must run after every change to the scenario, since it
     recomputes the cluster mask and the spatial correlation factors.
-    `spatial_consistency` defaults to the scenario's own setting.
+    `spatial_consistency` defaults to the scenario's own setting; `blockage`
+    is a `BlockageModelA`, a `BlockageModelB` or `None`.
     """
 
-    def __init__(self, scenario, spatial_consistency: bool | None = None):
+    def __init__(self, scenario, spatial_consistency: bool | None = None, blockage=None):
         super().__init__()
         self._scenario = scenario
+        self.blockage = blockage
         self._dtype = scenario._dtype
         self._device = scenario._device
         self._spatial_consistency = (scenario.spatial_consistency_enabled
@@ -78,27 +83,46 @@ class RaysGenerator(nn.Module):
         """Recompute the cluster mask and correlation factors after a change."""
         self._cluster_mask = self._compute_cluster_mask()
         self._fields.topology_updated()
+        if self.blockage is not None:
+            self.blockage.topology_updated(self._scenario)
 
     def forward(self, lsp: LSP) -> Rays:
         """The clusters and rays of every link, from one LSP realisation."""
         delays, unscaled_delays, order = self._cluster_delays(lsp.ds, lsp.k_factor)
         powers, angle_powers = self._cluster_powers(lsp.ds, lsp.k_factor,
                                                     unscaled_delays, order)
-        aoa = self._azimuth_angles(lsp.asa, lsp.k_factor, angle_powers, "aoa", order)
-        aod = self._azimuth_angles(lsp.asd, lsp.k_factor, angle_powers, "aod", order)
-        zoa = self._zenith_angles(lsp.zsa, lsp.k_factor, angle_powers, "zoa", order)
-        zod = self._zenith_angles(lsp.zsd, lsp.k_factor, angle_powers, "zod", order)
+        aoa, cluster_aoa = self._azimuth_angles(lsp.asa, lsp.k_factor, angle_powers, "aoa",
+                                                order)
+        aod, _ = self._azimuth_angles(lsp.asd, lsp.k_factor, angle_powers, "aod", order)
+        zoa, cluster_zoa = self._zenith_angles(lsp.zsa, lsp.k_factor, angle_powers, "zoa",
+                                               order)
+        zod, _ = self._zenith_angles(lsp.zsd, lsp.k_factor, angle_powers, "zod", order)
         xpr = self._cross_polarization_power_ratios(order)
 
         strongest = torch.topk(powers, k=min(2, powers.shape[-1]), dim=-1).indices
         aoa, aod, zoa, zod = (self._shuffle_angles(angles, strongest, order)
                               for angles in (aoa, aod, zoa, zod))
 
+        # Blockage, at the UT end (the arrival end in this downlink view).
+        s = self._scenario
+        ray_loss = los_loss = None
+        in_powers = False
+        if self.blockage is not None and self.blockage.per_ray:
+            ray_loss, los_loss = self.blockage(s, aoa, zoa, s.los_aoa, s.los_zoa)
+        elif self.blockage is not None:
+            cluster_loss, los_loss = self.blockage(s, cluster_aoa, cluster_zoa,
+                                                   s.los_aoa, s.los_zoa)
+            powers = powers * torch.pow(10.0, -cluster_loss / 10.0)
+            ray_loss = cluster_loss.unsqueeze(-1).expand_as(aoa)
+            in_powers = True
+
         # The phases of Step 10 come from the coefficient generator unless the
         # fields have to be spatially consistent.
         phases = self._random_initial_phases(order) if self._spatial_consistency else None
         return Rays(delays=delays, powers=powers, aoa=deg_2_rad(aoa), aod=deg_2_rad(aod),
-                    zoa=deg_2_rad(zoa), zod=deg_2_rad(zod), xpr=xpr, phases=phases)
+                    zoa=deg_2_rad(zoa), zod=deg_2_rad(zod), xpr=xpr, phases=phases,
+                    strongest_clusters=strongest, blockage_loss_db=ray_loss,
+                    blockage_in_powers=in_powers, los_blockage_loss_db=los_loss)
 
     # ------------------------------------------------------------- the steps
 
@@ -179,8 +203,12 @@ class RaysGenerator(nn.Module):
         return powers, torch.where(s.los.unsqueeze(3), with_los, powers)
 
     def _azimuth_angles(self, spread: Tensor, k_factor: Tensor, powers: Tensor,
-                        kind: str, order: Tensor) -> Tensor:
-        """Step 7: wrapped Gaussian azimuth angles [deg], `[b, bs, ut, c, rays]`."""
+                        kind: str, order: Tensor) -> tuple[Tensor, Tensor]:
+        """Step 7: wrapped Gaussian azimuth angles [deg].
+
+        Returns the ray angles `[b, bs, ut, c, rays]` and the cluster angles
+        `[b, bs, ut, c]`, both in `(-180, 180]`.
+        """
         s = self._scenario
         spread = spread.unsqueeze(3)
         if kind == "aod":
@@ -206,11 +234,15 @@ class RaysGenerator(nn.Module):
             torch.zeros_like(angles_prime[..., :1]),
         )
         rays = angles.unsqueeze(4) + cluster_spread.unsqueeze(3).unsqueeze(4) * self._ray_offsets
-        return self._wrap_180(rays)
+        return self._wrap_180(rays), self._wrap_180(angles)
 
     def _zenith_angles(self, spread: Tensor, k_factor: Tensor, powers: Tensor,
-                       kind: str, order: Tensor) -> Tensor:
-        """Step 7: Laplacian zenith angles [deg], `[b, bs, ut, c, rays]`."""
+                       kind: str, order: Tensor) -> tuple[Tensor, Tensor]:
+        """Step 7: Laplacian zenith angles [deg].
+
+        Returns the ray angles `[b, bs, ut, c, rays]` and the cluster angles
+        `[b, bs, ut, c]`, both in `[0, 180]`.
+        """
         s = self._scenario
         indoor = s.indoor.unsqueeze(1)
         o2i = indoor if s.indoor_links_use_o2i_zenith_model else torch.zeros_like(indoor)
@@ -252,7 +284,7 @@ class RaysGenerator(nn.Module):
 
         rays = (angles.unsqueeze(4)
                 + cluster_spread.unsqueeze(3).unsqueeze(4) * self._ray_offsets)
-        return self._fold_180(rays)
+        return self._fold_180(rays), self._fold_180(angles)
 
     def _cluster_perturbation(self, spread: Tensor, order: Tensor) -> tuple[Tensor, Tensor]:
         """The random sign and offset each cluster angle gets in Step 7."""
