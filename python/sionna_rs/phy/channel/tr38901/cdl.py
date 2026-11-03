@@ -12,8 +12,9 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from torch import Tensor, nn
+from torch import Tensor
 
+from sionna_rs.phy.channel.channel_model import ChannelModel
 from sionna_rs.phy.channel.tr38901.channel_coefficients import (
     ChannelCoefficientsGenerator,
     Rays,
@@ -40,7 +41,7 @@ def _load_cdl_json(model: str, spec_version: str) -> dict:
         return json.load(f)
 
 
-class CDL(nn.Module):
+class CDL(ChannelModel):
     """3GPP TR 38.901 Clustered Delay Line channel model (`"A"`–`"E"`).
 
     Generates `(a, tau)` with shapes:

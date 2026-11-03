@@ -26,8 +26,9 @@ Differences from Sionna:
 from dataclasses import replace
 
 import torch
-from torch import Tensor, nn
+from torch import Tensor
 
+from sionna_rs.phy.channel.channel_model import ChannelModel
 from sionna_rs.phy.channel.tr38901.channel_coefficients import (
     ChannelCoefficientsGenerator,
     Rays,
@@ -45,7 +46,7 @@ def _swap_bs_ut(x: Tensor) -> Tensor:
     return x.transpose(1, 2)
 
 
-class SystemLevelChannel(nn.Module):
+class SystemLevelChannel(ChannelModel):
     """Channel impulse responses of a TR 38.901 system-level scenario.
 
     :param scenario: a `UMaScenario`, `UMiScenario` or `RMaScenario`.

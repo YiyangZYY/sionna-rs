@@ -14,7 +14,9 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from torch import Tensor, nn
+from torch import Tensor
+
+from sionna_rs.phy.channel.channel_model import ChannelModel
 
 __all__ = ["TDL"]
 
@@ -49,7 +51,7 @@ def _load_tdl_json(fname: str, fixed_profile: bool, spec_version: str) -> dict:
         return json.load(f)
 
 
-class TDL(nn.Module):
+class TDL(ChannelModel):
     """3GPP TR 38.901 / TS 38.101-4 Tapped Delay Line channel model.
 
     Generates `(a, tau)` with shapes:

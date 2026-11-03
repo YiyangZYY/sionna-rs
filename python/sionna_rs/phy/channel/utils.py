@@ -11,6 +11,8 @@ import warnings
 import torch
 from torch import Tensor
 
+from sionna_rs.phy.channel.constants import DEFAULT_L_MIN
+
 __all__ = [
     "subcarrier_frequencies",
     "time_frequency_vector",
@@ -68,7 +70,7 @@ def time_lag_discrete_time_channel(
     maximum_delay_spread: float = 3e-6,
 ) -> tuple[int, int]:
     """Recommended `(l_min, l_max)` tap lags for a discrete baseband channel."""
-    l_min = -6
+    l_min = DEFAULT_L_MIN
     l_max = int(math.ceil(float(maximum_delay_spread) * float(bandwidth)) + 6)
     return l_min, l_max
 

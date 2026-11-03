@@ -19,6 +19,13 @@ from sionna_rs.phy.channel.tr38901.inf_scenario import InFScenario
 from sionna_rs.phy.channel.tr38901.inh import InH
 from sionna_rs.phy.channel.tr38901.inh_scenario import InHScenario
 from sionna_rs.phy.channel.tr38901.lsp import LSP, LSPGenerator
+from sionna_rs.phy.channel.tr38901.metrics import (
+    angular_spreads_from_rays,
+    circular_angular_spread,
+    delay_spread_from_rays,
+    prb_singular_values,
+    rms_delay_spread,
+)
 from sionna_rs.phy.channel.tr38901.rays import RaysGenerator
 from sionna_rs.phy.channel.tr38901.rma import RMa
 from sionna_rs.phy.channel.tr38901.rma_scenario import RMaScenario
@@ -50,9 +57,9 @@ __all__ = [
     "LSP",
     "LSPGenerator",
     "PanelArray",
-    "Rays",
     "RMa",
     "RMaScenario",
+    "Rays",
     "RaysGenerator",
     "SystemLevelChannel",
     "SystemLevelScenario",
@@ -62,6 +69,11 @@ __all__ = [
     "UMaScenario",
     "UMi",
     "UMiScenario",
+    "angular_spreads_from_rays",
+    "circular_angular_spread",
+    "delay_spread_from_rays",
+    "prb_singular_values",
+    "rms_delay_spread",
     "spatial_consistency_correlation_matrix",
     "spatial_consistency_matrix_sqrt",
 ]

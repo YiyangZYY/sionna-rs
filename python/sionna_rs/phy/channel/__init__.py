@@ -3,6 +3,15 @@
 from sionna_rs.phy.channel.apply_ofdm_channel import ApplyOFDMChannel
 from sionna_rs.phy.channel.apply_time_channel import ApplyTimeChannel
 from sionna_rs.phy.channel.awgn import AWGN
+from sionna_rs.phy.channel.channel_model import ChannelModel
+from sionna_rs.phy.channel.cir_dataset import CIRDataset
+from sionna_rs.phy.channel.constants import DEFAULT_L_MIN
+from sionna_rs.phy.channel.discrete_channel import (
+    BinaryErasureChannel,
+    BinaryMemorylessChannel,
+    BinarySymmetricChannel,
+    BinaryZChannel,
+)
 from sionna_rs.phy.channel.flat_fading_channel import (
     ApplyFlatFadingChannel,
     FlatFadingChannel,
@@ -11,6 +20,7 @@ from sionna_rs.phy.channel.flat_fading_channel import (
 from sionna_rs.phy.channel.generate_ofdm_channel import GenerateOFDMChannel
 from sionna_rs.phy.channel.generate_time_channel import GenerateTimeChannel
 from sionna_rs.phy.channel.ofdm_channel import OFDMChannel
+from sionna_rs.phy.channel import optical
 from sionna_rs.phy.channel.rayleigh_block_fading import RayleighBlockFading
 from sionna_rs.phy.channel.spatial_correlation import KroneckerModel, PerColumnModel
 from sionna_rs.phy.channel import tr38901
@@ -46,6 +56,13 @@ __all__ = [
     "ApplyFlatFadingChannel",
     "ApplyOFDMChannel",
     "ApplyTimeChannel",
+    "BinaryErasureChannel",
+    "BinaryMemorylessChannel",
+    "BinarySymmetricChannel",
+    "BinaryZChannel",
+    "CIRDataset",
+    "ChannelModel",
+    "DEFAULT_L_MIN",
     "FlatFadingChannel",
     "GenerateFlatFadingChannel",
     "GenerateOFDMChannel",
