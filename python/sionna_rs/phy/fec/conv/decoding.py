@@ -1,9 +1,11 @@
 """Viterbi and BCJR decoding of rate-1/n convolutional codes.
 
 Follows `ViterbiDecoder` and `BCJRDecoder` in Sionna 2.2.1's
-`sionna/phy/fec/conv/decoding.py` (kind b). These are the reference versions:
-plain recursions over the trellis, one symbol at a time, across the batch at
-once.
+`sionna/phy/fec/conv/decoding.py` (kind b). Two paths:
+- the Rust engine (`sionna_rs._ops.phy.fec.conv`), on CPU in single or double
+  precision, whenever no gradient is needed;
+- the reference versions, in PyTorch: plain recursions over the trellis, one
+  symbol at a time, across the batch at once.
 
 LLRs follow the project's convention, `log(p(b = 1) / p(b = 0))`, so a
 positive LLR means a 1.
@@ -27,6 +29,7 @@ import math
 import torch
 from torch import Tensor, nn
 
+from sionna_rs._ops.phy.fec import conv as engine
 from sionna_rs.phy.fec.conv.utils import Trellis, resolve_gen_poly
 
 __all__ = ["ViterbiDecoder", "BCJRDecoder"]
@@ -77,7 +80,7 @@ class _TrellisDecoder(nn.Module):
         self._n = n
         if self.trellis.device != x.device:
             self.trellis.to(x.device)
-        return x.reshape(-1, n // self.trellis.conv_n, self.trellis.conv_n)
+        return x.reshape(math.prod(x.shape[:-1]), n // self.trellis.conv_n, self.trellis.conv_n)
 
     def _symbol_signs(self, device) -> Tensor:
         """`1 - 2 b` for each bit `b` of each output symbol, `[2^conv_n, conv_n]`."""
@@ -119,6 +122,15 @@ class ViterbiDecoder(_TrellisDecoder):
         y = self._setup(inputs)
         tr = self.trellis
         batch, num_syms = y.shape[:2]
+        x = y.reshape(batch, num_syms * tr.conv_n).to(self._dtype)
+        if engine.runs(x):  # hard decisions: no gradient to keep
+            u = engine.decode_viterbi(x.detach(), tr.to_nodes, tr.op_by_fromnode, tr.conv_n,
+                                      self.method == "hard", self.terminate)
+            if self.return_info_bits:
+                out = u[:, :self.k]
+            else:  # the codeword of the path, termination included
+                out = engine.encode(u, tr.to_nodes, tr.op_by_fromnode, tr.conv_n, 0)
+            return out.reshape(*inputs.shape[:-1], out.shape[-1])
         bm = self._branch_metrics(y)
         from_nodes, op_by_tonode = tr.from_nodes.long(), tr.op_by_tonode.long()
 
@@ -149,7 +161,8 @@ class ViterbiDecoder(_TrellisDecoder):
         else:
             symbols = tr.op_mat.long()[prev, nxt]
             shifts = torch.arange(tr.conv_n - 1, -1, -1, device=y.device)
-            out = ((symbols.unsqueeze(-1) >> shifts) & 1).reshape(batch, -1).to(self._dtype)
+            out = (symbols.unsqueeze(-1) >> shifts) & 1
+            out = out.reshape(batch, num_syms * tr.conv_n).to(self._dtype)
         return out.reshape(*inputs.shape[:-1], out.shape[-1])
 
 
@@ -198,6 +211,15 @@ class BCJRDecoder(_TrellisDecoder):
         ns, dev = tr.ns, y.device
         llr_a = (torch.zeros(batch, num_syms, dtype=self._dtype, device=dev) if llr_a is None
                  else llr_a.reshape(batch, num_syms).to(self._dtype))
+        x = y.reshape(batch, num_syms * tr.conv_n)
+        needs_grad = torch.is_grad_enabled() and (x.requires_grad or llr_a.requires_grad)
+        if engine.runs(x) and (self.hard_out or not needs_grad):
+            llr = engine.decode_bcjr(x.detach(), llr_a.detach().contiguous(), tr.to_nodes,
+                                     tr.op_by_fromnode, tr.conv_n, self.algorithm,
+                                     self.terminate)[:, :self.k]
+            if self.hard_out:
+                llr = (llr > 0.0).to(self._dtype)
+            return llr.reshape(*llr_ch.shape[:-1], self.k)
         log_domain = self.algorithm != "map"
 
         # gamma[b, t, s, u]: the branch metric from state s on input u, in the

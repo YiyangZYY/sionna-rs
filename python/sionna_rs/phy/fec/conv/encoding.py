@@ -1,8 +1,11 @@
 """Rate-1/n convolutional encoding, optionally recursive systematic and terminated.
 
 Follows `ConvEncoder` in Sionna 2.2.1's `sionna/phy/fec/conv/encoding.py`
-(kind b). This is the reference version: it walks the trellis one input bit
-at a time, across the whole batch at once.
+(kind b). Two paths:
+- the Rust engine (`sionna_rs._ops.phy.fec.conv`), on CPU in single or double
+  precision;
+- the reference version, in PyTorch: it walks the trellis one input bit at a
+  time, across the whole batch at once.
 
 With `terminate`, `mu` extra input bits drive the encoder back to the zero
 state (zeros for a feed-forward code, the feedback bit for a recursive one),
@@ -12,6 +15,7 @@ which lowers the true rate to `k / (k + mu)` of the design rate.
 import torch
 from torch import Tensor, nn
 
+from sionna_rs._ops.phy.fec import conv as engine
 from sionna_rs.phy.fec.conv.utils import Trellis, resolve_gen_poly
 
 __all__ = ["ConvEncoder"]
@@ -66,6 +70,12 @@ class ConvEncoder(nn.Module):
 
     def forward(self, bits: Tensor) -> Tensor:
         self._k = bits.shape[-1]
+        x = bits.reshape(-1, self._k).to(self._dtype)
+        if engine.runs(x):  # bits: no gradient to keep
+            tr = self.trellis
+            cw = engine.encode(x.detach(), tr.to_nodes, tr.op_by_fromnode, tr.conv_n,
+                               self.mu if self.terminate else 0)
+            return cw.reshape(*bits.shape[:-1], cw.shape[-1])
         trellis = self.trellis if self.trellis.device == bits.device else self.trellis.to(bits.device)
         u = bits.reshape(-1, self._k).to(torch.int64)
         state = torch.zeros(u.shape[0], dtype=torch.int64, device=bits.device)

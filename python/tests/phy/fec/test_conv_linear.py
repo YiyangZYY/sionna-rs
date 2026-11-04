@@ -8,6 +8,7 @@ import pytest
 import torch
 from conftest import gpu, load, rel
 
+from sionna_rs._ops.phy.fec import conv as conv_ops
 from sionna_rs.phy.fec.coding import (
     alist2mat,
     generate_reg_ldpc,
@@ -37,6 +38,14 @@ KWARGS = dict(CODES)
 @pytest.fixture(scope="module")
 def f():
     return load("phy/fec/conv_linear.npz")
+
+
+@pytest.fixture(params=["engine", "reference"])
+def path(request, monkeypatch):
+    """Runs a test through the Rust engine and through the PyTorch reference."""
+    if request.param == "reference":
+        monkeypatch.setattr(conv_ops, "runs", lambda x: False)
+    return request.param
 
 
 # ---------------------------------------------------------------------------
@@ -105,7 +114,7 @@ def test_trellis_matches_sionna(f, name):
 
 @pytest.mark.parametrize("name", NAMES)
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=gpu)])
-def test_encoder_and_decoders_match_sionna(f, name, device):
+def test_encoder_and_decoders_match_sionna(f, name, device, path):
     t = lambda key: torch.from_numpy(f[f"{name}_{key}"]).to(device)  # noqa: E731
     encoder = ConvEncoder(**KWARGS[name], **F64, device=device)
     cw = encoder(t("bits"))
@@ -125,7 +134,7 @@ def test_encoder_and_decoders_match_sionna(f, name, device):
 
 
 @pytest.mark.parametrize("name", NAMES)
-def test_viterbi_returns_the_codeword_of_its_path(f, name):
+def test_viterbi_returns_the_codeword_of_its_path(f, name, path):
     """`return_info_bits=False` gives the re-encoded decoded bits (Sionna 2.2.1 fails here)."""
     encoder = ConvEncoder(**KWARGS[name], **F64)
     llr = torch.from_numpy(f[f"{name}_llr"])
@@ -135,7 +144,7 @@ def test_viterbi_returns_the_codeword_of_its_path(f, name):
 
 
 @pytest.mark.parametrize("name", NAMES)
-def test_noiseless_decoding_is_exact(name):
+def test_noiseless_decoding_is_exact(name, path):
     g = torch.Generator().manual_seed(4)
     encoder = ConvEncoder(**KWARGS[name], **F64)
     bits = torch.randint(0, 2, (3, 2, 40), generator=g).to(torch.float64)
