@@ -5,6 +5,7 @@ from sionna_rs.phy.channel.tr38901.antenna import (
     AntennaArray,
     AntennaElement,
     AntennaPanel,
+    HandheldUTArray,
     PanelArray,
 )
 from sionna_rs.phy.channel.tr38901.blockage import BlockageModelA, BlockageModelB
@@ -44,6 +45,7 @@ from sionna_rs.phy.channel.tr38901.umi_scenario import UMiScenario
 __all__ = [
     "Antenna",
     "AntennaArray",
+    "HandheldUTArray",
     "AntennaElement",
     "AntennaPanel",
     "BlockageModelA",

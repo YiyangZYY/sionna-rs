@@ -141,7 +141,8 @@ class LDPC5GEncoder(nn.Module):
 
     def encode(self, s: Tensor) -> Tensor:
         """The mother codeword `[batch, n_ldpc]` of systematic bits `s`
-        (`[batch, k_ldpc]`, integer)."""
+        (`[batch, k_ldpc]`, 0.0 and 1.0). The sums are small integers, exact
+        in float32, which gathers and sums faster than an integer type."""
         p_a = matmul(self.b_inv, matmul(self.a, s))
         p_b = matmul(self.c1, s) + matmul(self.c2, p_a)
         return torch.cat([s, p_a, p_b], dim=1) % 2
@@ -154,7 +155,7 @@ class LDPC5GEncoder(nn.Module):
         if rv is not None:
             rv = list(rv)
             _check_rv(rv)
-        u = bits.reshape(-1, self.k).to(torch.int32)
+        u = bits.reshape(-1, self.k).to(torch.float32)
         fillers = u.new_zeros(u.shape[0], self.k_filler)
         c = self.encode(torch.cat([u, fillers], dim=1))
 

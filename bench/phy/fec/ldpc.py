@@ -1,11 +1,12 @@
-"""5G LDPC decoding: Sionna 2.2.1, sionna-rs's PyTorch path and its Rust
-engine, on the same machine, on CPU and on the GPU.
+"""5G LDPC decoding and encoding: Sionna 2.2.1, sionna-rs's PyTorch path and
+its Rust engine, on the same machine, on CPU and on the GPU.
 
 Decodes noisy codewords of two codes with the default decoder (boxplus-phi,
 20 iterations, single precision) and with min-sum, at a small and a large
 batch. Each decoder is built once; times are wall-clock per call, averaged
 over as many calls as fit in `BUDGET_S`, with the GPU synchronised around each
-call. A cell is therefore bounded however slow the decoder is.
+call. A cell is therefore bounded however slow the decoder is. The encoder
+(PyTorch only, no engine) is timed the same way after the decoders.
 
     python bench/phy/fec/ldpc.py
 """
@@ -81,3 +82,16 @@ for device in DEVICES:
                                          for d in decoders)
                 print(f"{f'({n}, {k})':<14}{rule:<13}{batch:>6}{theirs:>11.1f}{pytorch:>12.1f}"
                       f"{rust:>9.1f}{theirs / rust:>10.1f}x")
+
+for device in DEVICES:
+    print(f"\n{device}, encoder\n")
+    print(f"{'code':<14}{'batch':>6}{'Sionna ms':>11}{'sionna-rs ms':>14}{'vs Sionna':>11}")
+    sionna_device = "cuda:0" if device == "cuda" else device
+    for k, n in CODES:
+        enc = LDPC5GEncoder(k, n, device=device)
+        sionna_enc = SionnaEncoder(k, n, device=sionna_device)
+        for batch in BATCHES:
+            u = torch.randint(0, 2, (batch, k), device=device).float()
+            theirs, ours = (time_ms(lambda e=e: e(u), device) for e in (sionna_enc, enc))
+            print(f"{f'({n}, {k})':<14}{batch:>6}{theirs:>11.2f}{ours:>14.2f}"
+                  f"{theirs / ours:>10.1f}x")

@@ -6,6 +6,8 @@ given, so every array here is deterministic: distances, LSP log-means and
 log-stds, the ZOD offset, the LoS probability, the Table 7.5-6 parameters of
 each link and the basic path loss (UMi and RMa have no random environment
 height). Each scenario is written at a sub-6-GHz and a millimetre-wave carrier.
+UMi is also written with wraparound: per-UT virtual BS positions, some moved
+by a multiple of the inter-site distance, with the LoS angles.
 
     python tools/fixtures/phy/channel/tr38901/umi_rma_scenario.py
 """
@@ -93,6 +95,17 @@ def main():
     lsp_generator = LSPGenerator(scenario)
     lsp_generator.topology_updated_callback()
     arrays["umi_pathloss"] = lsp_generator.sample_pathloss().numpy()
+
+    # UMi with wraparound: links seen from virtual BS copies 200 m or 400 m away.
+    shift = torch.zeros(2, 4, 5, 3, **F64)
+    shift[0, 3, 1, 0], shift[0, 0, 4, 1], shift[1, 1, 2, :2] = -400.0, 200.0, -200.0
+    virtual = bs_loc.unsqueeze(2).expand(-1, -1, 5, -1) + shift
+    arrays["umi_wrap_bs_virtual_loc"] = virtual.numpy()
+    scenario = UMiScenario(3.5e9, "low", array(3.5e9), array(3.5e9), "uplink", **D)
+    set_topology(scenario, ut_loc, bs_loc, depth, bs_virtual_loc=virtual)
+    record(arrays, "umi_wrap", scenario)
+    for name in ("los_aoa", "los_aod", "los_zoa", "los_zod"):
+        arrays[f"umi_wrap_{name}"] = getattr(scenario, name).numpy()
 
     # RMa: 35 m base stations, cells of about 1.7 km.
     ut_loc, bs_loc, depth = topology(4.0, 35.0, 10.0)

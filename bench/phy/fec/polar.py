@@ -1,4 +1,5 @@
-"""5G Polar decoding: Sionna 2.2.1 vs sionna-rs (Rust/CUDA) on the GPU.
+"""5G Polar decoding and encoding: Sionna 2.2.1 vs sionna-rs on the GPU
+(decoders in Rust/CUDA, the encoder in PyTorch).
 
     python bench/phy/fec/polar.py
 """
@@ -43,3 +44,14 @@ for k, n in CODES:
             t_s = time_ms(lambda: s_dec(llr))
             t_r = time_ms(lambda: r_dec(llr))
             print(f"{f'({n}, {k})':<12}{dec_type:<8}{batch:>6}{t_s:>11.2f}{t_r:>10.2f}{t_s / t_r:>10.1f}x")
+
+print(f"\n{'code':<12}{'encoder':<8}{'batch':>6}{'Sionna ms':>11}{'ours ms':>10}{'vs Sionna':>11}")
+for k, n in CODES:
+    enc = Polar5GEncoder(k, n, device="cuda")
+    s_enc = SionnaEncoder(k, n, device="cuda:0")
+    for batch in BATCHES:
+        u = torch.randint(0, 2, (batch, k), device="cuda").float()
+        t_s = time_ms(lambda: s_enc(u))
+        t_r = time_ms(lambda: enc(u))
+        print(f"{f'({n}, {k})':<12}{'5G':<8}{batch:>6}{t_s:>11.2f}{t_r:>10.2f}"
+              f"{t_s / t_r:>10.1f}x")

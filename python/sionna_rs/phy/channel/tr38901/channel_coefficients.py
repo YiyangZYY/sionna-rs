@@ -239,25 +239,34 @@ class ChannelCoefficientsGenerator(nn.Module):
         rx_o = rx_o.reshape(rx_o.shape[0], 1, rx_o.shape[1], 1, 1, rx_o.shape[-1])
         zoa_p, aoa_p = self._gcs_to_lcs(rx_o, zoa, aoa)
 
-        f_tx_1 = self._l2g_response(torch.stack(self._tx_array.ant_pol1.field(zod_p, aod_p), dim=-1),
-                                    tx_o, zod, aod).to(self._cdtype)
-        pol1_tx = torch.matmul(h_phase, f_tx_1)
-        if self._tx_array.polarization == "single":
-            f_tx_arr = pol1_tx.unsqueeze(0).expand(self._tx_array.num_ant, *pol1_tx.shape)
+        if callable(getattr(self._tx_array, "element_field", None)):
+            # Per-port fields (a handheld array), [num_ant, ...] in the LCS.
+            f_tx = self._l2g_response(self._tx_array.element_field(zod_p, aod_p), tx_o, zod, aod)
+            f_tx_arr = torch.matmul(h_phase, f_tx.to(self._cdtype))
         else:
-            f_tx_2 = self._l2g_response(torch.stack(self._tx_array.ant_pol2.field(zod_p, aod_p), dim=-1),
+            f_tx_1 = self._l2g_response(torch.stack(self._tx_array.ant_pol1.field(zod_p, aod_p), dim=-1),
                                         tx_o, zod, aod).to(self._cdtype)
-            pol2_tx = torch.matmul(h_phase, f_tx_2)
-            f_tx_arr = torch.stack([pol1_tx, pol2_tx], dim=0)[self._gather_ind_tx]
+            pol1_tx = torch.matmul(h_phase, f_tx_1)
+            if self._tx_array.polarization == "single":
+                f_tx_arr = pol1_tx.unsqueeze(0).expand(self._tx_array.num_ant, *pol1_tx.shape)
+            else:
+                f_tx_2 = self._l2g_response(torch.stack(self._tx_array.ant_pol2.field(zod_p, aod_p), dim=-1),
+                                            tx_o, zod, aod).to(self._cdtype)
+                pol2_tx = torch.matmul(h_phase, f_tx_2)
+                f_tx_arr = torch.stack([pol1_tx, pol2_tx], dim=0)[self._gather_ind_tx]
 
-        f_rx_1 = self._l2g_response(torch.stack(self._rx_array.ant_pol1.field(zoa_p, aoa_p), dim=-1),
-                                    rx_o, zoa, aoa).to(self._cdtype)
-        if self._rx_array.polarization == "single":
-            f_rx_arr = f_rx_1.unsqueeze(0).expand(self._rx_array.num_ant, *f_rx_1.shape)
+        if callable(getattr(self._rx_array, "element_field", None)):
+            f_rx_arr = self._l2g_response(self._rx_array.element_field(zoa_p, aoa_p), rx_o, zoa,
+                                          aoa).to(self._cdtype)
         else:
-            f_rx_2 = self._l2g_response(torch.stack(self._rx_array.ant_pol2.field(zoa_p, aoa_p), dim=-1),
+            f_rx_1 = self._l2g_response(torch.stack(self._rx_array.ant_pol1.field(zoa_p, aoa_p), dim=-1),
                                         rx_o, zoa, aoa).to(self._cdtype)
-            f_rx_arr = torch.stack([f_rx_1, f_rx_2], dim=0)[self._gather_ind_rx]
+            if self._rx_array.polarization == "single":
+                f_rx_arr = f_rx_1.unsqueeze(0).expand(self._rx_array.num_ant, *f_rx_1.shape)
+            else:
+                f_rx_2 = self._l2g_response(torch.stack(self._rx_array.ant_pol2.field(zoa_p, aoa_p), dim=-1),
+                                            rx_o, zoa, aoa).to(self._cdtype)
+                f_rx_arr = torch.stack([f_rx_1, f_rx_2], dim=0)[self._gather_ind_rx]
 
         h_field = (f_rx_arr.unsqueeze(1) * f_tx_arr.unsqueeze(0)).sum(dim=(-2, -1))
         return h_field.permute(*range(2, h_field.dim()), 0, 1)

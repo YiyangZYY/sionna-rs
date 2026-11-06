@@ -81,6 +81,23 @@ def test_umi_matches_sionna(f, device):
     check(umi(f, carrier_frequency=28e9, o2i_model="high", device=device), f, "umi_mm")
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=gpu)])
+def test_umi_with_wraparound_matches_sionna(f, device):
+    """Per-UT virtual BS positions set the distances and LoS angles."""
+    a = array(3.5e9, device)
+    scenario = UMiScenario(3.5e9, "low", a, a, "uplink", dtype=torch.float64, device=device)
+    virtual = torch.from_numpy(f["umi_wrap_bs_virtual_loc"]).to(device)
+    set_topology(scenario, f, "umi", device, bs_virtual_loc=virtual)
+    check(scenario, f, "umi_wrap")
+    for name in ("los_aoa", "los_aod", "los_zoa", "los_zod"):
+        assert rel(getattr(scenario, name), f[f"umi_wrap_{name}"]) < 1e-13, name
+    # The links that were not moved keep their plain distances.
+    same = (virtual - scenario.bs_loc.unsqueeze(2)).abs().sum(-1) == 0
+    plain = torch.from_numpy(f["umi_distance_3d"]).to(device)
+    assert torch.equal(scenario.distance_3d[same], plain[same])
+    assert not torch.equal(scenario.distance_3d, plain)
+
+
 def test_umi_total_pathloss_matches_sionna(f):
     """Below 6 GHz UMi keeps the fixed 20 dB wall, so the total is deterministic."""
     lsp_generator = LSPGenerator(umi(f))
