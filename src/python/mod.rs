@@ -65,6 +65,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         submodule(phy, "fec", |fec| {
             submodule(fec, "conv", crate::phy::fec::conv::python::register)?;
             submodule(fec, "ldpc", crate::phy::fec::ldpc::python::register)?;
+            submodule(fec, "linear", crate::phy::fec::linear::python::register)?;
             submodule(fec, "polar", crate::phy::fec::polar::python::register)
         })
     })?;
