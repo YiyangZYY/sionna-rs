@@ -13,6 +13,7 @@ to be re-created whenever its shapes change.
 """
 
 import math
+from numbers import Real
 
 import torch
 from torch import Tensor, nn
@@ -84,6 +85,7 @@ class SystemLevelScenario(nn.Module):
 
         self._params = LinkParameters(self.los_parameter_file, self.nlos_parameter_file,
                                       self.o2i_parameter_file, spec_version)
+        self.__fc_ghz_lsp = None  # built on first use by `_fc_ghz_lsp`
 
         # The topology, which `set_topology` fills in. Everything derived from
         # it is a public attribute too, assigned where it is computed below.
@@ -286,6 +288,16 @@ class SystemLevelScenario(nn.Module):
 
     def _real(self, value) -> Tensor:
         return torch.as_tensor(value, dtype=self._dtype, device=self._device)
+
+    @property
+    def _fc_ghz_lsp(self) -> Tensor:
+        """The carrier frequency [GHz] clipped to the LSP tables' range, as a
+        tensor made once: `get_param` reads it on every call, and building it
+        each time would block on a host-to-device copy."""
+        if self.__fc_ghz_lsp is None:
+            fc = self._real(self._carrier_frequency / 1e9)
+            self.__fc_ghz_lsp = self.clip_carrier_frequency_lsp(fc)
+        return self.__fc_ghz_lsp
 
     def _per_bs_ids(self, value, name: str) -> Tensor:
         ids = torch.as_tensor(value, dtype=torch.int64, device=self._device)
@@ -498,17 +510,24 @@ class SystemLevelScenario(nn.Module):
 
         Each link reads the LoS, NLoS or O2I column according to its state.
         """
-        fc = self.clip_carrier_frequency_lsp(self._real(self._carrier_frequency / 1e9))
-        return self.broadcast_params(*self._params.columns(name, fc))
+        return self.broadcast_params(*self._params.columns(name, self._fc_ghz_lsp))
 
     def broadcast_params(self, value_los, value_nlos, value_o2i) -> Tensor:
-        """Pick one of three values per link, by link state."""
+        """Pick one of three values per link, by link state.
+
+        A value is a Python number or a tensor. A number is left as one:
+        `torch.where` takes it without promoting the result, and making a
+        scalar tensor of it on a GPU would block on a host-to-device copy,
+        which this would do per parameter per call.
+        """
         indoor = self.indoor.unsqueeze(1)
         out = torch.zeros((self.batch_size, self.num_bs, self.num_ut),
                           dtype=self._dtype, device=self._device)
-        out = torch.where(self.los, self._real(value_los), out)
-        nlos = ~self.los & ~indoor if self.use_indoor_lsp_params else ~self.los
-        out = torch.where(nlos, self._real(value_nlos), out)
+        los, nlos, o2i = (v if isinstance(v, Real) else self._real(v)
+                          for v in (value_los, value_nlos, value_o2i))
+        out = torch.where(self.los, los, out)
+        mask = ~self.los & ~indoor if self.use_indoor_lsp_params else ~self.los
+        out = torch.where(mask, nlos, out)
         if self.use_indoor_lsp_params:
-            out = torch.where(indoor, self._real(value_o2i), out)
+            out = torch.where(indoor, o2i, out)
         return out

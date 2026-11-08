@@ -1,7 +1,9 @@
 """5G NR physical-layer utilities: MCS tables and transport-block sizing.
 
 Follows `sionna/phy/nr/utils.py` in Sionna 2.2.1 (kind a, plain PyTorch) and
-3GPP TS 38.214 Sections 5.1.3.1, 5.1.3.2, and 6.1.4.1.
+3GPP TS 38.214 Sections 5.1.3.1, 5.1.3.2, and 6.1.4.1. `MCSDecoderNR`,
+`TransportBlockNR` and `CodedAWGNChannelNR` implement the interfaces of the
+PHY abstraction (`phy/utils/misc.py`) for 5G NR.
 """
 
 from typing import Union
@@ -11,6 +13,7 @@ import torch
 from torch import Tensor
 
 from sionna_rs.phy.fec.scrambling import generate_prng_seq
+from sionna_rs.phy.utils.misc import MCSDecoder, SingleLinkChannel, TransportBlock
 
 __all__ = [
     "generate_prng_seq",
@@ -18,6 +21,9 @@ __all__ = [
     "calculate_num_coded_bits",
     "calculate_codeword_bits",
     "calculate_tb_size",
+    "MCSDecoderNR",
+    "TransportBlockNR",
+    "CodedAWGNChannelNR",
 ]
 
 
@@ -331,3 +337,92 @@ def calculate_tb_size(
         cw_length = cw_length.squeeze(0)
 
     return tb_size, cb_size, num_cb, tb_crc_length, cb_crc_length, cw_length
+
+
+class MCSDecoderNR(MCSDecoder):
+    """`decode_mcs_index` as an `MCSDecoder`. `mcs_category` is 0 for the
+    PUSCH and 1 for the PDSCH, a number or a tensor; `transform_precoding`
+    and `pi2bpsk` (PUSCH only) may be passed as keywords."""
+
+    def __init__(self, device: torch.device | str | None = None):
+        super().__init__()
+        self.device = device
+
+    def forward(self, mcs_index, mcs_table_index, mcs_category, check_index_validity=True,
+                transform_precoding=False, pi2bpsk=False, verbose=False,
+                **kwargs) -> tuple[Tensor, Tensor]:
+        if isinstance(mcs_category, Tensor):
+            if not bool(((mcs_category == 0) | (mcs_category == 1)).all()):
+                raise ValueError("mcs_category must contain values in {0, 1}")
+        elif mcs_category not in (0, 1):
+            raise ValueError("mcs_category must be 0 (PUSCH) or 1 (PDSCH)")
+        return decode_mcs_index(mcs_index, table_index=mcs_table_index,
+                                is_pusch=mcs_category == 0,
+                                transform_precoding=transform_precoding, pi2bpsk=pi2bpsk,
+                                check_index_validity=check_index_validity, verbose=verbose,
+                                device=self.device)
+
+
+class TransportBlockNR(TransportBlock):
+    """`calculate_tb_size` as a `TransportBlock`."""
+
+    def __init__(self, device: torch.device | str | None = None):
+        super().__init__()
+        self.device = device
+
+    def transport_block_size(self, modulation_order, target_coderate, num_coded_bits,
+                             **kwargs) -> tuple[Tensor, Tensor, Tensor]:
+        """`(tb_size, cb_size, num_cb)`."""
+        tb_size, cb_size, num_cb, *_ = calculate_tb_size(
+            modulation_order, target_coderate, num_coded_bits=num_coded_bits, tb_scaling=1.0,
+            return_cw_length=False, verbose=False, device=self.device)
+        return tb_size, cb_size, num_cb
+
+    def forward(self, modulation_order, target_coderate, num_coded_bits,
+                **kwargs) -> tuple[Tensor, Tensor]:
+        _, cb_size, num_cb = self.transport_block_size(modulation_order, target_coderate,
+                                                       num_coded_bits)
+        return cb_size, num_cb
+
+
+class CodedAWGNChannelNR(SingleLinkChannel):
+    """A 5G NR coded link over AWGN: random bits, `LDPC5GEncoder` (with the
+    output interleaver), QAM, AWGN at `ebno_db`, APP demapping and
+    `LDPC5GDecoder`. Extra keywords go to the decoder.
+
+    :param generator: for the bits and the noise.
+    """
+
+    def __init__(self, num_bits_per_symbol: int | None = None, num_info_bits: int | None = None,
+                 target_coderate: float | None = None, num_iter_decoder: int = 20,
+                 cn_update_decoder: str = "boxplus-phi", dtype: torch.dtype = torch.float32,
+                 device: torch.device | str | None = None,
+                 generator: torch.Generator | None = None, **kwargs):
+        super().__init__(num_bits_per_symbol, num_info_bits, target_coderate, dtype=dtype,
+                         device=device)
+        self.num_iter_decoder = num_iter_decoder
+        self.cn_update_decoder = cn_update_decoder
+        self.generator = generator
+        self._kwargs = kwargs
+
+    def forward(self, batch_size: int, ebno_db: float) -> tuple[Tensor, Tensor]:
+        from sionna_rs.phy.channel import AWGN
+        from sionna_rs.phy.fec.ldpc import LDPC5GDecoder, LDPC5GEncoder
+        from sionna_rs.phy.mapping import BinarySource, Constellation, Demapper, Mapper
+        from sionna_rs.phy.utils.misc import ebnodb2no
+
+        m, dev = self.num_bits_per_symbol, self.device
+        cdtype = torch.complex128 if self.dtype == torch.float64 else torch.complex64
+        constellation = Constellation("qam", m, dtype=cdtype, device=dev)
+        encoder = LDPC5GEncoder(self.num_info_bits, int(self.num_coded_bits),
+                                num_bits_per_symbol=m, device=dev)
+        decoder = LDPC5GDecoder(encoder, hard_out=True, num_iter=self.num_iter_decoder,
+                                cn_update=self.cn_update_decoder, device=dev, **self._kwargs)
+        no = ebnodb2no(ebno_db, num_bits_per_symbol=m, coderate=self.target_coderate,
+                       dtype=self.dtype, device=dev)
+        bits = BinarySource(dtype=self.dtype, device=dev, generator=self.generator)(
+            [batch_size, self.num_info_bits])
+        x = Mapper(constellation=constellation, dtype=cdtype, device=dev)(encoder(bits))
+        y = AWGN(generator=self.generator)(x, no)
+        llr = Demapper("app", constellation=constellation, dtype=cdtype, device=dev)(y, no)
+        return bits, decoder(llr)

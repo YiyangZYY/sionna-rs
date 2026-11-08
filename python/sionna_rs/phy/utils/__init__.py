@@ -10,12 +10,21 @@ from sionna_rs.phy.utils.metrics import (
     count_errors,
 )
 from sionna_rs.phy.utils.misc import (
+    DeepUpdateDict,
+    Interpolate,
+    MCSDecoder,
+    SingleLinkChannel,
+    SplineGriddataInterpolation,
+    TransportBlock,
     db_to_lin,
     dbm_to_watt,
+    dict_keys_to_int,
     ebnodb2no,
     hard_decisions,
     lin_to_db,
     sample_bernoulli,
+    scalar_to_shaped_tensor,
+    to_list,
     watt_to_dbm,
 )
 from sionna_rs.phy.utils.numerics import bisection_method, expand_bound
@@ -37,7 +46,16 @@ from sionna_rs.phy.utils.tensors import (
 )
 
 __all__ = [
+    "DeepUpdateDict",
+    "Interpolate",
+    "MCSDecoder",
     "PlotBER",
+    "SingleLinkChannel",
+    "SplineGriddataInterpolation",
+    "TransportBlock",
+    "dict_keys_to_int",
+    "scalar_to_shaped_tensor",
+    "to_list",
     "SimStatus",
     "bisection_method",
     "compute_ber",

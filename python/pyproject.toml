@@ -15,7 +15,9 @@ dependencies = ["torch>=2.15"]
 [project.optional-dependencies]
 # The plotting helpers (`*/plotting.py`) import matplotlib when they draw.
 plot = ["matplotlib>=3.8"]
-test = ["pytest", "numpy", "matplotlib>=3.8"]
+# BLER table interpolation (`SplineGriddataInterpolation`) imports SciPy when it runs.
+sys = ["scipy>=1.11"]
+test = ["pytest", "numpy", "matplotlib>=3.8", "scipy>=1.11"]
 
 [tool.maturin]
 manifest-path = "../Cargo.toml"

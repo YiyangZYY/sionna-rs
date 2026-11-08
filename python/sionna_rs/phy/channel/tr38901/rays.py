@@ -187,7 +187,7 @@ class RaysGenerator(nn.Module):
 
         z = self._sort_by_delay(self._fields.normal(shape), order) * shadowing_db
         powers = (torch.exp(-unscaled_delays * (r_tau - 1.0) / (r_tau * ds))
-                  * torch.pow(self._real(10.0), -z / 10.0))
+                  * torch.pow(10.0, -z / 10.0))
         powers = powers * (1.0 - self._cluster_mask)
         powers = powers / powers.sum(dim=3, keepdim=True)
 
@@ -253,8 +253,7 @@ class RaysGenerator(nn.Module):
         if kind == "zod":
             angles_los = s.los_zod
             # The ZoD cluster spread follows the ZSD mean rather than a table entry.
-            cluster_spread = (3.0 / 8.0) * torch.pow(self._real(10.0),
-                                                     s.lsp_log_mean[..., 6])
+            cluster_spread = (3.0 / 8.0) * torch.pow(10.0, s.lsp_log_mean[..., 6])
         else:
             angles_los, cluster_spread = s.los_zoa, s.get_param("cZSA")
 
@@ -279,7 +278,7 @@ class RaysGenerator(nn.Module):
         else:
             centre = torch.where(los_links, on_los, torch.zeros_like(on_los))
             centre = torch.where(nlos_links, angles_los, centre)
-            centre = torch.where(o2i.unsqueeze(3), self._real(90.0), centre)
+            centre = torch.where(o2i.unsqueeze(3), 90.0, centre)
         angles = angles + centre
 
         rays = (angles.unsqueeze(4)
@@ -322,7 +321,7 @@ class RaysGenerator(nn.Module):
         mu = s.get_param("muXPR").unsqueeze(3).unsqueeze(4)
         sigma = s.get_param("sigmaXPR").unsqueeze(3).unsqueeze(4)
         x = self._sort_by_delay(self._fields.normal(shape) * sigma + mu, order)
-        return torch.pow(self._real(10.0), x / 10.0)
+        return torch.pow(10.0, x / 10.0)
 
     def _random_initial_phases(self, order: Tensor) -> Tensor:
         """The four initial phases [rad] of each ray, for Step 10."""
@@ -350,6 +349,3 @@ class RaysGenerator(nn.Module):
         """Fold zenith angles into `[0, 180]`, which reflects past the poles."""
         angles = wrap_angle_0_360(angles)
         return torch.where(angles > 180.0, 360.0 - angles, angles)
-
-    def _real(self, value) -> Tensor:
-        return torch.as_tensor(value, dtype=self._dtype, device=self._device)
