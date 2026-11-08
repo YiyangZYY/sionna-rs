@@ -19,6 +19,7 @@ from sionna_rs.phy.utils.misc import (
     watt_to_dbm,
 )
 from sionna_rs.phy.utils.numerics import bisection_method, expand_bound
+from sionna_rs.phy.utils.plotting import PlotBER, plot_ber
 from sionna_rs.phy.utils.sim_ber import SimStatus, sim_ber
 from sionna_rs.phy.utils.tensors import (
     diag_part_axis,
@@ -36,6 +37,7 @@ from sionna_rs.phy.utils.tensors import (
 )
 
 __all__ = [
+    "PlotBER",
     "SimStatus",
     "bisection_method",
     "compute_ber",
@@ -59,6 +61,7 @@ __all__ = [
     "insert_dims",
     "inv_cholesky",
     "lin_to_db",
+    "plot_ber",
     "matrix_pinv",
     "random_tensor_from_values",
     "sample_bernoulli",

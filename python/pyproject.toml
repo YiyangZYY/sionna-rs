@@ -13,7 +13,9 @@ requires-python = ">=3.12"
 dependencies = ["torch>=2.15"]
 
 [project.optional-dependencies]
-test = ["pytest", "numpy"]
+# The plotting helpers (`*/plotting.py`) import matplotlib when they draw.
+plot = ["matplotlib>=3.8"]
+test = ["pytest", "numpy", "matplotlib>=3.8"]
 
 [tool.maturin]
 manifest-path = "../Cargo.toml"
