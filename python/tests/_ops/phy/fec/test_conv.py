@@ -18,7 +18,7 @@ class Recorder:
     def __getattr__(self, name):
         def call(*args):
             # The operation, then everything after the pointers.
-            pointers = {"encode": 4, "decode_viterbi": 4, "decode_bcjr": 5}[name]
+            pointers = {"encode": 4, "decode_viterbi": 9, "decode_bcjr": 10}[name]
             self.calls.append((name, *args[pointers:]))
             getattr(self.engine, name)(*args)
         return call
@@ -93,3 +93,55 @@ def test_bad_inputs_are_refused():
     with pytest.raises(ValueError, match="llr_a"):
         ops.decode_bcjr(torch.zeros(1, 4), torch.zeros(1, 3), tr.to_nodes, tr.op_by_fromnode,
                         2, "map", False)
+
+
+def test_gpu_padding_does_not_change_results(monkeypatch):
+    from sionna_rs._ops import launch
+    g = torch.Generator().manual_seed(7)
+    enc = ConvEncoder(gen_poly=("1011", "1101"), rsc=True, terminate=True)
+    bits = torch.randint(0, 2, (5, 20), generator=g).float()
+    cw_ref = enc(bits)
+    llr = 2.0 * (2 * cw_ref - 1) + 0.8 * torch.randn(cw_ref.shape, generator=g)
+    vit = ViterbiDecoder(encoder=enc)
+    bcjr = BCJRDecoder(encoder=enc, hard_out=False, algorithm="log")
+    v_ref, b_ref = vit(llr), bcjr(llr)
+
+    monkeypatch.setattr(launch, "block_rows", lambda t: 64)
+    assert torch.equal(enc(bits), cw_ref)
+    assert torch.equal(vit(llr), v_ref)
+    assert torch.allclose(bcjr(llr), b_ref, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and ops._native.HAS_CUDA),
+                    reason="requires CUDA")
+def test_gpu_kernels_match_cpu_and_capture_in_cuda_graph():
+    g = torch.Generator().manual_seed(11)
+    for rsc, terminate in [(False, False), (True, True)]:
+        enc = ConvEncoder(gen_poly=("1011", "1101"), rsc=rsc, terminate=terminate)
+        bits = torch.randint(0, 2, (70, 32), generator=g).float()
+        cw_cpu = enc(bits)
+        cw_gpu = enc(bits.cuda())
+        assert torch.equal(cw_gpu.cpu(), cw_cpu)
+
+        llr = 1.5 * (2 * cw_cpu - 1) + 1.2 * torch.randn(cw_cpu.shape, generator=g)
+        for method in ("soft_llr", "hard"):
+            x = cw_cpu if method == "hard" else llr
+            vit = ViterbiDecoder(encoder=enc, method=method)
+            assert torch.equal(vit(x.cuda()).cpu(), vit(x))
+
+        for alg in ("map", "log", "maxlog"):
+            bcjr = BCJRDecoder(encoder=enc, hard_out=False, algorithm=alg)
+            out_cpu = bcjr(llr)
+            out_gpu = bcjr(llr.cuda()).cpu()
+            assert torch.allclose(out_gpu, out_cpu, rtol=1e-4, atol=1e-4), alg
+
+    # CUDA-graph capture of BCJR (used inside TurboDecoder).
+    enc = ConvEncoder(gen_poly=("1011", "1101"), rsc=True, terminate=True)
+    bcjr = BCJRDecoder(encoder=enc, hard_out=False, algorithm="maxlog")
+    x = torch.randn(64, 46, device="cuda")
+    ref = bcjr(x)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        y = bcjr(x)
+    graph.replay()
+    assert torch.allclose(y, ref, rtol=1e-5, atol=1e-5)

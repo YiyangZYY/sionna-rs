@@ -49,6 +49,7 @@ pub(crate) fn rows(rest: &[usize]) -> Vec<usize> {
 fn variants() -> Vec<Variant> {
     let mut out = crate::phy::mapping::cuda::variants();
     out.extend(crate::phy::mimo::cuda::variants());
+    out.extend(crate::phy::fec::conv::cuda::variants());
     out.extend(crate::phy::fec::ldpc::cuda::variants());
     out.extend(crate::phy::fec::polar::cuda::variants());
     out.extend(crate::links::coded_qam::cuda::variants());

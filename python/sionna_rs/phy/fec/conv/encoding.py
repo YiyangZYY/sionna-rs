@@ -71,12 +71,14 @@ class ConvEncoder(nn.Module):
     def forward(self, bits: Tensor) -> Tensor:
         self._k = bits.shape[-1]
         x = bits.reshape(-1, self._k).to(self._dtype)
+        if self.trellis.device != bits.device:
+            self.trellis.to(bits.device)
         if engine.runs(x):  # bits: no gradient to keep
             tr = self.trellis
             cw = engine.encode(x.detach(), tr.to_nodes, tr.op_by_fromnode, tr.conv_n,
                                self.mu if self.terminate else 0)
             return cw.reshape(*bits.shape[:-1], cw.shape[-1])
-        trellis = self.trellis if self.trellis.device == bits.device else self.trellis.to(bits.device)
+        trellis = self.trellis
         u = bits.reshape(-1, self._k).to(torch.int64)
         state = torch.zeros(u.shape[0], dtype=torch.int64, device=bits.device)
         # Output bit j of a symbol is bit (conv_n - 1 - j) of its integer.

@@ -125,7 +125,8 @@ class ViterbiDecoder(_TrellisDecoder):
         x = y.reshape(batch, num_syms * tr.conv_n).to(self._dtype)
         if engine.runs(x):  # hard decisions: no gradient to keep
             u = engine.decode_viterbi(x.detach(), tr.to_nodes, tr.op_by_fromnode, tr.conv_n,
-                                      self.method == "hard", self.terminate)
+                                      self.method == "hard", self.terminate,
+                                      tr.from_nodes, tr.op_by_tonode, tr.ip_by_tonode)
             if self.return_info_bits:
                 out = u[:, :self.k]
             else:  # the codeword of the path, termination included
@@ -216,7 +217,8 @@ class BCJRDecoder(_TrellisDecoder):
         if engine.runs(x) and (self.hard_out or not needs_grad):
             llr = engine.decode_bcjr(x.detach(), llr_a.detach().contiguous(), tr.to_nodes,
                                      tr.op_by_fromnode, tr.conv_n, self.algorithm,
-                                     self.terminate)[:, :self.k]
+                                     self.terminate, tr.from_nodes, tr.op_by_tonode,
+                                     tr.ip_by_tonode)[:, :self.k]
             if self.hard_out:
                 llr = (llr > 0.0).to(self._dtype)
             return llr.reshape(*llr_ch.shape[:-1], self.k)

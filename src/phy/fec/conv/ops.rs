@@ -3,7 +3,8 @@
 //!
 //! On CPU each runs its reference version (`trellis.rs`, `viterbi.rs`,
 //! `bcjr.rs`) on each codeword, across the batch with rayon, in `f64` whatever
-//! the element type. There are no GPU kernels yet: a GPU call is refused.
+//! the element type. On GPU (`cuda` feature, `f32`) each queues its single-
+//! launch `cutile-rs` kernel (`cuda/`) on PyTorch's stream.
 //!
 //! All buffers are owned by the caller (PyTorch) and passed as raw pointers on
 //! the tensors' device, laid out as:
@@ -32,13 +33,19 @@ pub struct ConvShape {
     pub num_syms: usize, // trellis steps per codeword
 }
 
-fn refuse_gpu(device: Device) -> Result<()> {
-    match device {
-        Device::Cpu => Ok(()),
-        Device::Cuda { .. } => Err(Error::Unsupported(
-            "the convolutional codes have no GPU kernels yet".into(),
-        )),
+fn check_cuda<T: Real>() -> Result<()> {
+    if !cfg!(feature = "cuda") {
+        return Err(Error::Unsupported(
+            "this build of sionna-rs has no CUDA kernels".into(),
+        ));
     }
+    if T::NAME != "float32" {
+        return Err(Error::Unsupported(format!(
+            "the GPU convolutional engine runs in float32 only, got {}",
+            T::NAME
+        )));
+    }
+    Ok(())
 }
 
 /// The trellis of the caller's tables.
@@ -78,52 +85,92 @@ pub unsafe fn encode<T: Real>(
     num_term: usize,
     device: Device,
 ) -> Result<()> {
-    refuse_gpu(device)?;
     let ConvShape {
         batch,
+        ns,
         conv_n,
         num_syms,
-        ..
     } = shape;
     let k = num_syms.checked_sub(num_term).ok_or_else(|| {
         Error::Invalid(format!(
             "{num_term} terminating steps exceed {num_syms} steps"
         ))
     })?;
-    // SAFETY: the caller guarantees these sizes on the CPU.
-    let tr = unsafe { trellis(to_nodes, op_by_fromnode, shape)? };
-    if batch == 0 || num_syms == 0 {
-        return Ok(()); // PyTorch's empty tensors may have null pointers
-    }
-    // SAFETY: as above.
-    let (cw, bits) = unsafe {
-        (
-            std::slice::from_raw_parts_mut(cw, batch * num_syms * conv_n),
-            std::slice::from_raw_parts(bits, batch * k),
-        )
-    };
-    let width = num_syms * conv_n;
-    cw.par_chunks_mut(width)
-        .enumerate()
-        .try_for_each(|(row, out)| {
-            let u = bits[row * k..(row + 1) * k]
-                .iter()
-                .map(|b| match b.to_f64() {
-                    0.0 => Ok(0),
-                    1.0 => Ok(1),
-                    v => Err(Error::Invalid(format!("the bits must be 0 or 1, got {v}"))),
-                })
-                .collect::<Result<Vec<u8>>>()?;
-            let mut c = vec![0; width];
-            trellis::encode(&tr, &u, num_term, &mut c);
-            for (dst, &b) in out.iter_mut().zip(&c) {
-                *dst = T::from_f64(f64::from(b));
+    match device {
+        Device::Cpu => {
+            // SAFETY: the caller guarantees these sizes on the CPU.
+            let tr = unsafe { trellis(to_nodes, op_by_fromnode, shape)? };
+            if batch == 0 || num_syms == 0 {
+                return Ok(()); // PyTorch's empty tensors may have null pointers
             }
-            Ok(())
-        })
+            // SAFETY: as above.
+            let (cw, bits) = unsafe {
+                (
+                    std::slice::from_raw_parts_mut(cw, batch * num_syms * conv_n),
+                    std::slice::from_raw_parts(bits, batch * k),
+                )
+            };
+            let width = num_syms * conv_n;
+            cw.par_chunks_mut(width)
+                .enumerate()
+                .try_for_each(|(row, out)| {
+                    let u = bits[row * k..(row + 1) * k]
+                        .iter()
+                        .map(|b| match b.to_f64() {
+                            0.0 => Ok(0),
+                            1.0 => Ok(1),
+                            v => Err(Error::Invalid(format!("the bits must be 0 or 1, got {v}"))),
+                        })
+                        .collect::<Result<Vec<u8>>>()?;
+                    let mut c = vec![0; width];
+                    trellis::encode(&tr, &u, num_term, &mut c);
+                    for (dst, &b) in out.iter_mut().zip(&c) {
+                        *dst = T::from_f64(f64::from(b));
+                    }
+                    Ok(())
+                })
+        }
+        Device::Cuda { index, stream } => {
+            check_cuda::<T>()?;
+            if batch == 0 || num_syms == 0 {
+                return Ok(());
+            }
+            #[cfg(feature = "cuda")]
+            {
+                let launch = super::cuda::Launch {
+                    rows: batch,
+                    ns,
+                    conv_n,
+                    num_syms,
+                };
+                // SAFETY: forwarded from the caller.
+                unsafe {
+                    super::cuda::encode(
+                        cw as u64,
+                        bits as u64,
+                        to_nodes as u64,
+                        op_by_fromnode as u64,
+                        launch,
+                        k,
+                        index,
+                        stream,
+                    )
+                }
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                let _ = (index, stream, ns);
+                unreachable!()
+            }
+        }
+    }
 }
 
 /// Viterbi-decodes `shape.batch` codewords; `hard` takes bits, not logits.
+///
+/// On CPU, `from_nodes`, `op_by_tonode`, `ip_by_tonode`, `work_f` and `survivor`
+/// are ignored (may be null). On GPU, `to_nodes` and `op_by_fromnode` are
+/// ignored, and the other five pointers must be valid device buffers.
 ///
 /// # Safety
 /// As for [`encode`].
@@ -133,44 +180,101 @@ pub unsafe fn decode_viterbi<T: Real>(
     y: *const T,
     to_nodes: *const i32,
     op_by_fromnode: *const i32,
+    from_nodes: *const i32,
+    op_by_tonode: *const i32,
+    ip_by_tonode: *const i32,
+    work_f: *mut T,
+    survivor: *mut u8,
     shape: ConvShape,
     hard: bool,
     terminate: bool,
     device: Device,
 ) -> Result<()> {
-    refuse_gpu(device)?;
     let ConvShape {
         batch,
+        ns,
         conv_n,
         num_syms,
-        ..
     } = shape;
-    // SAFETY: the caller guarantees these sizes on the CPU.
-    let tr = unsafe { trellis(to_nodes, op_by_fromnode, shape)? };
-    if batch == 0 || num_syms == 0 {
-        return Ok(());
-    }
-    // SAFETY: as above.
-    let (u_hat, y) = unsafe {
-        (
-            std::slice::from_raw_parts_mut(u_hat, batch * num_syms),
-            std::slice::from_raw_parts(y, batch * num_syms * conv_n),
-        )
-    };
-    u_hat
-        .par_chunks_mut(num_syms)
-        .zip(y.par_chunks(num_syms * conv_n))
-        .for_each(|(out, y)| {
-            let mut u = vec![0; num_syms];
-            viterbi::decode(&tr, &widen(y), hard, terminate, &mut u);
-            for (dst, &b) in out.iter_mut().zip(&u) {
-                *dst = T::from_f64(f64::from(b));
+    match device {
+        Device::Cpu => {
+            // SAFETY: the caller guarantees these sizes on the CPU.
+            let tr = unsafe { trellis(to_nodes, op_by_fromnode, shape)? };
+            if batch == 0 || num_syms == 0 {
+                return Ok(());
             }
-        });
-    Ok(())
+            // SAFETY: as above.
+            let (u_hat, y) = unsafe {
+                (
+                    std::slice::from_raw_parts_mut(u_hat, batch * num_syms),
+                    std::slice::from_raw_parts(y, batch * num_syms * conv_n),
+                )
+            };
+            u_hat
+                .par_chunks_mut(num_syms)
+                .zip(y.par_chunks(num_syms * conv_n))
+                .for_each(|(out, y)| {
+                    let mut u = vec![0; num_syms];
+                    viterbi::decode(&tr, &widen(y), hard, terminate, &mut u);
+                    for (dst, &b) in out.iter_mut().zip(&u) {
+                        *dst = T::from_f64(f64::from(b));
+                    }
+                });
+            Ok(())
+        }
+        Device::Cuda { index, stream } => {
+            check_cuda::<T>()?;
+            if batch == 0 || num_syms == 0 {
+                return Ok(());
+            }
+            #[cfg(feature = "cuda")]
+            {
+                let launch = super::cuda::Launch {
+                    rows: batch,
+                    ns,
+                    conv_n,
+                    num_syms,
+                };
+                // SAFETY: forwarded from the caller.
+                unsafe {
+                    super::cuda::decode_viterbi(
+                        u_hat as u64,
+                        y as u64,
+                        from_nodes as u64,
+                        op_by_tonode as u64,
+                        ip_by_tonode as u64,
+                        work_f as u64,
+                        survivor as u64,
+                        launch,
+                        hard,
+                        terminate,
+                        index,
+                        stream,
+                    )
+                }
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                let _ = (
+                    index,
+                    stream,
+                    ns,
+                    from_nodes,
+                    op_by_tonode,
+                    ip_by_tonode,
+                    work_f,
+                    survivor,
+                );
+                unreachable!()
+            }
+        }
+    }
 }
 
 /// BCJR-decodes `shape.batch` codewords.
+///
+/// On CPU, `from_nodes`, `op_by_tonode`, `ip_by_tonode`, `alpha` and `work_f`
+/// are ignored (may be null). On GPU, all pointers must be valid device buffers.
 ///
 /// # Safety
 /// As for [`encode`].
@@ -181,42 +285,99 @@ pub unsafe fn decode_bcjr<T: Real>(
     llr_a: *const T,
     to_nodes: *const i32,
     op_by_fromnode: *const i32,
+    from_nodes: *const i32,
+    op_by_tonode: *const i32,
+    ip_by_tonode: *const i32,
+    alpha: *mut T,
+    work_f: *mut T,
     shape: ConvShape,
     algorithm: Algorithm,
     terminate: bool,
     device: Device,
 ) -> Result<()> {
-    refuse_gpu(device)?;
     let ConvShape {
         batch,
+        ns,
         conv_n,
         num_syms,
-        ..
     } = shape;
-    // SAFETY: the caller guarantees these sizes on the CPU.
-    let tr = unsafe { trellis(to_nodes, op_by_fromnode, shape)? };
-    if batch == 0 || num_syms == 0 {
-        return Ok(());
-    }
-    // SAFETY: as above.
-    let (llr, y, llr_a) = unsafe {
-        (
-            std::slice::from_raw_parts_mut(llr, batch * num_syms),
-            std::slice::from_raw_parts(y, batch * num_syms * conv_n),
-            std::slice::from_raw_parts(llr_a, batch * num_syms),
-        )
-    };
-    llr.par_chunks_mut(num_syms)
-        .zip(y.par_chunks(num_syms * conv_n))
-        .zip(llr_a.par_chunks(num_syms))
-        .for_each(|((out, y), la)| {
-            let mut l = vec![0.0; num_syms];
-            bcjr::decode(&tr, &widen(y), &widen(la), algorithm, terminate, &mut l);
-            for (dst, &v) in out.iter_mut().zip(&l) {
-                *dst = T::from_f64(v);
+    match device {
+        Device::Cpu => {
+            // SAFETY: the caller guarantees these sizes on the CPU.
+            let tr = unsafe { trellis(to_nodes, op_by_fromnode, shape)? };
+            if batch == 0 || num_syms == 0 {
+                return Ok(());
             }
-        });
-    Ok(())
+            // SAFETY: as above.
+            let (llr, y, llr_a) = unsafe {
+                (
+                    std::slice::from_raw_parts_mut(llr, batch * num_syms),
+                    std::slice::from_raw_parts(y, batch * num_syms * conv_n),
+                    std::slice::from_raw_parts(llr_a, batch * num_syms),
+                )
+            };
+            llr.par_chunks_mut(num_syms)
+                .zip(y.par_chunks(num_syms * conv_n))
+                .zip(llr_a.par_chunks(num_syms))
+                .for_each(|((out, y), la)| {
+                    let mut l = vec![0.0; num_syms];
+                    bcjr::decode(&tr, &widen(y), &widen(la), algorithm, terminate, &mut l);
+                    for (dst, &v) in out.iter_mut().zip(&l) {
+                        *dst = T::from_f64(v);
+                    }
+                });
+            Ok(())
+        }
+        Device::Cuda { index, stream } => {
+            check_cuda::<T>()?;
+            if batch == 0 || num_syms == 0 {
+                return Ok(());
+            }
+            #[cfg(feature = "cuda")]
+            {
+                let launch = super::cuda::Launch {
+                    rows: batch,
+                    ns,
+                    conv_n,
+                    num_syms,
+                };
+                // SAFETY: forwarded from the caller.
+                unsafe {
+                    super::cuda::decode_bcjr(
+                        llr as u64,
+                        y as u64,
+                        llr_a as u64,
+                        to_nodes as u64,
+                        from_nodes as u64,
+                        op_by_fromnode as u64,
+                        op_by_tonode as u64,
+                        ip_by_tonode as u64,
+                        alpha as u64,
+                        work_f as u64,
+                        launch,
+                        algorithm,
+                        terminate,
+                        index,
+                        stream,
+                    )
+                }
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                let _ = (
+                    index,
+                    stream,
+                    ns,
+                    from_nodes,
+                    op_by_tonode,
+                    ip_by_tonode,
+                    alpha,
+                    work_f,
+                );
+                unreachable!()
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -262,6 +423,11 @@ mod tests {
                 y.as_ptr(),
                 to.as_ptr(),
                 op.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
                 shape(2, 14),
                 false,
                 true,
@@ -275,6 +441,11 @@ mod tests {
                 la.as_ptr(),
                 to.as_ptr(),
                 op.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
                 shape(2, 14),
                 Algorithm::Log,
                 true,
@@ -288,6 +459,11 @@ mod tests {
                 la.as_ptr(),
                 to.as_ptr(),
                 op.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
                 shape(1, 14),
                 Algorithm::Log,
                 true,
@@ -327,6 +503,11 @@ mod tests {
                 la32.as_ptr(),
                 to.as_ptr(),
                 op.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
                 shape,
                 Algorithm::Map,
                 false,
@@ -339,6 +520,11 @@ mod tests {
                 la64.as_ptr(),
                 to.as_ptr(),
                 op.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
                 shape,
                 Algorithm::Map,
                 false,
@@ -383,13 +569,18 @@ mod tests {
             index: 0,
             stream: 0,
         };
-        // SAFETY: refused before any pointer is read.
+        // SAFETY: refused before any pointer is read (f64 on GPU is unsupported).
         let r = unsafe {
             decode_viterbi(
                 cw.as_mut_ptr(),
                 bad.as_ptr(),
                 to.as_ptr(),
                 op.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
                 shape(1, 2),
                 false,
                 false,
@@ -410,6 +601,11 @@ mod tests {
                 [].as_ptr(),
                 to.as_ptr(),
                 op.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
                 shape(0, 5),
                 true,
                 false,

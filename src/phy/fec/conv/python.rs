@@ -90,14 +90,20 @@ fn encode(
 /// Viterbi-decodes a batch into the `[batch, num_syms]` path inputs `u_hat`.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (u_hat, y, to_nodes, op_by_fromnode, batch, ns, conv_n, num_syms, hard,
-                    terminate, dtype, device_type, device_index, stream))]
+#[pyo3(signature = (u_hat, y, to_nodes, op_by_fromnode, from_nodes, op_by_tonode, ip_by_tonode,
+                    work_f, survivor, batch, ns, conv_n, num_syms, hard, terminate, dtype,
+                    device_type, device_index, stream))]
 fn decode_viterbi(
     py: Python<'_>,
     u_hat: usize,
     y: usize,
     to_nodes: usize,
     op_by_fromnode: usize,
+    from_nodes: usize,
+    op_by_tonode: usize,
+    ip_by_tonode: usize,
+    work_f: usize,
+    survivor: usize,
     batch: usize,
     ns: usize,
     conv_n: usize,
@@ -117,7 +123,7 @@ fn decode_viterbi(
         num_syms,
     };
     fn run<T: Real>(
-        p: [usize; 4],
+        p: [usize; 9],
         shape: ConvShape,
         flags: [bool; 2],
         device: Device,
@@ -129,6 +135,11 @@ fn decode_viterbi(
                 p[1] as *const T,
                 p[2] as *const i32,
                 p[3] as *const i32,
+                p[4] as *const i32,
+                p[5] as *const i32,
+                p[6] as *const i32,
+                p[7] as *mut T,
+                p[8] as *mut u8,
                 shape,
                 flags[0],
                 flags[1],
@@ -136,7 +147,17 @@ fn decode_viterbi(
             )
         }
     }
-    let p = [u_hat, y, to_nodes, op_by_fromnode];
+    let p = [
+        u_hat,
+        y,
+        to_nodes,
+        op_by_fromnode,
+        from_nodes,
+        op_by_tonode,
+        ip_by_tonode,
+        work_f,
+        survivor,
+    ];
     let flags = [hard, terminate];
     by_dtype(
         py,
@@ -150,8 +171,9 @@ fn decode_viterbi(
 /// `algorithm` is "map", "log" or "maxlog".
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (llr, y, llr_a, to_nodes, op_by_fromnode, batch, ns, conv_n, num_syms,
-                    algorithm, terminate, dtype, device_type, device_index, stream))]
+#[pyo3(signature = (llr, y, llr_a, to_nodes, op_by_fromnode, from_nodes, op_by_tonode,
+                    ip_by_tonode, alpha, work_f, batch, ns, conv_n, num_syms, algorithm,
+                    terminate, dtype, device_type, device_index, stream))]
 fn decode_bcjr(
     py: Python<'_>,
     llr: usize,
@@ -159,6 +181,11 @@ fn decode_bcjr(
     llr_a: usize,
     to_nodes: usize,
     op_by_fromnode: usize,
+    from_nodes: usize,
+    op_by_tonode: usize,
+    ip_by_tonode: usize,
+    alpha: usize,
+    work_f: usize,
     batch: usize,
     ns: usize,
     conv_n: usize,
@@ -188,7 +215,7 @@ fn decode_bcjr(
         }
     };
     fn run<T: Real>(
-        p: [usize; 5],
+        p: [usize; 10],
         shape: ConvShape,
         algorithm: Algorithm,
         terminate: bool,
@@ -202,6 +229,11 @@ fn decode_bcjr(
                 p[2] as *const T,
                 p[3] as *const i32,
                 p[4] as *const i32,
+                p[5] as *const i32,
+                p[6] as *const i32,
+                p[7] as *const i32,
+                p[8] as *mut T,
+                p[9] as *mut T,
                 shape,
                 algorithm,
                 terminate,
@@ -209,7 +241,18 @@ fn decode_bcjr(
             )
         }
     }
-    let p = [llr, y, llr_a, to_nodes, op_by_fromnode];
+    let p = [
+        llr,
+        y,
+        llr_a,
+        to_nodes,
+        op_by_fromnode,
+        from_nodes,
+        op_by_tonode,
+        ip_by_tonode,
+        alpha,
+        work_f,
+    ];
     by_dtype(
         py,
         dtype,
