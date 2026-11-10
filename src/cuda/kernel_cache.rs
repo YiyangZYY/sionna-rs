@@ -51,6 +51,7 @@ fn variants() -> Vec<Variant> {
     out.extend(crate::phy::mimo::cuda::variants());
     out.extend(crate::phy::fec::conv::cuda::variants());
     out.extend(crate::phy::fec::ldpc::cuda::variants());
+    out.extend(crate::phy::fec::linear::cuda::variants());
     out.extend(crate::phy::fec::polar::cuda::variants());
     out.extend(crate::links::coded_qam::cuda::variants());
     out.extend(crate::links::coded_ofdm::cuda::variants());

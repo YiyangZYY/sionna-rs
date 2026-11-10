@@ -22,7 +22,7 @@ def f():
 def path(request, monkeypatch):
     """Runs a test through the Rust engine and through the PyTorch reference."""
     if request.param == "reference":
-        monkeypatch.setattr(ops, "runs", lambda llr: False)
+        monkeypatch.setattr(ops, "runs", lambda llr, t=0: False)
     return request.param
 
 
@@ -71,13 +71,39 @@ def test_the_engine_sees_the_sizes(f, monkeypatch):
 
     class Recorder:
         def decode_osd(self, *args):
-            calls.append(args[3:])
+            calls.append(args[6:])
             real.decode_osd(*args)
 
     monkeypatch.setattr(ops, "_linear", Recorder())
     OSDecoder(f["code0_gm"], t=2)(torch.zeros(3, 7))
     OSDecoder(f["code0_gm"])(torch.zeros(0, 7))
-    assert calls == [(3, 4, 7, 2, "float32", "cpu", 0, 0), (0, 4, 7, 0, "float32", "cpu", 0, 0)]
+    assert calls == [(3, 4, 7, 2, "float32", "cpu", 0, 0)]
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and ops._native.HAS_CUDA),
+                    reason="requires CUDA")
+def test_gpu_kernel_matches_cpu_and_captures_in_cuda_graph(f):
+    for pcm_id, orders in [(0, (0, 1, 2, 4)), (1, (0, 1, 2)), (3, (0, 1, 2))]:
+        gm = f[f"code{pcm_id}_gm"]
+        llr = torch.from_numpy(f[f"code{pcm_id}_llr"]).float()
+        # Test batch > 64 to exercise multi-block launch + padding.
+        llr_big = llr.repeat(10, 1)
+        for t in orders:
+            dec_cpu = OSDecoder(gm, t=t)
+            dec_gpu = OSDecoder(gm, t=t, device="cuda")
+            out_cpu = dec_cpu(llr_big)
+            out_gpu = dec_gpu(llr_big.cuda()).cpu()
+            assert torch.equal(out_gpu, out_cpu), f"code{pcm_id} t={t}"
+
+    # CUDA-graph capture test.
+    dec = OSDecoder(f["code1_gm"], t=1, device="cuda")
+    x = torch.randn(64, dec.n, device="cuda")
+    ref = dec(x)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        y = dec(x)
+    graph.replay()
+    assert torch.equal(y, ref)
 
 
 def test_arguments_are_checked():

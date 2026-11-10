@@ -106,8 +106,9 @@ class OSDecoder(nn.Module):
         if llr_ch.shape[-1] != self.n:
             raise ValueError(f"Last dimension must be of size n={self.n}.")
         llr = llr_ch.reshape(-1, self.n).to(self._dtype)
-        if engine.runs(llr):  # bits out: no gradient to keep
-            c_hat = engine.decode_osd(llr.detach(), self._gm.to(torch.uint8).cpu(), self.t)
+        if engine.runs(llr, self.t):  # bits out: no gradient to keep
+            c_hat = engine.decode_osd(llr.detach(), self._gm.to(device=llr.device, dtype=torch.uint8),
+                                      self.t)
         else:
             c_hat = self._decode(llr)
         return c_hat.reshape(llr_ch.shape)
