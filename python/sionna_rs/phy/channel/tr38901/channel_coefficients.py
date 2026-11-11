@@ -190,12 +190,17 @@ class ChannelCoefficientsGenerator(nn.Module):
         row2 = torch.stack([sp, cp], dim=-1)
         return torch.matmul(torch.stack([row1, row2], dim=-2), f_prime.unsqueeze(-1))
 
+    @staticmethod
+    def _cis(angle: Tensor) -> Tensor:
+        """Unit-magnitude complex exponential `exp(j * angle)`."""
+        return torch.complex(torch.cos(angle), torch.sin(angle))
+
     def _phase_matrix(self, phi: Tensor, rays: Rays) -> Tensor:
         xpr_scale = torch.sqrt(1.0 / rays.xpr)
-        e0 = torch.exp(torch.complex(torch.zeros_like(phi[..., 0]), phi[..., 0]))
-        e3 = torch.exp(torch.complex(torch.zeros_like(phi[..., 3]), phi[..., 3]))
-        e1 = xpr_scale * torch.exp(torch.complex(torch.zeros_like(phi[..., 1]), phi[..., 1]))
-        e2 = xpr_scale * torch.exp(torch.complex(torch.zeros_like(phi[..., 2]), phi[..., 2]))
+        e0 = self._cis(phi[..., 0])
+        e3 = self._cis(phi[..., 3])
+        e1 = xpr_scale * self._cis(phi[..., 1])
+        e2 = xpr_scale * self._cis(phi[..., 2])
         return torch.stack([e0, e1, e2, e3], dim=-1).reshape(*e0.shape, 2, 2)
 
     def _doppler_matrix(self, topology: Topology, aoa: Tensor, aod: Tensor,
@@ -206,7 +211,7 @@ class ChannelCoefficientsGenerator(nn.Module):
         direction = (self._unit_sphere_vector(zoa, aoa) if topology.moving_end == "rx"
                      else self._unit_sphere_vector(zod, aod))
         exp_arg = (2.0 * math.pi / self._lambda_0) * (direction * v_bar).sum(dim=-2) * t
-        return torch.exp(torch.complex(torch.zeros_like(exp_arg), exp_arg))
+        return self._cis(exp_arg)
 
     def _array_offsets(self, topology: Topology, aoa: Tensor, aod: Tensor,
                        zoa: Tensor, zod: Tensor) -> Tensor:
@@ -223,10 +228,8 @@ class ChannelCoefficientsGenerator(nn.Module):
         d_rx = d_rx.expand(-1, r_rx.shape[1], -1, -1, -1, -1, -1)
 
         k0 = 2.0 * math.pi / self._lambda_0
-        e_rx = k0 * (r_rx * d_rx).sum(dim=-1, keepdim=True)
-        e_rx = torch.exp(torch.complex(torch.zeros_like(e_rx), e_rx))
-        e_tx = k0 * (r_tx * d_tx).sum(dim=-1)
-        e_tx = torch.exp(torch.complex(torch.zeros_like(e_tx), e_tx)).unsqueeze(-2)
+        e_rx = self._cis(k0 * (r_rx * d_rx).sum(dim=-1, keepdim=True))
+        e_tx = self._cis(k0 * (r_tx * d_tx).sum(dim=-1)).unsqueeze(-2)
         return e_rx * e_tx
 
     def _field_matrix(self, topology: Topology, aoa: Tensor, aod: Tensor,
@@ -271,21 +274,29 @@ class ChannelCoefficientsGenerator(nn.Module):
         h_field = (f_rx_arr.unsqueeze(1) * f_tx_arr.unsqueeze(0)).sum(dim=(-2, -1))
         return h_field.permute(*range(2, h_field.dim()), 0, 1)
 
-    def _step_11_nlos(self, phi: Tensor, topology: Topology, rays: Rays, t: Tensor) -> Tensor:
+    @staticmethod
+    def _contract_rays(h_fa: Tensor, h_dop: Tensor) -> Tensor:
+        """Sum `h_fa[..., r, rx_ant, tx_ant] * h_dop[..., r, t]` over rays `r`
+        via batched GEMM without materialising the 8D per-ray time tensor."""
+        *lead, num_rays, n_rx, n_tx = h_fa.shape
+        num_t = h_dop.shape[-1]
+        a = h_fa.reshape(*lead, num_rays, n_rx * n_tx).mT  # [..., n_rx*n_tx, R]
+        out = torch.matmul(a, h_dop)  # [..., n_rx*n_tx, T]
+        return out.reshape(*lead, n_rx, n_tx, num_t)
+
+    def _step_11_nlos_and_reduce(self, phi: Tensor, topology: Topology, rays: Rays,
+                                 t: Tensor, c_ds: Tensor | None) -> tuple[Tensor, Tensor]:
         h_phase = self._phase_matrix(phi, rays)
         h_field = self._field_matrix(topology, rays.aoa, rays.aod, rays.zoa, rays.zod, h_phase)
         h_array = self._array_offsets(topology, rays.aoa, rays.aod, rays.zoa, rays.zod)
         h_doppler = self._doppler_matrix(topology, rays.aoa, rays.aod, rays.zoa, rays.zod, t)
-        h_full = (h_field * h_array).unsqueeze(-1) * h_doppler.unsqueeze(-2).unsqueeze(-2)
+        h_fa = h_field * h_array  # [B, tx, rx, C, R, n_rx, n_tx]
         if rays.blockage_loss_db is not None and not rays.blockage_in_powers:
-            h_full = h_full * self._amplitude(rays.blockage_loss_db, h_full.dim())
-        p_scale = torch.sqrt(rays.powers / h_full.shape[4])
-        for _ in range(h_full.dim() - p_scale.dim()):
-            p_scale = p_scale.unsqueeze(-1)
-        return h_full * p_scale
+            h_doppler = h_doppler * self._amplitude(rays.blockage_loss_db, h_doppler.dim())
+        num_rays = h_fa.shape[4]
+        p_scale = torch.sqrt(rays.powers / num_rays)
+        h_doppler = h_doppler * p_scale.unsqueeze(-1).unsqueeze(-1)
 
-    def _step_11_reduce_nlos(self, h_full: Tensor, rays: Rays,
-                             c_ds: Tensor | None) -> tuple[Tensor, Tensor]:
         if self._subclustering:
             assert c_ds is not None
             if rays.strongest_clusters is None:
@@ -301,21 +312,24 @@ class ChannelCoefficientsGenerator(nn.Module):
             d_sub = (d_sorted[..., :2].unsqueeze(-2) + offsets * c_ds.unsqueeze(-1).unsqueeze(-1))
             d_sub = d_sub.reshape(*d_sub.shape[:-2], -1)
 
-            def _gather_cl(idx: Tensor) -> Tensor:
-                e = idx.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
-                return torch.gather(h_full, dim=3, index=e.expand(-1, -1, -1, -1, *h_full.shape[4:]))
+            def _gather_cl(tensor: Tensor, idx: Tensor) -> Tensor:
+                e = idx.reshape(*idx.shape, *([1] * (tensor.dim() - idx.dim())))
+                return torch.gather(tensor, dim=3, index=e.expand(-1, -1, -1, -1, *tensor.shape[4:]))
 
-            h_s = _gather_cl(s2)
-            h_w = _gather_cl(s_rest).sum(dim=4)
+            fa_s, dop_s = _gather_cl(h_fa, s2), _gather_cl(h_doppler, s2)
+            fa_w, dop_w = _gather_cl(h_fa, s_rest), _gather_cl(h_doppler, s_rest)
             h_nlos = torch.cat([
-                h_s[:, :, :, :, self._sub_cl_1_ind, ...].sum(dim=4),
-                h_s[:, :, :, :, self._sub_cl_2_ind, ...].sum(dim=4),
-                h_s[:, :, :, :, self._sub_cl_3_ind, ...].sum(dim=4),
-                h_w,
+                self._contract_rays(fa_s[:, :, :, :, self._sub_cl_1_ind],
+                                    dop_s[:, :, :, :, self._sub_cl_1_ind]),
+                self._contract_rays(fa_s[:, :, :, :, self._sub_cl_2_ind],
+                                    dop_s[:, :, :, :, self._sub_cl_2_ind]),
+                self._contract_rays(fa_s[:, :, :, :, self._sub_cl_3_ind],
+                                    dop_s[:, :, :, :, self._sub_cl_3_ind]),
+                self._contract_rays(fa_w, dop_w),
             ], dim=3)
             delays_nlos = torch.cat([d_sub, d_sorted[..., 2:]], dim=3)
         else:
-            h_nlos = h_full.sum(dim=4)
+            h_nlos = self._contract_rays(h_fa, h_doppler)
             delays_nlos = rays.delays
 
         ind = torch.argsort(delays_nlos, dim=-1)
@@ -336,8 +350,7 @@ class ChannelCoefficientsGenerator(nn.Module):
         h_doppler = self._doppler_matrix(topology, aoa, aod, zoa, zod, t).unsqueeze(4)
         d3d = topology.distance_3d
         delay_phase = (-2.0 * math.pi / self._lambda_0) * d3d
-        h_delay = torch.exp(torch.complex(torch.zeros_like(delay_phase), delay_phase))
-        h_delay = h_delay.unsqueeze(3).unsqueeze(4).unsqueeze(5).unsqueeze(6)
+        h_delay = self._cis(delay_phase).unsqueeze(3).unsqueeze(4).unsqueeze(5).unsqueeze(6)
         return h_field * h_array * h_doppler * h_delay
 
     def _amplitude(self, loss_db: Tensor, ndim: int) -> Tensor:
@@ -347,8 +360,7 @@ class ChannelCoefficientsGenerator(nn.Module):
 
     def _step_11(self, phi: Tensor, topology: Topology, k_factor: Tensor,
                  rays: Rays, t: Tensor, c_ds: Tensor | None) -> tuple[Tensor, Tensor]:
-        h_full = self._step_11_nlos(phi, topology, rays, t)
-        h_nlos, delays_nlos = self._step_11_reduce_nlos(h_full, rays, c_ds)
+        h_nlos, delays_nlos = self._step_11_nlos_and_reduce(phi, topology, rays, t, c_ds)
         h_los_comp = self._step_11_los(topology, t)
         if rays.los_blockage_loss_db is not None:
             h_los_comp = h_los_comp * self._amplitude(rays.los_blockage_loss_db, h_los_comp.dim())

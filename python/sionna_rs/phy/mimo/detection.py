@@ -233,9 +233,15 @@ class MaximumLikelihoodDetector(nn.Module):
     def _ml_logits(self, y: Tensor, h: Tensor, prior_logits: Tensor | None) -> Tensor:
         points = self._constellation().to(dtype=h.dtype, device=h.device)
         if not _needs_grad(y, h, prior_logits, points) and _mimo_ops.runs(y):
-            return _mimo_ops.ml_logits(
-                y, h, points, prior_logits, self._demapping_method == "maxlog"
-            )
+            # On GPU at small batch sizes, cuBLAS GEMM over all P^S candidates
+            # saturates more SMs than the per-row kernel while staying small in memory.
+            total_vecs = self._constellation.num_points ** self._num_streams
+            batch = math.prod(y.shape[:-1])
+            use_gemm = y.device.type == "cuda" and total_vecs <= 1024 and batch * total_vecs <= 1_000_000
+            if not use_gemm:
+                return _mimo_ops.ml_logits(
+                    y, h, points, prior_logits, self._demapping_method == "maxlog"
+                )
         return self._ml_logits_torch(y, h, prior_logits)
 
     def forward(
