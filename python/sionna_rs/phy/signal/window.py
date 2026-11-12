@@ -60,6 +60,47 @@ class Window(nn.Module):
             w = w / torch.sqrt(torch.mean(w**2))
         return w.to(x.device) * x
 
+    def show(self, samples_per_symbol: int, domain: str = "time", scale: str = "lin"):
+        """Plot the window in the time or frequency domain."""
+        import matplotlib.pyplot as plt
+
+        if domain not in ("time", "frequency"):
+            raise ValueError(f"domain must be 'time' or 'frequency', got {domain!r}")
+        if self.coefficients is None:
+            raise ValueError("Window coefficients are not initialized yet.")
+        w = self.coefficients
+        if self.normalize:
+            w = w / torch.sqrt(torch.mean(w**2))
+        w_np = w.detach().cpu().numpy()
+        fig = plt.figure(figsize=(12, 6))
+        ax = fig.add_subplot(111)
+        if domain == "time":
+            n_min = -(self.length // 2)
+            t = np.arange(n_min, n_min + self.length, dtype=np.float32) / samples_per_symbol
+            ax.plot(t, np.real(w_np))
+            ax.set_title("Time domain")
+            ax.grid()
+            ax.set_xlabel(r"Normalized time $(t/T)$")
+            ax.set_ylabel(r"$w(t)$")
+            ax.set_xlim(float(t[0]), float(t[-1]))
+        else:
+            if scale not in ("lin", "db"):
+                raise ValueError(f"scale must be 'lin' or 'db', got {scale!r}")
+            fft_size = max(1024, w.shape[-1])
+            h = np.abs(np.fft.fftshift(np.fft.fft(w_np, fft_size)))
+            if scale == "db":
+                h = 10.0 * np.log10(np.maximum(h, 1e-10))
+                ax.set_ylabel(r"$|W(f)|$ (dB)")
+            else:
+                ax.set_ylabel(r"$|W(f)|$")
+            f = np.linspace(-samples_per_symbol / 2, samples_per_symbol / 2, fft_size)
+            ax.plot(f, h)
+            ax.set_title("Frequency domain")
+            ax.grid()
+            ax.set_xlabel(r"Normalized frequency $(f/W)$")
+            ax.set_xlim(float(f[0]), float(f[-1]))
+        return fig
+
 
 class CustomWindow(Window):
     """A window with given coefficients `[length]`."""

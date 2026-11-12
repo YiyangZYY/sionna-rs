@@ -9,10 +9,12 @@ has the layout every channel model gives the OFDM and time-domain channels.
 """
 
 import torch
-from torch import Tensor, nn
+from torch import Tensor
+
+from sionna_rs.phy.channel.channel_model import ChannelModel
 
 
-class RayleighBlockFading(nn.Module):
+class RayleighBlockFading(ChannelModel):
     """Path coefficients and delays of a Rayleigh block-fading channel.
 
     :param num_rx, num_rx_ant, num_tx, num_tx_ant: receivers, antennas per

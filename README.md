@@ -2,7 +2,7 @@
 
 A fast rewrite of [Sionna](https://github.com/NVlabs/sionna), NVIDIA's library for simulating wireless communication systems: a Python library whose engine is written in Rust and CUDA, the way NumPy's core is written in C. The goals are to be **faster** and **easier to read and change** than the original, while keeping its scope and its differentiability.
 
-> **Status:** planning. There is no code yet.
+> **Status:** PHY complete (CPU and CUDA kernels, validated and benchmarked against Sionna 2.2.1); SYS and RT next. See [docs/dev/porting-map.md](docs/dev/porting-map.md).
 
 ## What it will cover
 

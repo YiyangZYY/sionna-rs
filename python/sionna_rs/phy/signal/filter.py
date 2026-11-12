@@ -132,6 +132,45 @@ class Filter(nn.Module):
             h = h.conj()
         return convolve(x, h.to(x.device), padding=padding)
 
+    def show(self, response: str = "impulse", scale: str = "lin"):
+        """Plot the impulse or magnitude response of the filter."""
+        import matplotlib.pyplot as plt
+
+        if response not in ("impulse", "magnitude"):
+            raise ValueError(f"response must be 'impulse' or 'magnitude', got {response!r}")
+        h = self._taps()
+        h_np = h.detach().cpu().numpy()
+        fig = plt.figure(figsize=(12, 6))
+        ax = fig.add_subplot(111)
+        if response == "impulse":
+            t = self.sampling_times
+            ax.plot(t, np.real(h_np))
+            if h.is_complex():
+                ax.plot(t, np.imag(h_np))
+                ax.legend(["Real part", "Imaginary part"])
+            ax.set_title("Impulse response")
+            ax.grid()
+            ax.set_xlabel(r"Normalized time $(t/T)$")
+            ax.set_ylabel(r"$h(t)$")
+            ax.set_xlim(float(t[0]), float(t[-1]))
+        else:
+            if scale not in ("lin", "db"):
+                raise ValueError(f"scale must be 'lin' or 'db', got {scale!r}")
+            fft_size = max(1024, h.shape[-1])
+            h_fft = np.abs(np.fft.fftshift(np.fft.fft(h_np, fft_size)))
+            if scale == "db":
+                h_fft = 10.0 * np.log10(np.maximum(h_fft, 1e-10))
+                ax.set_ylabel(r"$|H(f)|$ (dB)")
+            else:
+                ax.set_ylabel(r"$|H(f)|$")
+            f = np.linspace(-self.samples_per_symbol / 2, self.samples_per_symbol / 2, fft_size)
+            ax.plot(f, h_fft)
+            ax.set_title("Magnitude response")
+            ax.grid()
+            ax.set_xlabel(r"Normalized frequency $(f/W)$")
+            ax.set_xlim(float(f[0]), float(f[-1]))
+        return fig
+
 
 def _check_beta(beta: float) -> None:
     if not 0.0 <= beta <= 1.0:

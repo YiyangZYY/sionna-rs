@@ -205,6 +205,32 @@ class ResourceGrid(nn.Module):
         split = self.dc_ind - int(self._num_guard_carriers[0])
         return torch.cat([gc_l, mask[..., :split], dc, mask[..., split:], gc_r], dim=-1)
 
+    def show(self, tx_ind: int = 0, tx_stream_ind: int = 0):
+        """Visualize the resource grid for a specific transmitter and stream."""
+        import matplotlib.pyplot as plt
+        from matplotlib import colors
+
+        fig = plt.figure()
+        ax = fig.add_subplot(111)
+        data = self.build_type_grid()[tx_ind, tx_stream_ind].cpu().numpy()
+        cmap = colors.ListedColormap([
+            [60 / 256, 8 / 256, 72 / 256],
+            [45 / 256, 91 / 256, 128 / 256],
+            [45 / 256, 172 / 256, 111 / 256],
+            [250 / 256, 228 / 256, 62 / 256],
+        ])
+        norm = colors.BoundaryNorm([0, 1, 2, 3, 4], cmap.N)
+        img = ax.imshow(np.transpose(data), interpolation="nearest", origin="lower",
+                        cmap=cmap, norm=norm, aspect="auto")
+        cbar = fig.colorbar(img, ax=ax, ticks=[0.5, 1.5, 2.5, 3.5],
+                            orientation="vertical", shrink=0.8)
+        cbar.set_ticklabels(["Data", "Pilot", "Guard carrier", "DC carrier"])
+        ax.set_title("OFDM Resource Grid")
+        ax.set_ylabel("Subcarrier Index")
+        ax.set_xlabel("OFDM Symbol")
+        ax.set_xticks(range(0, data.shape[0]))
+        return fig
+
 
 class ResourceGridMapper(nn.Module):
     """Maps `[batch, num_tx, num_streams_per_tx, num_data_symbols]` data symbols

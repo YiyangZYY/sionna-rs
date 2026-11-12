@@ -123,6 +123,29 @@ class Constellation(nn.Module):
                 x = _unit_power(x)
         return x
 
+    def show(self, labels: bool = True, figsize: tuple[float, float] = (7, 7)):
+        """Scatter-plot the constellation points with optional bit labels."""
+        import matplotlib.pyplot as plt
+        import numpy as np
+
+        p = self().detach().cpu().numpy()
+        maxval = float(np.max(np.abs(p))) * 1.05
+        fig = plt.figure(figsize=figsize)
+        ax = fig.add_subplot(111)
+        ax.set_xlim(-maxval, maxval)
+        ax.set_ylim(-maxval, maxval)
+        ax.scatter(np.real(p), np.imag(p))
+        ax.set_aspect("equal", adjustable="box")
+        ax.set_xlabel("Real Part")
+        ax.set_ylabel("Imaginary Part")
+        ax.grid(True, which="both", axis="both")
+        ax.set_title("Constellation Plot")
+        if labels:
+            for j, point in enumerate(p):
+                ax.annotate(np.binary_repr(j, self.num_bits_per_symbol),
+                            (np.real(point), np.imag(point)))
+        return fig
+
 
 def check_or_create(constellation_type: str | None, num_bits_per_symbol: int | None,
                     constellation: Constellation | None, dtype: torch.dtype,

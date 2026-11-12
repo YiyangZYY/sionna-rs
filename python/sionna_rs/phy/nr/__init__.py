@@ -17,6 +17,9 @@ from sionna_rs.phy.nr.tb_config import TBConfig
 from sionna_rs.phy.nr.tb_decoder import TBDecoder
 from sionna_rs.phy.nr.tb_encoder import TBEncoder
 from sionna_rs.phy.nr.utils import (
+    CodedAWGNChannelNR,
+    MCSDecoderNR,
+    TransportBlockNR,
     calculate_codeword_bits,
     calculate_num_coded_bits,
     calculate_tb_size,
@@ -26,9 +29,11 @@ from sionna_rs.phy.nr.utils import (
 
 __all__ = [
     "CarrierConfig",
+    "CodedAWGNChannelNR",
     "Config",
     "LayerDemapper",
     "LayerMapper",
+    "MCSDecoderNR",
     "PUSCHConfig",
     "PUSCHDMRSConfig",
     "PUSCHLMMSEChannelEstimator",
@@ -40,6 +45,7 @@ __all__ = [
     "TBConfig",
     "TBDecoder",
     "TBEncoder",
+    "TransportBlockNR",
     "calculate_codeword_bits",
     "calculate_num_coded_bits",
     "calculate_tb_size",

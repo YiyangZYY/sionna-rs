@@ -168,3 +168,33 @@ class SystemLevelChannel(ChannelModel):
         if not s.shadow_fading_enabled:
             sf = torch.ones_like(sf)
         return torch.pow(10.0, -pl_db / 20.0) * torch.sqrt(sf)
+
+    def show_topology(self, bs_index: int = 0, batch_index: int = 0):
+        """Plot the 3D BS/UT topology for `batch_index`, colouring UTs by
+        indoor/outdoor and LoS/NLoS state with respect to `bs_index`."""
+        import matplotlib.pyplot as plt
+
+        s = self.scenario
+        ut_loc = s.ut_loc[batch_index].detach().cpu().numpy()
+        bs_loc = s.bs_loc[batch_index].detach().cpu().numpy()
+        indoor = s.indoor[batch_index].detach().cpu().numpy().astype(bool)
+        los = s.los[batch_index, bs_index].detach().cpu().numpy().astype(bool)
+
+        fig = plt.figure()
+        ax = fig.add_subplot(111, projection="3d")
+        ax.scatter(bs_loc[:, 0], bs_loc[:, 1], bs_loc[:, 2], c="k", marker="^", s=60, label="BS")
+        for mask, color, label in [
+            ((~indoor) & los, "g", "UT Outdoor LoS"),
+            ((~indoor) & (~los), "r", "UT Outdoor NLoS"),
+            (indoor & los, "b", "UT Indoor LoS"),
+            (indoor & (~los), "m", "UT Indoor NLoS"),
+        ]:
+            if mask.any():
+                ax.scatter(ut_loc[mask, 0], ut_loc[mask, 1], ut_loc[mask, 2],
+                           c=color, marker="o", label=label)
+        ax.set_xlabel("x (m)")
+        ax.set_ylabel("y (m)")
+        ax.set_zlabel("z (m)")
+        ax.set_title(f"Network Topology (batch {batch_index}, BS {bs_index})")
+        ax.legend()
+        return fig

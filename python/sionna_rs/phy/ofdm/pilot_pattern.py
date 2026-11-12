@@ -116,6 +116,51 @@ class PilotPattern(nn.Module):
                 "The last dimension of `pilots` must equal the number of nonzero entries in `mask`."
             )
 
+    def show(self, tx_ind: int | list[int] | None = None,
+             stream_ind: int | list[int] | None = None,
+             show_pilot_ind: bool = False) -> list:
+        """Visualize the pilot patterns for selected transmitters and streams."""
+        import matplotlib.pyplot as plt
+        from matplotlib import colors
+
+        mask = self.mask.cpu().numpy()
+        pilots = self.pilots.cpu().numpy()
+        tx_list = list(range(self.num_tx)) if tx_ind is None else (
+            tx_ind if isinstance(tx_ind, list) else [tx_ind]
+        )
+        st_list = list(range(self.num_streams_per_tx)) if stream_ind is None else (
+            stream_ind if isinstance(stream_ind, list) else [stream_ind]
+        )
+        figs = []
+        for i in tx_list:
+            for j in st_list:
+                q = np.zeros_like(mask[0, 0])
+                q[np.where(mask[i, j])] = (np.abs(pilots[i, j]) == 0) + 1
+                fig = plt.figure()
+                ax = fig.add_subplot(111)
+                ax.set_title(f"TX {i} - Stream {j}")
+                ax.set_xlabel("OFDM Symbol")
+                ax.set_ylabel("Subcarrier Index")
+                ax.set_xticks(range(0, q.shape[0]))
+                cmap = plt.cm.tab20c
+                b = np.arange(0, 4)
+                norm = colors.BoundaryNorm(b, cmap.N)
+                im = ax.imshow(np.transpose(q), interpolation="nearest", origin="lower",
+                               aspect="auto", norm=norm, cmap=cmap)
+                cbar = fig.colorbar(im, ax=ax)
+                cbar.set_ticks(b[:-1] + 0.5)
+                cbar.set_ticklabels(["Data", "Pilots", "Masked"])
+                if show_pilot_ind:
+                    c = 0
+                    for t in range(self.num_ofdm_symbols):
+                        for k in range(self.num_effective_subcarriers):
+                            if mask[i, j][t, k]:
+                                if np.abs(pilots[i, j, c]) > 0:
+                                    ax.annotate(str(c), (t, k))
+                                c += 1
+                figs.append(fig)
+        return figs
+
 
 class EmptyPilotPattern(PilotPattern):
     """A `PilotPattern` with no pilots."""

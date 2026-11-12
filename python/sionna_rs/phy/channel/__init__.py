@@ -21,6 +21,7 @@ from sionna_rs.phy.channel.generate_ofdm_channel import GenerateOFDMChannel
 from sionna_rs.phy.channel.generate_time_channel import GenerateTimeChannel
 from sionna_rs.phy.channel.ofdm_channel import OFDMChannel
 from sionna_rs.phy.channel import optical
+from sionna_rs.phy.channel.optical import EDFA, SSFM
 from sionna_rs.phy.channel.rayleigh_block_fading import RayleighBlockFading
 from sionna_rs.phy.channel.spatial_correlation import KroneckerModel, PerColumnModel
 from sionna_rs.phy.channel import tr38901
@@ -63,6 +64,7 @@ __all__ = [
     "CIRDataset",
     "ChannelModel",
     "DEFAULT_L_MIN",
+    "EDFA",
     "FlatFadingChannel",
     "GenerateFlatFadingChannel",
     "GenerateOFDMChannel",
@@ -71,6 +73,7 @@ __all__ = [
     "OFDMChannel",
     "PerColumnModel",
     "RayleighBlockFading",
+    "SSFM",
     "TimeChannel",
     "cir_to_ofdm_channel",
     "cir_to_time_channel",
@@ -83,6 +86,7 @@ __all__ = [
     "ofdm_to_delay_doppler_channel",
     "ofdm_to_time_channel",
     "one_ring_corr_mat",
+    "optical",
     "rad_2_deg",
     "random_ut_properties",
     "relocate_uts",

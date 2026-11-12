@@ -87,6 +87,49 @@ class AntennaElement(nn.Module):
         a = torch.sqrt(self._radiation_pattern(theta, phi))
         return a * torch.cos(self._slant_angle), a * torch.sin(self._slant_angle)
 
+    def show(self) -> list:
+        """Plot vertical cut, horizontal cut, and 3D radiation power pattern."""
+        import matplotlib.pyplot as plt
+
+        dev = self._slant_angle.device
+        theta = torch.linspace(0.0, math.pi, 361, dtype=self._dtype, device=dev)
+        phi = torch.linspace(-math.pi, math.pi, 361, dtype=self._dtype, device=dev)
+        a_v = (10.0 * torch.log10(self._radiation_pattern(theta, torch.zeros_like(theta)))).cpu().numpy()
+        a_h = (10.0 * torch.log10(self._radiation_pattern(
+            torch.full_like(phi, math.pi / 2.0), phi))).cpu().numpy()
+
+        fig_v = plt.figure()
+        ax_v = fig_v.add_subplot(111, projection="polar")
+        ax_v.plot(theta.cpu().numpy(), a_v)
+        ax_v.set_theta_zero_location("N")
+        ax_v.set_theta_direction(-1)
+        ax_v.set_title(r"Vertical cut of the radiation pattern ($\phi = 0$)")
+        ax_v.legend([self._pattern])
+
+        fig_h = plt.figure()
+        ax_h = fig_h.add_subplot(111, projection="polar")
+        ax_h.plot(phi.cpu().numpy(), a_h)
+        ax_h.set_theta_zero_location("E")
+        ax_h.set_title(r"Horizontal cut of the radiation pattern ($\theta = \pi/2$)")
+        ax_h.legend([self._pattern])
+
+        th3 = torch.linspace(0.0, math.pi, 50, dtype=self._dtype, device=dev)
+        ph3 = torch.linspace(-math.pi, math.pi, 50, dtype=self._dtype, device=dev)
+        ph_g, th_g = torch.meshgrid(ph3, th3, indexing="xy")
+        a = self._radiation_pattern(th_g, ph_g)
+        fig_3d = plt.figure()
+        ax_3d = fig_3d.add_subplot(111, projection="3d")
+        ax_3d.plot_surface((a * torch.sin(th_g) * torch.cos(ph_g)).cpu().numpy(),
+                           (a * torch.sin(th_g) * torch.sin(ph_g)).cpu().numpy(),
+                           (a * torch.cos(th_g)).cpu().numpy(),
+                           rstride=1, cstride=1, linewidth=0, antialiased=False, alpha=0.5)
+        ax_3d.view_init(elev=30.0, azim=-45.0)
+        ax_3d.set_xlabel("x")
+        ax_3d.set_ylabel("y")
+        ax_3d.set_zlabel("z")
+        ax_3d.set_title(f"Radiation power pattern ({self._pattern})")
+        return [fig_v, fig_h, fig_3d]
+
 
 class AntennaPanel(nn.Module):
     """Single 3GPP TR 38.901 antenna panel in the local y-z plane, centered at origin."""
@@ -153,6 +196,20 @@ class AntennaPanel(nn.Module):
     @property
     def horizontal_spacing(self) -> Tensor:
         return self._horizontal_spacing
+
+    def show(self):
+        """Plot the antenna element positions of this panel in the y-z plane."""
+        import matplotlib.pyplot as plt
+
+        pos = self._ant_pos.detach().cpu().numpy()
+        fig, ax = plt.subplots()
+        ax.scatter(pos[:, 1], pos[:, 2], marker="o")
+        ax.set_xlabel("y (m)")
+        ax.set_ylabel("z (m)")
+        ax.set_title("Antenna Panel")
+        ax.set_aspect("equal", adjustable="box")
+        ax.grid(True)
+        return fig
 
 
 class PanelArray(nn.Module):
@@ -352,6 +409,28 @@ class PanelArray(nn.Module):
         if self._polarization != "dual":
             raise RuntimeError("This property is not defined with single polarization")
         return self._ant_pos_pol2
+
+    def show(self):
+        """Plot the antenna element positions of the array in the y-z plane."""
+        import matplotlib.pyplot as plt
+
+        fig, ax = plt.subplots()
+        pos1 = self._ant_pos_pol1.detach().cpu().numpy()
+        ax.scatter(pos1[:, 1], pos1[:, 2], marker="o", label="Polarization 1")
+        if self._polarization == "dual":
+            pos2 = self._ant_pos_pol2.detach().cpu().numpy()
+            ax.scatter(pos2[:, 1], pos2[:, 2], marker="x", label="Polarization 2")
+        ax.set_xlabel("y (m)")
+        ax.set_ylabel("z (m)")
+        ax.set_title("Antenna Array")
+        ax.set_aspect("equal", adjustable="box")
+        ax.grid(True)
+        ax.legend()
+        return fig
+
+    def show_element_radiation_pattern(self) -> list:
+        """Plot the radiation pattern of the array's reference antenna element."""
+        return self._ant_pol1.show()
 
 
 class Antenna(PanelArray):
@@ -587,3 +666,24 @@ class HandheldUTArray(nn.Module):
         f_phi = (field * e_phi.unsqueeze(0)).sum(dim=-1)
         loss = (10 ** (-self._port_power_offsets_db / 20)).reshape([-1] + [1] * theta.dim())
         return torch.stack([f_theta * loss, f_phi * loss], dim=-1)
+
+    def show(self):
+        """Plot the handheld device outline and selected antenna port positions."""
+        import matplotlib.pyplot as plt
+
+        pos = self._ant_pos.detach().cpu().numpy()
+        fig, ax = plt.subplots()
+        ax.scatter(pos[:, 1], pos[:, 0], marker="o", edgecolor="red", facecolor="none", s=60,
+                   label="Selected ports")
+        ax.set_aspect("equal", adjustable="box")
+        ax.invert_yaxis()
+        ax.set_xlabel("y (m)")
+        ax.set_ylabel("x (m)")
+        ax.set_title("Handheld UT Array")
+        ax.grid(True)
+        ax.legend()
+        return fig
+
+    def show_element_radiation_pattern(self) -> list:
+        """Plot the radiation pattern of the reference handheld antenna element."""
+        return self._ant_pol1.show()
