@@ -31,3 +31,9 @@ Data files copied unchanged from Sionna, each with a README in its folder:
 
   python/sionna_rs/phy/fec/data/turbo_coeffs.csv
     (from sionna/phy/fec/turbo/coeffs/, the 3GPP TS 36.212 turbo interleaver coefficients)
+
+  python/sionna_rs/sys/data/bler_tables/{PDSCH_table1..4,PUSCH_table1..2}.json
+    (from sionna/sys/bler_tables/, pre-computed 5G NR AWGN BLER tables for PHY abstraction)
+
+  python/sionna_rs/sys/data/esm_params/eesm_beta_table.json
+    (from sionna/sys/esm_params/, EESM beta parameters for effective SINR mapping)
