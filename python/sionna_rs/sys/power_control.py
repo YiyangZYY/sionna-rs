@@ -13,6 +13,7 @@ Sionna 2.2.1's `sionna/sys/power_control.py` (kind a, plain PyTorch).
 import torch
 from torch import Tensor
 
+from sionna_rs._ops.sys import power_control as _pc_ops
 from sionna_rs.phy.utils import (
     bisection_method,
     dbm_to_watt,
@@ -65,7 +66,27 @@ def open_loop_uplink_power_control(
         )
 
     dev = pathloss.device if device is None else torch.device(device)
-    pathloss_db = lin_to_db(pathloss, dtype=dtype, device=dev)  # [..., num_ut], dB
+    pathloss_t = pathloss.to(dtype=dtype, device=dev)
+    if (
+        not pathloss_t.requires_grad
+        and not (isinstance(alpha, Tensor) and alpha.requires_grad)
+        and not (isinstance(p0_dbm, Tensor) and p0_dbm.requires_grad)
+        and not (isinstance(ut_max_power_dbm, Tensor) and ut_max_power_dbm.requires_grad)
+        and _pc_ops.runs(pathloss_t)
+    ):
+        return _pc_ops.ul_open_loop_pc(
+            pathloss_t,
+            num_allocated_subcarriers.to(device=dev),
+            alpha=_to_tensor(alpha, dtype, dev) if isinstance(alpha, Tensor) else float(alpha),
+            p0_dbm=_to_tensor(p0_dbm, dtype, dev) if isinstance(p0_dbm, Tensor) else float(p0_dbm),
+            ut_max_power_dbm=(
+                _to_tensor(ut_max_power_dbm, dtype, dev)
+                if isinstance(ut_max_power_dbm, Tensor)
+                else float(ut_max_power_dbm)
+            ),
+        )
+
+    pathloss_db = lin_to_db(pathloss_t, dtype=dtype, device=dev)  # [..., num_ut], dB
     alpha_t = _to_tensor(alpha, dtype, dev)
     p0_t = _to_tensor(p0_dbm, dtype, dev)
     max_power_t = _to_tensor(ut_max_power_dbm, dtype, dev)
@@ -147,6 +168,35 @@ def downlink_fair_power_control(
     )  # [..., num_ut]
     i_plus_n = _to_tensor(interference_plus_noise, dtype, dev)
     guar_ratio = _to_tensor(guaranteed_power_ratio, dtype, dev)
+
+    _rust_kwargs_ok = set(kwargs.keys()) <= {"eps_x", "eps_y", "max_n_iter"}
+    if (
+        _rust_kwargs_ok
+        and not pathloss.requires_grad
+        and not i_plus_n.requires_grad
+        and not guar_ratio.requires_grad
+        and not (isinstance(bs_max_power_dbm, Tensor) and bs_max_power_dbm.requires_grad)
+        and _pc_ops.runs(pathloss)
+    ):
+        tx_power, utility, mu_inv_star = _pc_ops.dl_fair_pc(
+            pathloss,
+            i_plus_n,
+            num_re,
+            bs_max_power_dbm=(
+                _to_tensor(bs_max_power_dbm, dtype, dev)
+                if isinstance(bs_max_power_dbm, Tensor)
+                else float(bs_max_power_dbm)
+            ),
+            guaranteed_power_ratio=guar_ratio,
+            fairness=fairness_val,
+            eps_x=float(kwargs.get("eps_x", 1e-5)),
+            eps_y=float(kwargs.get("eps_y", 1e-4)),
+            max_n_iter=int(kwargs.get("max_n_iter", 100)),
+        )
+        if return_lagrangian:
+            return tx_power, utility, mu_inv_star
+        return tx_power, utility
+
     max_power_bs = scalar_to_shaped_tensor(
         dbm_to_watt(bs_max_power_dbm, dtype=dtype, device=dev),
         dtype,
