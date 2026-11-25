@@ -12,6 +12,10 @@ import torch
 from torch import Tensor
 
 from sionna_rs.phy.channel.constants import DEFAULT_L_MIN
+from sionna_rs.phy.channel.topology import (
+    random_ut_properties,
+    set_3gpp_scenario_parameters,
+)
 
 __all__ = [
     "subcarrier_frequencies",
@@ -26,6 +30,8 @@ __all__ = [
     "deg_2_rad",
     "rad_2_deg",
     "wrap_angle_0_360",
+    "set_3gpp_scenario_parameters",
+    "random_ut_properties",
     "exp_corr_mat",
     "one_ring_corr_mat",
 ]
