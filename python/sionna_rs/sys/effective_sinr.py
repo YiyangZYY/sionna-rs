@@ -19,6 +19,7 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
+from sionna_rs._ops.sys import effective_sinr as _eesm_ops
 from sionna_rs.phy.utils import (
     DeepUpdateDict,
     db_to_lin,
@@ -253,6 +254,23 @@ class EESM(EffectiveSINR):
         idx = torch.stack([mcs_table_index - 1, mcs_index], dim=-1)
         beta_tensor = self._beta_tensor.to(device=dev)
         beta = gather_from_batched_indices(beta_tensor, idx).to(sinr.dtype)  # [..., num_ut]
+
+        if not sinr.requires_grad and _eesm_ops.runs(sinr, beta):
+            if per_stream:
+                out_shape = sinr.shape[:-2]
+                sinr_2d = sinr.reshape(-1, sinr.shape[-2] * sinr.shape[-1])
+                beta_1d = beta.unsqueeze(-1).expand(out_shape).reshape(-1)
+            else:
+                out_shape = sinr.shape[:-3]
+                sinr_2d = sinr.reshape(-1, sinr.shape[-3] * sinr.shape[-2] * sinr.shape[-1])
+                beta_1d = beta.reshape(-1)
+            sinr_eff = _eesm_ops.eesm(
+                sinr_2d,
+                beta_1d,
+                float(self._sinr_eff_min.item()),
+                float(self._sinr_eff_max.item()),
+            )
+            return sinr_eff.reshape(out_shape)
 
         beta_expand1 = expand_to_rank(beta, sinr.dim(), axis=-1)  # [..., num_ut, 1, 1, 1]
         zero = torch.tensor(0.0, dtype=sinr.dtype, device=dev)

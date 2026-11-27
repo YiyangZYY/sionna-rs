@@ -14,6 +14,7 @@ from collections.abc import Sequence
 import torch
 from torch import Tensor, nn
 
+from sionna_rs._ops.sys import scheduling as _sched_ops
 from sionna_rs.phy.utils import insert_dims
 
 __all__ = ["PFSchedulerSUMIMO"]
@@ -159,6 +160,22 @@ class PFSchedulerSUMIMO(nn.Module):
 
         # Update geometrically discounted average achieved rate.
         beta = self._beta_value
+        if (
+            not rate_last.requires_grad
+            and not rate_curr.requires_grad
+            and _sched_ops.runs(rate_last, rate_curr, self._rate_achieved_past)
+        ):
+            is_scheduled, rate_past_new, pf_metric = _sched_ops.pf_schedule_sumimo(
+                rate_last,
+                rate_curr,
+                self._rate_achieved_past,
+                beta,
+                self._num_streams_per_ut,
+            )
+            self._rate_achieved_past.copy_(rate_past_new)
+            self._pf_metric.copy_(pf_metric)
+            return is_scheduled
+
         rate_past_new = beta * self._rate_achieved_past + (1.0 - beta) * rate_last
         self._rate_achieved_past.copy_(rate_past_new)
 

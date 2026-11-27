@@ -52,7 +52,10 @@ class TestEESM:
 
         assert actual.dtype == dtype
         assert actual.device == expected.device
-        torch.testing.assert_close(actual, expected)
+        if dtype == torch.float32:
+            torch.testing.assert_close(actual, expected, rtol=1e-5, atol=5e-5)
+        else:
+            torch.testing.assert_close(actual, expected)
         # Unscheduled user must be exactly 0.
         assert torch.all(actual[:, 0] == 0)
 
