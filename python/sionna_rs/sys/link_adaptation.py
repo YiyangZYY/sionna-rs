@@ -13,6 +13,7 @@ from typing import Any
 import torch
 from torch import Tensor, nn
 
+from sionna_rs._ops.sys import link_adaptation as _la_ops
 from sionna_rs.phy.utils import (
     db_to_lin,
     find_true_position,
@@ -198,19 +199,32 @@ class InnerLoopLinkAdaptation(nn.Module):
         )
 
         # Highest MCS with TBLER <= bler_target (+inf rows are excluded automatically)
-        mcs_index = find_true_position(
-            tbler_per_mcs <= self._bler_target,
-            side="last",
-            axis=-2,
-        )
-        lowest_available_mcs = find_true_position(
-            (tbler_per_mcs >= 0) & (tbler_per_mcs <= 1),
-            side="first",
-            axis=-2,
-        )
+        if not tbler_per_mcs.requires_grad and _la_ops.runs(tbler_per_mcs):
+            re_mask = (
+                num_allocated_re
+                if num_allocated_re is not None
+                else ut_is_scheduled.to(torch.int32)
+            )
+            mcs_index, lowest_available_mcs = _la_ops.illa_select(
+                tbler_per_mcs,
+                re_mask,
+                bler_target=self._bler_target,
+                fill_mcs_value=self._fill_mcs_value,
+            )
+        else:
+            mcs_index = find_true_position(
+                tbler_per_mcs <= self._bler_target,
+                side="last",
+                axis=-2,
+            )
+            lowest_available_mcs = find_true_position(
+                (tbler_per_mcs >= 0) & (tbler_per_mcs <= 1),
+                side="first",
+                axis=-2,
+            )
 
-        mcs_index = torch.where(mcs_index != -1, mcs_index, lowest_available_mcs)
-        mcs_index = torch.where(ut_is_scheduled, mcs_index, self._fill_mcs_value)
+            mcs_index = torch.where(mcs_index != -1, mcs_index, lowest_available_mcs)
+            mcs_index = torch.where(ut_is_scheduled, mcs_index, self._fill_mcs_value)
 
         if return_lowest_available_mcs:
             return mcs_index, lowest_available_mcs
@@ -431,33 +445,47 @@ class OuterLoopLinkAdaptation(nn.Module):
             mcs_category, torch.int32, shape, device=dev
         )
 
-        # Update effective SINR offset
-        new_offset = torch.where(
-            harq_feedback == 1,
-            self._offset - self._delta_down_value,
-            torch.where(
-                harq_feedback == 0,
-                self._offset + self._delta_up_value,
+        # Update effective SINR offset and last observed effective SINR [dB]
+        if (
+            not sinr_eff.requires_grad
+            and not self._offset.requires_grad
+            and _la_ops.runs(self._offset)
+        ):
+            self._offset, self._sinr_eff_db_last, sinr_eff_offset = _la_ops.olla_update(
                 self._offset,
-            ),
-        )
-        self._offset = torch.clamp(
-            new_offset, self._offset_min_value, self._offset_max_value
-        )
+                harq_feedback.to(device=dev),
+                sinr_eff.to(device=dev),
+                self._sinr_eff_db_last,
+                delta_up=self._delta_up_value,
+                delta_down=self._delta_down_value,
+                offset_min=self._offset_min_value,
+                offset_max=self._offset_max_value,
+            )
+        else:
+            new_offset = torch.where(
+                harq_feedback == 1,
+                self._offset - self._delta_down_value,
+                torch.where(
+                    harq_feedback == 0,
+                    self._offset + self._delta_up_value,
+                    self._offset,
+                ),
+            )
+            self._offset = torch.clamp(
+                new_offset, self._offset_min_value, self._offset_max_value
+            )
 
-        # Update last observed effective SINR [dB]
-        self._sinr_eff_db_last = torch.where(
-            sinr_eff > 0,
-            lin_to_db(sinr_eff, dtype=self.dtype, device=dev),
-            self._sinr_eff_db_last,
-        )
+            self._sinr_eff_db_last = torch.where(
+                sinr_eff > 0,
+                lin_to_db(sinr_eff, dtype=self.dtype, device=dev),
+                self._sinr_eff_db_last,
+            )
 
-        # Apply offset and delegate MCS selection to ILLA
-        sinr_eff_offset = db_to_lin(
-            self._sinr_eff_db_last - self._offset,
-            dtype=self.dtype,
-            device=dev,
-        )
+            sinr_eff_offset = db_to_lin(
+                self._sinr_eff_db_last - self._offset,
+                dtype=self.dtype,
+                device=dev,
+            )
         return self._illa(
             sinr_eff=sinr_eff_offset,
             num_allocated_re=num_allocated_re,

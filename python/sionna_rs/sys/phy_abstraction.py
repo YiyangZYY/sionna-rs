@@ -21,6 +21,7 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
+from sionna_rs._ops.sys import phy_abstraction as _phy_abs_ops
 from sionna_rs.phy.nr.utils import CodedAWGNChannelNR, MCSDecoderNR, TransportBlockNR
 from sionna_rs.phy.utils import (
     DeepUpdateDict,
@@ -408,14 +409,35 @@ class PHYAbstraction(nn.Module):
         )
 
         # Missing rows are +inf -> tbler=+inf -> deterministic NACK.
-        bler = self.get_bler(
-            mcs_index, mcs_table_index, mcs_category, cb_size, sinr_eff
-        )
+        if (
+            self._bler_table_interp is not None
+            and not sinr_eff.requires_grad
+            and _phy_abs_ops.runs(sinr_eff, self._bler_table_interp.to(device=dev))
+        ):
+            snr_min, _, snr_delta = self._snr_db_interp_min_max_delta
+            cbs_min, _, cbs_delta = self._cbs_interp_min_max_delta
+            bler, tbler = _phy_abs_ops.phy_get_bler(
+                mcs_index,
+                mcs_category,
+                cb_size,
+                num_cb,
+                sinr_eff,
+                self._bler_table_interp.to(device=dev),
+                snr_min=float(snr_min),
+                snr_delta=float(snr_delta),
+                cbs_min=float(cbs_min),
+                cbs_delta=float(cbs_delta),
+                mcs_table_index=mcs_table_index,
+            )
+        else:
+            bler = self.get_bler(
+                mcs_index, mcs_table_index, mcs_category, cb_size, sinr_eff
+            )
 
-        one = torch.tensor(1.0, dtype=bler.dtype, device=dev)
-        tbler_finite = one - torch.pow(one - bler, num_cb.to(bler.dtype))
-        # Preserve the +inf sentinel regardless of num_cb parity.
-        tbler = torch.where(torch.isinf(bler), bler, tbler_finite)
+            one = torch.tensor(1.0, dtype=bler.dtype, device=dev)
+            tbler_finite = one - torch.pow(one - bler, num_cb.to(bler.dtype))
+            # Preserve the +inf sentinel regardless of num_cb parity.
+            tbler = torch.where(torch.isinf(bler), bler, tbler_finite)
 
         minus_one = torch.tensor(-1.0, dtype=bler.dtype, device=dev)
         bler = torch.where(ut_is_scheduled, bler, minus_one)
