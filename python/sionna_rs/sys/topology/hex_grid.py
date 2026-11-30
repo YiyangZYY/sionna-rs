@@ -9,6 +9,7 @@ import math
 import torch
 from torch import Tensor, nn
 
+from sionna_rs._ops.sys import topology as _topo_ops
 from sionna_rs.phy.channel.utils import random_ut_properties, set_3gpp_scenario_parameters
 from sionna_rs.sys.topology.hexagon import Device, Hexagon, convert_hex_coord
 
@@ -336,6 +337,19 @@ class HexGrid(nn.Module):
         ut_loc = torch.cat([ut_xy, ut_z], dim=-1)
 
         # Wraparound: closest among base cell + 6 mirror images for each (UT, cell).
+        if (
+            self._mirror_displacements_euclid is not None
+            and _topo_ops.runs(ut_xy, self.cell_loc[:, :2], self._mirror_displacements_euclid)
+        ):
+            dist_2d, closest_xy = _topo_ops.hex_wraparound(
+                ut_xy, self.cell_loc[:, :2], self._mirror_displacements_euclid
+            )
+            dz = ut_z.unsqueeze(-1) - cell_h  # [B, C, 3, U, 1, 1] -> [B, C, 3, U, 1]
+            wraparound_dist = torch.hypot(dist_2d, dz.squeeze(-1))
+            cell_z = torch.full_like(closest_xy[..., :1], cell_h)
+            mirror_cell_per_ut_loc = torch.cat([closest_xy, cell_z], dim=-1)
+            return ut_loc, mirror_cell_per_ut_loc, wraparound_dist
+
         ut_bcast = ut_loc.unsqueeze(4).unsqueeze(5)  # [B, C, 3, U, 1, 1, 3]
         mirror_bcast = self._mirror_cell_loc.reshape(1, 1, 1, 1, self.num_cells, 7, 3)
         ut_mirror_dist = torch.norm(ut_bcast - mirror_bcast, p=2, dim=-1)  # [B, C, 3, U, C, 7]

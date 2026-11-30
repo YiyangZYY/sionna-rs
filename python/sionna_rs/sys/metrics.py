@@ -15,6 +15,8 @@ import math
 import torch
 from torch import Tensor
 
+from sionna_rs._ops.sys import metrics as _metrics_ops
+
 __all__ = [
     "coupling_loss_db",
     "received_power_dbm",
@@ -98,6 +100,9 @@ def geometry_sir_db(
     without underflow or overflow.
     """
     cl = _to_tensor(coupling_loss, dtype=dtype, device=device)
+    if serving is None and not cl.requires_grad and _metrics_ops.runs(cl):
+        _, sir_db = _metrics_ops.geometry_sinr(-cl, noise_power_dbm=None)
+        return sir_db
     if serving is None:
         serving = serving_indices(cl)
     else:
@@ -123,7 +128,8 @@ def geometry_sinr_db(
     Thermal noise power is `N [dBm] = -174 + 10 log10(B [Hz]) + F [dB]`.
     """
     cl = _to_tensor(coupling_loss, dtype=dtype, device=device)
-    if serving is None:
+    auto_serving = serving is None
+    if auto_serving:
         serving = serving_indices(cl)
     else:
         serving = torch.as_tensor(serving, dtype=torch.int64, device=cl.device)
@@ -143,6 +149,15 @@ def geometry_sinr_db(
 
     noise_figure = _to_tensor(noise_figure_db, dtype=dtype, device=cl.device)
     noise_dbm = -174.0 + 10.0 * torch.log10(bandwidth) + noise_figure
+    if (
+        auto_serving
+        and not cl.requires_grad
+        and not rx_dbm.requires_grad
+        and not noise_dbm.requires_grad
+        and _metrics_ops.runs(rx_dbm, noise_dbm)
+    ):
+        _, sinr_db = _metrics_ops.geometry_sinr(rx_dbm, noise_power_dbm=noise_dbm)
+        return sinr_db
     log_noise_ratio = (noise_dbm - desired_dbm) * _DB_TO_NEPER
     log_denominator_ratio = torch.logaddexp(log_interference_ratio, log_noise_ratio)
     return -_NEPER_TO_DB * log_denominator_ratio

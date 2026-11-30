@@ -80,5 +80,30 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
             "coded_ofdm",
             crate::links::coded_ofdm::python::register,
         )
+    })?;
+    submodule(m, "sys", |sys| {
+        submodule(
+            sys,
+            "effective_sinr",
+            crate::sys::effective_sinr::python::register,
+        )?;
+        submodule(
+            sys,
+            "link_adaptation",
+            crate::sys::link_adaptation::python::register,
+        )?;
+        submodule(sys, "metrics", crate::sys::metrics::python::register)?;
+        submodule(
+            sys,
+            "phy_abstraction",
+            crate::sys::phy_abstraction::python::register,
+        )?;
+        submodule(
+            sys,
+            "power_control",
+            crate::sys::power_control::python::register,
+        )?;
+        submodule(sys, "scheduling", crate::sys::scheduling::python::register)?;
+        submodule(sys, "topology", crate::sys::topology::python::register)
     })
 }

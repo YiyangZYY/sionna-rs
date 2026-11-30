@@ -55,6 +55,13 @@ fn variants() -> Vec<Variant> {
     out.extend(crate::phy::fec::polar::cuda::variants());
     out.extend(crate::links::coded_qam::cuda::variants());
     out.extend(crate::links::coded_ofdm::cuda::variants());
+    out.extend(crate::sys::effective_sinr::cuda::variants());
+    out.extend(crate::sys::link_adaptation::cuda::variants());
+    out.extend(crate::sys::metrics::cuda::variants());
+    out.extend(crate::sys::phy_abstraction::cuda::variants());
+    out.extend(crate::sys::power_control::cuda::variants());
+    out.extend(crate::sys::scheduling::cuda::variants());
+    out.extend(crate::sys::topology::cuda::variants());
     out
 }
 
