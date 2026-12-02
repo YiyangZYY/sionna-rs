@@ -1,7 +1,6 @@
 """Constellations, mapping bits to symbols and demapping symbols to LLRs.
 
-Follows `sionna/phy/mapping.py` in Sionna 2.2.1, all of it but
-`Constellation.show` (plotting).
+Follows `sionna/phy/mapping.py` in Sionna 2.2.1.
 """
 
 from sionna_rs.phy.mapping.constellation import Constellation, pam, pam_gray, qam

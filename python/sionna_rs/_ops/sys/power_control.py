@@ -130,10 +130,8 @@ def _broadcast_flat(
     x: float | Tensor, shape: torch.Size, dtype: torch.dtype, device: torch.device
 ) -> Tensor:
     if isinstance(x, Tensor):
-        t = x.to(dtype=dtype, device=device)
-    else:
-        t = torch.as_tensor(x, dtype=dtype, device=device)
-    return t.expand(shape).reshape(-1).contiguous()
+        return x.to(dtype=dtype, device=device).expand(shape).reshape(-1).contiguous()
+    return torch.full((shape.numel(),), float(x), dtype=dtype, device=device)
 
 
 def ul_open_loop_pc(

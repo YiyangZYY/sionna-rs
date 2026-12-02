@@ -23,6 +23,9 @@ fn gens(parts: &[usize]) -> Vec<String> {
     parts.iter().map(usize::to_string).collect()
 }
 
+/// Vector tile width along `num_re` per block (coalesced load + block reduction).
+const RE_TILE: usize = 256;
+
 fn check(rows: usize, num_re: usize) -> Result<u32> {
     if rows == 0 || !rows.is_multiple_of(BLOCK) {
         return Err(Error::Invalid(format!(
@@ -35,7 +38,7 @@ fn check(rows: usize, num_re: usize) -> Result<u32> {
             "eesm buffer size ({largest}) overflows 32-bit offsets"
         )));
     }
-    Ok((rows / BLOCK) as u32)
+    Ok(rows as u32)
 }
 
 /// Queues the EESM kernel on `stream`.
@@ -68,7 +71,7 @@ pub unsafe fn eesm(
             sinr_eff_max,
         )
         .grid((row_blocks, 1, 1))
-        .generics(gens(&[BLOCK]))
+        .generics(gens(&[RE_TILE]))
         .async_on(&stream)
     }
     .map_err(|e| Error::Cuda(format!("eesm launch failed: {e:?}")))?;
@@ -81,7 +84,7 @@ pub(crate) fn variants() -> Vec<Variant> {
         ast: eesm_kernel::__module_ast_self,
         module: "eesm_kernel",
         function: "eesm",
-        generics: gens(&[BLOCK]),
+        generics: gens(&[RE_TILE]),
         params: Vec::new(),
         scalars: vec!["sinr_eff", "sinr", "beta"],
     }]

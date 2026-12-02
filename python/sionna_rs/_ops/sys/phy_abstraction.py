@@ -146,7 +146,7 @@ def phy_get_bler(
     def _as_i32(val: int | Tensor) -> Tensor:
         if isinstance(val, Tensor):
             return val.to(dtype=torch.int32, device=dev)
-        return torch.tensor(val, dtype=torch.int32, device=dev)
+        return torch.full((), int(val), dtype=torch.int32, device=dev)
 
     mcs_t, tbl_t, cat_t, cbs_t, ncb_t, sinr_t = torch.broadcast_tensors(
         _as_i32(mcs_index),

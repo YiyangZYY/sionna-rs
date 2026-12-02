@@ -65,22 +65,35 @@ pub unsafe fn ul_open_loop_pc<T: Real>(
                     std::slice::from_raw_parts(ut_max_power_dbm, n),
                 )
             };
-            out.par_chunks_mut(UL_CPU_CHUNK)
-                .enumerate()
-                .for_each(|(c, chunk)| {
-                    let base = c * UL_CPU_CHUNK;
-                    for (j, dst) in chunk.iter_mut().enumerate() {
-                        let i = base + j;
-                        let val = open_loop_uplink_power_control_ut(
-                            pl[i].to_f64(),
-                            rb[i].to_f64(),
-                            a[i].to_f64(),
-                            p0[i].to_f64(),
-                            pmax[i].to_f64(),
-                        );
-                        *dst = T::from_f64(val);
-                    }
-                });
+            if n < 32_768 {
+                for i in 0..n {
+                    let val = open_loop_uplink_power_control_ut(
+                        pl[i].to_f64(),
+                        rb[i].to_f64(),
+                        a[i].to_f64(),
+                        p0[i].to_f64(),
+                        pmax[i].to_f64(),
+                    );
+                    out[i] = T::from_f64(val);
+                }
+            } else {
+                out.par_chunks_mut(UL_CPU_CHUNK)
+                    .enumerate()
+                    .for_each(|(c, chunk)| {
+                        let base = c * UL_CPU_CHUNK;
+                        for (j, dst) in chunk.iter_mut().enumerate() {
+                            let i = base + j;
+                            let val = open_loop_uplink_power_control_ut(
+                                pl[i].to_f64(),
+                                rb[i].to_f64(),
+                                a[i].to_f64(),
+                                p0[i].to_f64(),
+                                pmax[i].to_f64(),
+                            );
+                            *dst = T::from_f64(val);
+                        }
+                    });
+            }
             Ok(())
         }
         Device::Cuda { index, stream } => {

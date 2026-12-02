@@ -55,24 +55,38 @@ pub unsafe fn geometry_sinr<T: Real>(
                 // SAFETY: caller guarantees `[n]` when non-null.
                 Some(unsafe { std::slice::from_raw_parts(noise_power_dbm, n) })
             };
-            out_serving
-                .par_chunks_mut(CPU_CHUNK)
-                .zip(out_sinr_db.par_chunks_mut(CPU_CHUNK))
-                .enumerate()
-                .for_each(|(c, (srv_chunk, sinr_chunk))| {
-                    let base = c * CPU_CHUNK;
-                    let mut row = vec![0.0f64; num_bs];
-                    for j in 0..srv_chunk.len() {
-                        let k = base + j;
-                        for (dst, src) in row.iter_mut().zip(&rx[k * num_bs..(k + 1) * num_bs]) {
-                            *dst = src.to_f64();
-                        }
-                        let n_dbm = noise.map(|arr| arr[k].to_f64());
-                        let (srv, val) = geometry_sinr_sample(&row, n_dbm);
-                        srv_chunk[j] = srv;
-                        sinr_chunk[j] = T::from_f64(val);
+            if n * num_bs < 131_072 {
+                let mut row = vec![0.0f64; num_bs];
+                for k in 0..n {
+                    for (dst, src) in row.iter_mut().zip(&rx[k * num_bs..(k + 1) * num_bs]) {
+                        *dst = src.to_f64();
                     }
-                });
+                    let n_dbm = noise.map(|arr| arr[k].to_f64());
+                    let (srv, val) = geometry_sinr_sample(&row, n_dbm);
+                    out_serving[k] = srv;
+                    out_sinr_db[k] = T::from_f64(val);
+                }
+            } else {
+                out_serving
+                    .par_chunks_mut(CPU_CHUNK)
+                    .zip(out_sinr_db.par_chunks_mut(CPU_CHUNK))
+                    .enumerate()
+                    .for_each(|(c, (srv_chunk, sinr_chunk))| {
+                        let base = c * CPU_CHUNK;
+                        let mut row = vec![0.0f64; num_bs];
+                        for j in 0..srv_chunk.len() {
+                            let k = base + j;
+                            for (dst, src) in row.iter_mut().zip(&rx[k * num_bs..(k + 1) * num_bs])
+                            {
+                                *dst = src.to_f64();
+                            }
+                            let n_dbm = noise.map(|arr| arr[k].to_f64());
+                            let (srv, val) = geometry_sinr_sample(&row, n_dbm);
+                            srv_chunk[j] = srv;
+                            sinr_chunk[j] = T::from_f64(val);
+                        }
+                    });
+            }
             Ok(())
         }
         Device::Cuda { index, stream } => {
