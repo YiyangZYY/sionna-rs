@@ -107,6 +107,11 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         submodule(sys, "topology", crate::sys::topology::python::register)
     })?;
     submodule(m, "rt", |rt| {
-        submodule(rt, "bvh", crate::rt::bvh::python::register)
+        submodule(rt, "bvh", crate::rt::bvh::python::register)?;
+        submodule(
+            rt,
+            "path_solvers",
+            crate::rt::path_solvers::python::register,
+        )
     })
 }

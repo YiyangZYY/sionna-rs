@@ -1,0 +1,100 @@
+"""PyTorch wrapper around `sionna_rs._native.rt.path_solvers`."""
+
+from __future__ import annotations
+
+import torch
+from torch import Tensor
+
+from sionna_rs import _native
+
+
+def trace_paths(
+    bvh: dict[str, Tensor],
+    tx_positions: Tensor,
+    rx_positions: Tensor,
+    *,
+    max_depth: int = 3,
+    num_samples: int = 100_000,
+    max_paths_per_pair: int = 1024,
+    los: bool = True,
+    specular_reflection: bool = True,
+    diffuse_reflection: bool = False,
+    refraction: bool = True,
+) -> dict[str, Tensor]:
+    """Run Rust Shoot-and-Bounce + Image Method path finding on `bvh`.
+
+    Returns tensors placed on `tx_positions.device`:
+    - `vertices`: `[num_rx, num_tx, max_depth, max_paths, 3]` float32
+    - `normals`: `[num_rx, num_tx, max_depth, max_paths, 3]` float32
+    - `objects`: `[num_rx, num_tx, max_depth, max_paths]` int32 (`-1` unused)
+    - `interactions`: `[num_rx, num_tx, max_depth, max_paths]` int32 (`0` = NONE)
+    - `valid`: `[num_rx, num_tx, max_paths]` bool
+    """
+    dev = tx_positions.device
+    tx_cpu = tx_positions.detach().to(dtype=torch.float32, device="cpu").contiguous()
+    rx_cpu = rx_positions.detach().to(dtype=torch.float32, device="cpu").contiguous()
+    num_tx = tx_cpu.shape[0]
+    num_rx = rx_cpu.shape[0]
+
+    nb = bvh["node_bounds"].detach().to(dtype=torch.float32, device="cpu").contiguous()
+    nm = bvh["node_meta"].detach().to(dtype=torch.int32, device="cpu").contiguous()
+    v0 = bvh["tri_v0"].detach().to(dtype=torch.float32, device="cpu").contiguous()
+    e1 = bvh["tri_e1"].detach().to(dtype=torch.float32, device="cpu").contiguous()
+    e2 = bvh["tri_e2"].detach().to(dtype=torch.float32, device="cpu").contiguous()
+    ids = bvh["tri_ids"].detach().to(dtype=torch.int32, device="cpu").contiguous()
+
+    verts_l, norms_l, objs_l, inter_l, valid_l, max_paths = (
+        _native.rt.path_solvers.trace_paths(
+            nb.data_ptr(),
+            nm.data_ptr(),
+            v0.data_ptr(),
+            e1.data_ptr(),
+            e2.data_ptr(),
+            ids.data_ptr(),
+            nb.shape[0],
+            v0.shape[0],
+            tx_cpu.data_ptr(),
+            num_tx,
+            rx_cpu.data_ptr(),
+            num_rx,
+            int(max_depth),
+            int(num_samples),
+            int(max_paths_per_pair),
+            bool(los),
+            bool(specular_reflection),
+            bool(diffuse_reflection),
+            bool(refraction),
+        )
+    )
+
+    if max_paths == 0:
+        return {
+            "vertices": torch.empty((num_rx, num_tx, max_depth, 0, 3), dtype=torch.float32, device=dev),
+            "normals": torch.empty((num_rx, num_tx, max_depth, 0, 3), dtype=torch.float32, device=dev),
+            "objects": torch.empty((num_rx, num_tx, max_depth, 0), dtype=torch.int32, device=dev),
+            "interactions": torch.empty((num_rx, num_tx, max_depth, 0), dtype=torch.int32, device=dev),
+            "valid": torch.empty((num_rx, num_tx, 0), dtype=torch.bool, device=dev),
+        }
+
+    vertices = torch.tensor(verts_l, dtype=torch.float32, device=dev).reshape(
+        num_rx, num_tx, max_depth, max_paths, 3
+    )
+    normals = torch.tensor(norms_l, dtype=torch.float32, device=dev).reshape(
+        num_rx, num_tx, max_depth, max_paths, 3
+    )
+    objects = torch.tensor(objs_l, dtype=torch.int32, device=dev).reshape(
+        num_rx, num_tx, max_depth, max_paths
+    )
+    interactions = torch.tensor(inter_l, dtype=torch.int32, device=dev).reshape(
+        num_rx, num_tx, max_depth, max_paths
+    )
+    valid = torch.tensor(list(valid_l), dtype=torch.uint8, device=dev).to(torch.bool).reshape(
+        num_rx, num_tx, max_paths
+    )
+    return {
+        "vertices": vertices,
+        "normals": normals,
+        "objects": objects,
+        "interactions": interactions,
+        "valid": valid,
+    }
