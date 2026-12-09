@@ -37,3 +37,6 @@ Data files copied unchanged from Sionna, each with a README in its folder:
 
   python/sionna_rs/sys/data/esm_params/eesm_beta_table.json
     (from sionna/sys/esm_params/, EESM beta parameters for effective SINR mapping)
+
+  python/sionna_rs/rt/scenes/{box,box_knife,box_one_screen,box_two_screens,double_reflector,floor_wall,simple_reflector,simple_street_canyon,simple_street_canyon_with_cars,simple_wedge,triple_reflector,low_poly_car.ply,sphere.ply}
+    (from sionna-rt/src/sionna/rt/scenes/, canonical ray-tracing scenes)
