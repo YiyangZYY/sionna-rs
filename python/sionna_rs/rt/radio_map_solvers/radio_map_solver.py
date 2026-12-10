@@ -1,0 +1,258 @@
+"""Radio map solver backed by the Rust + CUDA BVH ray tracer.
+
+Follows `RadioMapSolver` in Sionna RT 2.2.1's
+`sionna/rt/radio_map_solvers/radio_map_solver.py`.
+"""
+
+from __future__ import annotations
+
+import torch
+from torch import Tensor
+
+from sionna_rs.rt.antenna_pattern import antenna_pattern_to_world_implicit
+from sionna_rs.rt.constants import PI
+from sionna_rs.rt.radio_map_solvers.mesh_radio_map import MeshRadioMap
+from sionna_rs.rt.radio_map_solvers.planar_radio_map import PlanarRadioMap
+from sionna_rs.rt.utils.fibonacci import fibonacci_lattice
+from sionna_rs.rt.utils.geometry import rotation_matrix
+
+
+class RadioMapSolver:
+    """Computes planar or mesh radio maps using the Rust + CUDA BVH engine."""
+
+    def __call__(
+        self,
+        scene,
+        measurement_surface=None,
+        center: list[float] | Tensor | None = None,
+        orientation: list[float] | Tensor | None = None,
+        size: list[float] | Tensor | None = None,
+        cell_size: tuple[float, float] | list[float] | Tensor = (10.0, 10.0),
+        samples_per_tx: int = 100_000,
+        max_depth: int = 3,
+        los: bool = True,
+        specular_reflection: bool = True,
+        diffuse_reflection: bool = False,
+        refraction: bool = True,
+        precoding_vec: Tensor | None = None,
+        seed: int = 42,
+    ) -> PlanarRadioMap | MeshRadioMap:
+        """Compute a `PlanarRadioMap` or `MeshRadioMap` for all transmitters in `scene`."""
+        _ = (diffuse_reflection, precoding_vec, seed)
+        if len(scene.transmitters) == 0:
+            raise ValueError("Scene must contain at least one transmitter")
+        if scene.tx_array is None:
+            raise ValueError("Scene `tx_array` must be set before calling RadioMapSolver")
+
+        dtype = scene.dtype
+        device = scene.device
+        wavelength = scene.wavelength
+
+        if measurement_surface is not None:
+            rmap: PlanarRadioMap | MeshRadioMap = MeshRadioMap(scene, measurement_surface)
+        else:
+            if center is None or size is None:
+                # Default to scene bounding box (or 100x100 m centered at origin if empty)
+                if len(scene.objects) > 0:
+                    mins = torch.stack([o.bounding_box()[0] for o in scene.objects.values()], dim=0).amin(dim=0)
+                    maxs = torch.stack([o.bounding_box()[1] for o in scene.objects.values()], dim=0).amax(dim=0)
+                    c_default = torch.stack([(mins[0] + maxs[0]) * 0.5, (mins[1] + maxs[1]) * 0.5, torch.tensor(1.5, dtype=dtype, device=device)])
+                    s_default = torch.stack([(maxs[0] - mins[0]).clamp_min(10.0), (maxs[1] - mins[1]).clamp_min(10.0)])
+                else:
+                    c_default = torch.tensor([0.0, 0.0, 1.5], dtype=dtype, device=device)
+                    s_default = torch.tensor([100.0, 100.0], dtype=dtype, device=device)
+                center_t = c_default if center is None else torch.as_tensor(center, dtype=dtype, device=device)
+                size_t = s_default if size is None else torch.as_tensor(size, dtype=dtype, device=device)
+            else:
+                center_t = torch.as_tensor(center, dtype=dtype, device=device)
+                size_t = torch.as_tensor(size, dtype=dtype, device=device)
+            ori_t = (
+                torch.zeros(3, dtype=dtype, device=device)
+                if orientation is None
+                else torch.as_tensor(orientation, dtype=dtype, device=device)
+            )
+            cs_t = torch.as_tensor(cell_size, dtype=dtype, device=device)
+            rmap = PlanarRadioMap(scene, center_t, ori_t, size_t, cs_t)
+
+        tx_list = list(scene.transmitters.values())
+        tx_array = scene.tx_array
+        rx_array = scene.rx_array
+        num_tx_pol = len(tx_array.antenna_pattern.patterns)
+
+        centers_flat = rmap.cell_centers.reshape(-1, 3)  # [C, 3]
+        num_cells = centers_flat.shape[0]
+        pg_flat = torch.zeros((len(tx_list), num_cells), dtype=dtype, device=device)
+
+        # 1. Exact LoS contribution via vectorized Rust+CUDA BVH occlusion query.
+        if los:
+            for t_idx, tx in enumerate(tx_list):
+                tx_p = tx.position.to(dtype=dtype, device=device)
+                tx_rot = rotation_matrix(tx.orientation.to(dtype=dtype, device=device))
+                diff = centers_flat - tx_p.unsqueeze(0)  # [C, 3]
+                dist = torch.linalg.norm(diff, dim=-1).clamp_min(1e-6)  # [C]
+                dirs = diff / dist.unsqueeze(-1)
+
+                if scene.bvh["tri_v0"].shape[0] > 0:
+                    origs = tx_p.unsqueeze(0).expand(num_cells, 3)
+                    occ = scene.trace_occluded(origs, dirs, t_min=1e-3, t_max=1e9)
+                    # Check if occlusion occurred strictly before the cell center
+                    t_hit, _, ids_hit, _ = scene.trace_closest(origs, dirs, t_min=1e-3, t_max=1e9)
+                    blocked = occ & (ids_hit[:, 0] >= 0) & (t_hit < dist - 1e-3)
+                else:
+                    blocked = torch.zeros(num_cells, dtype=torch.bool, device=device)
+
+                # TX antenna gain averaged over polarizations (isotropic RX assumed if rx_array is None)
+                tx_gain = torch.zeros(num_cells, dtype=dtype, device=device)
+                for pol in range(num_tx_pol):
+                    e_vec = antenna_pattern_to_world_implicit(
+                        tx_array.antenna_pattern[pol], tx_rot, dirs, direction="out"
+                    )
+                    tx_gain = tx_gain + (e_vec ** 2).sum(dim=-1)
+                tx_gain = tx_gain / float(num_tx_pol)
+
+                rx_gain = torch.ones(num_cells, dtype=dtype, device=device)
+                if rx_array is not None:
+                    rx_rot = torch.eye(3, dtype=dtype, device=device)
+                    num_rx_pol = len(rx_array.antenna_pattern.patterns)
+                    rg = torch.zeros(num_cells, dtype=dtype, device=device)
+                    for pol in range(num_rx_pol):
+                        c_r = antenna_pattern_to_world_implicit(
+                            rx_array.antenna_pattern[pol], rx_rot, -dirs, direction="in"
+                        )
+                        rg = rg + (c_r ** 2).sum(dim=-1)
+                    rx_gain = rg / float(num_rx_pol)
+
+                friis = (wavelength / (4.0 * PI * dist)) ** 2 * tx_gain * rx_gain
+                pg_flat[t_idx] = torch.where(blocked, torch.zeros_like(friis), friis)
+
+        # 2. Multi-bounce specular reflection / refraction contributions on PlanarRadioMap via BVH.
+        if (
+            isinstance(rmap, PlanarRadioMap)
+            and max_depth > 0
+            and (specular_reflection or refraction)
+            and scene.bvh["tri_v0"].shape[0] > 0
+            and samples_per_tx > 0
+        ):
+            self._shoot_and_accumulate_planar(
+                scene,
+                rmap,
+                pg_flat,
+                samples_per_tx=samples_per_tx,
+                max_depth=max_depth,
+                specular_reflection=specular_reflection,
+                refraction=refraction,
+            )
+
+        rmap._path_gain = pg_flat.reshape(len(tx_list), *rmap.cell_centers.shape[:-1])
+        return rmap
+
+    def _shoot_and_accumulate_planar(
+        self,
+        scene,
+        rmap: PlanarRadioMap,
+        pg_flat: Tensor,
+        *,
+        samples_per_tx: int,
+        max_depth: int,
+        specular_reflection: bool,
+        refraction: bool,
+    ) -> None:
+        dtype = scene.dtype
+        device = scene.device
+        wavelength = scene.wavelength
+        frequency = scene.frequency
+        tx_array = scene.tx_array
+        num_tx_pol = len(tx_array.antenna_pattern.patterns)
+
+        plane_c = rmap.center
+        plane_rot = rmap.to_world
+        plane_n = plane_rot[:, 2]
+        ny, nx = rmap.cells_per_dim
+        cs_x = float(rmap.cell_size[0].item())
+        cs_y = float(rmap.cell_size[1].item())
+        cell_area = cs_x * cs_y
+        sx = nx * cs_x
+        sy = ny * cs_y
+
+        dirs0 = fibonacci_lattice(samples_per_tx, dtype=dtype, device=device)  # [N, 3]
+        solid_angle = 4.0 * PI / float(samples_per_tx)
+        mat_by_obj = scene._material_per_object
+
+        for t_idx, tx in enumerate(scene.transmitters.values()):
+            orig = tx.position.to(dtype=dtype, device=device).unsqueeze(0).expand(samples_per_tx, 3)
+            dirs = dirs0.clone()
+            tx_rot = rotation_matrix(tx.orientation.to(dtype=dtype, device=device))
+
+            # Initial ray power density weighted by TX antenna pattern
+            tx_gain = torch.zeros(samples_per_tx, dtype=dtype, device=device)
+            for pol in range(num_tx_pol):
+                e_vec = antenna_pattern_to_world_implicit(
+                    tx_array.antenna_pattern[pol], tx_rot, dirs, direction="out"
+                )
+                tx_gain = tx_gain + (e_vec ** 2).sum(dim=-1)
+            power = tx_gain / float(num_tx_pol)
+            active = torch.ones(samples_per_tx, dtype=torch.bool, device=device)
+
+            for depth in range(1, max_depth + 1):
+                if not bool(active.any().item()):
+                    break
+                t_hit, _, ids_hit, n_hit = scene.trace_closest(orig, dirs, t_min=1e-3, t_max=1e9)
+                hit_mask = active & (ids_hit[:, 0] >= 0)
+                if not bool(hit_mask.any().item()):
+                    break
+
+                # Orient normal toward incoming ray
+                dot_dn = (dirs * n_hit).sum(dim=-1, keepdim=True)
+                n_oriented = torch.where(dot_dn > 0.0, -n_hit, n_hit)
+                hit_pt = orig + dirs * t_hit.unsqueeze(-1)
+
+                # Specular reflection update (with per-object Fresnel reflectance)
+                if specular_reflection:
+                    refl_dirs = dirs - 2.0 * (dirs * n_oriented).sum(dim=-1, keepdim=True) * n_oriented
+                    # Approximate per-ray power reflectance from unique hit objects
+                    refl_gain = torch.zeros(samples_per_tx, dtype=dtype, device=device)
+                    hit_objs = ids_hit[:, 0]
+                    for obj_id in hit_objs[hit_mask].unique().tolist():
+                        m_obj = hit_mask & (hit_objs == obj_id)
+                        mat = mat_by_obj[int(obj_id)]
+                        j_mat = mat.eval_reflection(dirs[m_obj], n_oriented[m_obj], frequency=frequency)
+                        # Unpolarized power reflectance = 0.5 * ||J||_F^2 / 2
+                        refl_gain[m_obj] = (j_mat ** 2).sum(dim=(-2, -1)) * 0.25
+
+                    next_power = power * refl_gain
+                    # Intersect reflected rays with measurement plane
+                    denom = (refl_dirs * plane_n.unsqueeze(0)).sum(dim=-1)
+                    t_plane = ((plane_c.unsqueeze(0) - hit_pt) * plane_n.unsqueeze(0)).sum(dim=-1) / denom.clamp_min(1e-9).where(denom >= 0, denom.clamp_max(-1e-9))
+                    # Check if plane intersection happens before next geometry hit
+                    t_next, _, ids_next, _ = scene.trace_closest(hit_pt, refl_dirs, t_min=1e-3, t_max=1e9)
+                    plane_ok = (
+                        hit_mask
+                        & (denom.abs() > 1e-6)
+                        & (t_plane > 1e-3)
+                        & ((ids_next[:, 0] < 0) | (t_plane < t_next))
+                    )
+                    if bool(plane_ok.any().item()):
+                        p_int = hit_pt[plane_ok] + refl_dirs[plane_ok] * t_plane[plane_ok].unsqueeze(-1)
+                        local = torch.einsum("ji,nj->ni", plane_rot, p_int - plane_c.unsqueeze(0))
+                        ix = torch.floor((local[:, 0] + 0.5 * sx) / cs_x).to(torch.long)
+                        iy = torch.floor((local[:, 1] + 0.5 * sy) / cs_y).to(torch.long)
+                        in_grid = (ix >= 0) & (ix < nx) & (iy >= 0) & (iy < ny)
+                        if bool(in_grid.any().item()):
+                            cell_idx = iy[in_grid] * nx + ix[in_grid]
+                            cos_inc = denom[plane_ok][in_grid].abs().clamp_min(1e-2)
+                            # Contribution: (lambda^2 / (4*pi)) * solid_angle / (4*pi * cell_area * cos_inc) * next_power
+                            contrib = (
+                                (wavelength ** 2)
+                                * solid_angle
+                                * next_power[plane_ok][in_grid]
+                                / (16.0 * PI * PI * cell_area * cos_inc)
+                            )
+                            pg_flat[t_idx].scatter_add_(0, cell_idx, contrib)
+
+                    orig = hit_pt
+                    dirs = refl_dirs
+                    power = next_power
+                    active = hit_mask & (power > 1e-12)
+                elif refraction:
+                    orig = hit_pt
+                    active = hit_mask
