@@ -268,6 +268,15 @@ class SceneObject:
         return int(self._faces.shape[0])
 
     @property
+    def lcs_half_extents(self) -> torch.Tensor:
+        """Half-extents of the scaled local-space AABB, shape ``[3]``."""
+        if self._vertices.shape[0] == 0:
+            return torch.zeros(3, dtype=self._dtype, device=self._device)
+        v_min = self._vertices.min(dim=0).values
+        v_max = self._vertices.max(dim=0).values
+        return (0.5 * (v_max - v_min)).to(dtype=self._dtype, device=self._device) * self._scaling
+
+    @property
     def radio_material(self) -> RadioMaterialBase | None:
         """Radio material assigned to this object."""
         return self._radio_material

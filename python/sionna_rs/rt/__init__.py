@@ -50,9 +50,16 @@ from sionna_rs.rt.radio_materials import (
     itu_material_properties,
     scattering_pattern_registry,
 )
+from sionna_rs.rt.path_solvers import Paths, PathSolver
+from sionna_rs.rt.radio_map_solvers import (
+    MeshRadioMap,
+    PlanarRadioMap,
+    RadioMap,
+    RadioMapSolver,
+)
 from sionna_rs.rt.scene import Scene, load_scene, load_scene_from_string
 from sionna_rs.rt.scene_object import SceneObject
-from sionna_rs.rt import scenes, utils
+from sionna_rs.rt import rcs, scenes, utils
 
 __all__ = [
     # constants
@@ -111,6 +118,16 @@ __all__ = [
     "SceneObject",
     "load_scene",
     "load_scene_from_string",
+    # path solvers
+    "PathSolver",
+    "Paths",
+    # radio map solvers
+    "RadioMapSolver",
+    "RadioMap",
+    "PlanarRadioMap",
+    "MeshRadioMap",
+    # submodules
+    "rcs",
     "scenes",
     "utils",
 ]

@@ -211,7 +211,7 @@ def compute_fields(
                             )
                         else:
                             j_mat = torch.eye(4, dtype=dtype, device=device)
-                        e_vec = torch.matmul(j_mat, e_vec)
+                        e_vec = torch.matmul(j_mat.to(dtype=dtype, device=device), e_vec)
                     e_rx_pols.append(e_vec)
 
                 # Spreading factor and propagation phase

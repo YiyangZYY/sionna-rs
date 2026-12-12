@@ -214,6 +214,15 @@ class Scene:
         return dict(self._scene_objects)
 
     @property
+    def sensing_targets(self) -> Dict[str, SceneObject]:
+        """Shallow copy of sensing targets in the scene, keyed by name."""
+        return {
+            name: obj
+            for name, obj in self._scene_objects.items()
+            if hasattr(obj, "scattering_model")
+        }
+
+    @property
     def radio_materials(self) -> Dict[str, RadioMaterialBase]:
         """Shallow copy of radio materials keyed by name."""
         return dict(self._radio_materials)
