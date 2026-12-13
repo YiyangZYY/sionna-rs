@@ -8,11 +8,9 @@ All 6 SYS tutorials below have been adapted to `sionna_rs.sys` / `sionna_rs.phy`
 
 - [HexagonalGrid.ipynb](HexagonalGrid.ipynb) — Hexagonal multi-cell grids, wraparound geometry, and 3GPP UT drops
 - [PHY_Abstraction.ipynb](PHY_Abstraction.ipynb) — EESM effective SINR, BLER table interpolation, and `PHYAbstraction`
-- [LinkAdaptation.ipynb](LinkAdaptation.ipynb) — Inner-loop (ILLA) and outer-loop (OLLA) link adaptation *(uses `sionna.rt` for ray-traced channel generation until `sionna_rs.rt` is ported)*
+- [LinkAdaptation.ipynb](LinkAdaptation.ipynb) — Inner-loop (ILLA) and outer-loop (OLLA) link adaptation
 - [Power_Control.ipynb](Power_Control.ipynb) — 3GPP open-loop uplink power control and alpha-fair downlink power allocation
 - [Scheduling.ipynb](Scheduling.ipynb) — Proportional-fair SU-MIMO scheduling (`PFSchedulerSUMIMO`)
 - [End-to-End_Example.ipynb](End-to-End_Example.ipynb) — Full multi-cell system-level simulation combining topology, scheduling, power control, OLLA, and PHY abstraction
 
-## Not Yet Migrated
-
-- `SYS_Meets_RT.ipynb` — Centered on `sionna.rt` (Ray Tracing), which is not yet ported to `sionna-rs`.
+See [../rt/README.md](../rt/README.md) for the migrated Ray Tracing (`sionna_rs.rt`) tutorials.
