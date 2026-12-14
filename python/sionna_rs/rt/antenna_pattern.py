@@ -481,21 +481,23 @@ def antenna_pattern_to_world_implicit(
     c_theta, c_phi = pattern(theta_local, phi_local)
     f_real, f_imag = complex2real_antenna_pattern(c_theta, c_phi)
 
-    rot_to_local_implicit = jones_matrix_rotator(
-        k_local,
-        theta_hat(theta_local, phi_local),
-        implicit_basis_vector(k_local),
-    )
-    rot_to_world_implicit = to_world_jones_rotator(to_world, k_local)
+    # Direct single-step rotation from local theta_hat (transformed to world)
+    # to the world implicit basis of `k_world` (equivalent to
+    # `to_world_jones_rotator @ rot_to_local_implicit` with 3x fewer trig ops).
+    s_current = torch.matmul(
+        to_world, theta_hat(theta_local, phi_local).unsqueeze(-1)
+    ).squeeze(-1)
+    s_world = implicit_basis_vector(k_world)
+    rotator = jones_matrix_rotator(k_world, s_current, s_world)
 
     if direction == "in":
-        flip_rotator = jones_matrix_rotator_flip_forward(k_world)
-        rotator = torch.matmul(flip_rotator, rot_to_world_implicit)
-    elif direction == "out":
-        rotator = rot_to_world_implicit
-    else:
+        s_flip = implicit_basis_vector(-k_world)
+        a = (s_world * s_flip).sum(dim=-1)
+        # Multiply diag(a, -a) on the left of rotator: row 0 *= a, row 1 *= -a
+        a_col = a.unsqueeze(-1)
+        rotator = torch.stack([rotator[..., 0, :] * a_col, -rotator[..., 1, :] * a_col], dim=-2)
+    elif direction != "out":
         raise ValueError('`direction` must be either "in" or "out"')
-    rotator = torch.matmul(rotator, rot_to_local_implicit)
 
     f_real = torch.matmul(rotator, f_real.unsqueeze(-1)).squeeze(-1)
     f_imag = torch.matmul(rotator, f_imag.unsqueeze(-1)).squeeze(-1)

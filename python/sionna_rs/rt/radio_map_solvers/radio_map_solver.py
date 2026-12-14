@@ -9,12 +9,34 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
-from sionna_rs.rt.antenna_pattern import antenna_pattern_to_world_implicit
+from sionna_rs.rt.antenna_pattern import IsoPattern
 from sionna_rs.rt.constants import PI
 from sionna_rs.rt.radio_map_solvers.mesh_radio_map import MeshRadioMap
 from sionna_rs.rt.radio_map_solvers.planar_radio_map import PlanarRadioMap
 from sionna_rs.rt.utils.fibonacci import fibonacci_lattice
-from sionna_rs.rt.utils.geometry import rotation_matrix
+from sionna_rs.rt.utils.geometry import rotation_matrix, theta_phi_from_unit_vec
+
+
+def _eval_antenna_power_gain(
+    antenna_pattern,
+    to_world: Tensor | None,
+    k_world: Tensor,
+) -> Tensor:
+    """Evaluate polarization-averaged scalar antenna power gain `mean(|c_theta|^2 + |c_phi|^2)`."""
+    if isinstance(antenna_pattern, IsoPattern):
+        return torch.ones(k_world.shape[:-1], dtype=k_world.dtype, device=k_world.device)
+    k_local = (
+        k_world
+        if to_world is None
+        else torch.matmul(to_world.transpose(-1, -2), k_world.unsqueeze(-1)).squeeze(-1)
+    )
+    theta, phi = theta_phi_from_unit_vec(k_local)
+    patterns = antenna_pattern.patterns
+    gain = torch.zeros(k_world.shape[:-1], dtype=k_world.dtype, device=k_world.device)
+    for pat in patterns:
+        c_th, c_ph = pat(theta, phi)
+        gain = gain + (c_th.real ** 2 + c_th.imag ** 2 + c_ph.real ** 2 + c_ph.imag ** 2)
+    return gain / float(len(patterns))
 
 
 class RadioMapSolver:
@@ -83,47 +105,41 @@ class RadioMapSolver:
         num_cells = centers_flat.shape[0]
         pg_flat = torch.zeros((len(tx_list), num_cells), dtype=dtype, device=device)
 
-        # 1. Exact LoS contribution via vectorized Rust+CUDA BVH occlusion query.
+        # 1. Exact LoS contribution via single batched Rust+CUDA BVH any-hit query.
         if los:
-            for t_idx, tx in enumerate(tx_list):
-                tx_p = tx.position.to(dtype=dtype, device=device)
-                tx_rot = rotation_matrix(tx.orientation.to(dtype=dtype, device=device))
-                diff = centers_flat - tx_p.unsqueeze(0)  # [C, 3]
-                dist = torch.linalg.norm(diff, dim=-1).clamp_min(1e-6)  # [C]
-                dirs = diff / dist.unsqueeze(-1)
+            num_tx = len(tx_list)
+            tx_pos_all = torch.stack(
+                [tx.position.to(dtype=dtype, device=device) for tx in tx_list], dim=0
+            )  # [T, 3]
+            tx_rot_all = torch.stack(
+                [rotation_matrix(tx.orientation.to(dtype=dtype, device=device)) for tx in tx_list],
+                dim=0,
+            )  # [T, 3, 3]
 
-                if scene.bvh["tri_v0"].shape[0] > 0:
-                    origs = tx_p.unsqueeze(0).expand(num_cells, 3)
-                    occ = scene.trace_occluded(origs, dirs, t_min=1e-3, t_max=1e9)
-                    # Check if occlusion occurred strictly before the cell center
-                    t_hit, _, ids_hit, _ = scene.trace_closest(origs, dirs, t_min=1e-3, t_max=1e9)
-                    blocked = occ & (ids_hit[:, 0] >= 0) & (t_hit < dist - 1e-3)
-                else:
-                    blocked = torch.zeros(num_cells, dtype=torch.bool, device=device)
+            diff = centers_flat.unsqueeze(0) - tx_pos_all.unsqueeze(1)  # [T, C, 3]
+            dist = torch.linalg.norm(diff, dim=-1).clamp_min(1e-6)      # [T, C]
+            dirs = diff / dist.unsqueeze(-1)                            # [T, C, 3]
 
-                # TX antenna gain averaged over polarizations (isotropic RX assumed if rx_array is None)
-                tx_gain = torch.zeros(num_cells, dtype=dtype, device=device)
-                for pol in range(num_tx_pol):
-                    e_vec = antenna_pattern_to_world_implicit(
-                        tx_array.antenna_pattern[pol], tx_rot, dirs, direction="out"
-                    )
-                    tx_gain = tx_gain + (e_vec ** 2).sum(dim=-1)
-                tx_gain = tx_gain / float(num_tx_pol)
+            if scene.bvh["tri_v0"].shape[0] > 0:
+                # Passing unnormalized `diff` with `t_max = 1.0 - 1e-4` tests the exact
+                # segment (tx -> cell_center) in a single early-exit any-hit BVH traversal.
+                origs = tx_pos_all.unsqueeze(1).expand(num_tx, num_cells, 3).reshape(-1, 3)
+                blocked = scene.trace_occluded(
+                    origs, diff.reshape(-1, 3), t_min=1e-4, t_max=1.0 - 1e-4
+                ).reshape(num_tx, num_cells)
+            else:
+                blocked = torch.zeros((num_tx, num_cells), dtype=torch.bool, device=device)
 
-                rx_gain = torch.ones(num_cells, dtype=dtype, device=device)
-                if rx_array is not None:
-                    rx_rot = torch.eye(3, dtype=dtype, device=device)
-                    num_rx_pol = len(rx_array.antenna_pattern.patterns)
-                    rg = torch.zeros(num_cells, dtype=dtype, device=device)
-                    for pol in range(num_rx_pol):
-                        c_r = antenna_pattern_to_world_implicit(
-                            rx_array.antenna_pattern[pol], rx_rot, -dirs, direction="in"
-                        )
-                        rg = rg + (c_r ** 2).sum(dim=-1)
-                    rx_gain = rg / float(num_rx_pol)
+            # Batched TX & RX scalar power gains (no Jones basis rotation needed for power)
+            tx_rot_exp = tx_rot_all.unsqueeze(1).expand(num_tx, num_cells, 3, 3)
+            tx_gain = _eval_antenna_power_gain(tx_array.antenna_pattern, tx_rot_exp, dirs)
+            if rx_array is not None:
+                rx_gain = _eval_antenna_power_gain(rx_array.antenna_pattern, None, -dirs)
+            else:
+                rx_gain = torch.ones((num_tx, num_cells), dtype=dtype, device=device)
 
-                friis = (wavelength / (4.0 * PI * dist)) ** 2 * tx_gain * rx_gain
-                pg_flat[t_idx] = torch.where(blocked, torch.zeros_like(friis), friis)
+            friis = (wavelength / (4.0 * PI * dist)) ** 2 * tx_gain * rx_gain
+            pg_flat = torch.where(blocked, torch.zeros_like(friis), friis)
 
         # 2. Multi-bounce specular reflection / refraction contributions on PlanarRadioMap via BVH.
         if (
@@ -184,22 +200,21 @@ class RadioMapSolver:
             tx_rot = rotation_matrix(tx.orientation.to(dtype=dtype, device=device))
 
             # Initial ray power density weighted by TX antenna pattern
-            tx_gain = torch.zeros(samples_per_tx, dtype=dtype, device=device)
-            for pol in range(num_tx_pol):
-                e_vec = antenna_pattern_to_world_implicit(
-                    tx_array.antenna_pattern[pol], tx_rot, dirs, direction="out"
-                )
-                tx_gain = tx_gain + (e_vec ** 2).sum(dim=-1)
-            power = tx_gain / float(num_tx_pol)
-            active = torch.ones(samples_per_tx, dtype=torch.bool, device=device)
-
+            power = _eval_antenna_power_gain(tx_array.antenna_pattern, tx_rot, dirs)
+            # Initial ray trace + reuse next-bounce hit results across depths (halves BVH traversals).
+            t_hit, _, ids_hit, n_hit = scene.trace_closest(orig, dirs, t_min=1e-3, t_max=1e9)
             for depth in range(1, max_depth + 1):
-                if not bool(active.any().item()):
-                    break
-                t_hit, _, ids_hit, n_hit = scene.trace_closest(orig, dirs, t_min=1e-3, t_max=1e9)
-                hit_mask = active & (ids_hit[:, 0] >= 0)
+                hit_mask = ids_hit[:, 0] >= 0
                 if not bool(hit_mask.any().item()):
                     break
+
+                # Compact to active hitting rays so subsequent bounces only trace live rays.
+                orig = orig[hit_mask]
+                dirs = dirs[hit_mask]
+                power = power[hit_mask]
+                t_hit = t_hit[hit_mask]
+                ids_hit = ids_hit[hit_mask]
+                n_hit = n_hit[hit_mask]
 
                 # Orient normal toward incoming ray
                 dot_dn = (dirs * n_hit).sum(dim=-1, keepdim=True)
@@ -209,25 +224,23 @@ class RadioMapSolver:
                 # Specular reflection update (with per-object Fresnel reflectance)
                 if specular_reflection:
                     refl_dirs = dirs - 2.0 * (dirs * n_oriented).sum(dim=-1, keepdim=True) * n_oriented
-                    # Approximate per-ray power reflectance from unique hit objects
-                    refl_gain = torch.zeros(samples_per_tx, dtype=dtype, device=device)
+                    n_live = hit_pt.shape[0]
+                    refl_gain = torch.zeros(n_live, dtype=dtype, device=device)
                     hit_objs = ids_hit[:, 0]
-                    for obj_id in hit_objs[hit_mask].unique().tolist():
-                        m_obj = hit_mask & (hit_objs == obj_id)
+                    for obj_id in hit_objs.unique().tolist():
+                        m_obj = hit_objs == obj_id
                         mat = mat_by_obj[int(obj_id)]
                         j_mat = mat.eval_reflection(dirs[m_obj], n_oriented[m_obj], frequency=frequency)
-                        # Unpolarized power reflectance = 0.5 * ||J||_F^2 / 2
                         refl_gain[m_obj] = (j_mat ** 2).sum(dim=(-2, -1)) * 0.25
 
                     next_power = power * refl_gain
-                    # Intersect reflected rays with measurement plane
+                    # Single BVH trace serves BOTH plane occlusion and the next bounce!
+                    t_next, _, ids_next, n_next = scene.trace_closest(hit_pt, refl_dirs, t_min=1e-3, t_max=1e9)
+
                     denom = (refl_dirs * plane_n.unsqueeze(0)).sum(dim=-1)
                     t_plane = ((plane_c.unsqueeze(0) - hit_pt) * plane_n.unsqueeze(0)).sum(dim=-1) / denom.clamp_min(1e-9).where(denom >= 0, denom.clamp_max(-1e-9))
-                    # Check if plane intersection happens before next geometry hit
-                    t_next, _, ids_next, _ = scene.trace_closest(hit_pt, refl_dirs, t_min=1e-3, t_max=1e9)
                     plane_ok = (
-                        hit_mask
-                        & (denom.abs() > 1e-6)
+                        (denom.abs() > 1e-6)
                         & (t_plane > 1e-3)
                         & ((ids_next[:, 0] < 0) | (t_plane < t_next))
                     )
@@ -240,7 +253,6 @@ class RadioMapSolver:
                         if bool(in_grid.any().item()):
                             cell_idx = iy[in_grid] * nx + ix[in_grid]
                             cos_inc = denom[plane_ok][in_grid].abs().clamp_min(1e-2)
-                            # Contribution: (lambda^2 / (4*pi)) * solid_angle / (4*pi * cell_area * cos_inc) * next_power
                             contrib = (
                                 (wavelength ** 2)
                                 * solid_angle
@@ -249,10 +261,15 @@ class RadioMapSolver:
                             )
                             pg_flat[t_idx].scatter_add_(0, cell_idx, contrib)
 
-                    orig = hit_pt
-                    dirs = refl_dirs
-                    power = next_power
-                    active = hit_mask & (power > 1e-12)
+                    alive = next_power > 1e-12
+                    if not bool(alive.any().item()):
+                        break
+                    orig = hit_pt[alive]
+                    dirs = refl_dirs[alive]
+                    power = next_power[alive]
+                    t_hit = t_next[alive]
+                    ids_hit = ids_next[alive]
+                    n_hit = n_next[alive]
                 elif refraction:
                     orig = hit_pt
-                    active = hit_mask
+                    t_hit, _, ids_hit, n_hit = scene.trace_closest(orig, dirs, t_min=1e-3, t_max=1e9)

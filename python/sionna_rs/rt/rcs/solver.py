@@ -304,155 +304,214 @@ class RCSSolver:
 
         rx_aperture = wavelength * _INV_SQRT_4PI
 
+        # Flatten all paired paths into N-length batched tensors for vectorized EM evaluation.
+        flat_r: List[int] = []
+        flat_t: List[int] = []
+        flat_p: List[int] = []
+        flat_sp: List[int] = []
+        flat_items: List[dict] = []
         for r in range(num_rx):
             for t in range(num_tx):
                 for p, item in enumerate(paired_per_rt[r][t]):
-                    sp = item["sp"]
-                    st_idx = int(spst_st_indices[sp].item())
-                    sp_pos = spst_positions[sp]
-                    l1_verts, l1_norms, l1_objs, l1_types = item["leg1"]
-                    l2_verts, l2_norms, l2_objs, l2_types = item["leg2"]
+                    flat_r.append(r)
+                    flat_t.append(t)
+                    flat_p.append(p)
+                    flat_sp.append(item["sp"])
+                    flat_items.append(item)
 
-                    # Leg 1 segments: TX -> l1_verts -> SP
-                    pts1 = [tx_pos[t]] + l1_verts + [sp_pos]
-                    vecs1 = [pts1[i + 1] - pts1[i] for i in range(len(pts1) - 1)]
-                    lens1 = [torch.linalg.norm(v).clamp_min(1e-9) for v in vecs1]
-                    dirs1 = [v / l for v, l in zip(vecs1, lens1)]
-                    d1 = sum(lens1)
+        n_valid = len(flat_items)
+        r_idx = torch.tensor(flat_r, dtype=torch.long, device=device)
+        t_idx = torch.tensor(flat_t, dtype=torch.long, device=device)
+        p_idx = torch.tensor(flat_p, dtype=torch.long, device=device)
+        sp_idx = torch.tensor(flat_sp, dtype=torch.long, device=device)
+        st_idx = spst_st_indices[sp_idx]  # [N]
 
-                    # Leg 2 segments: SP -> l2_verts -> RX
-                    pts2 = [sp_pos] + l2_verts + [rx_pos[r]]
-                    vecs2 = [pts2[i + 1] - pts2[i] for i in range(len(pts2) - 1)]
-                    lens2 = [torch.linalg.norm(v).clamp_min(1e-9) for v in vecs2]
-                    dirs2 = [v / l for v, l in zip(vecs2, lens2)]
-                    d2 = sum(lens2)
+        # Fast-path when all legs are LoS (the dominant case for max_depth == 1)
+        all_los = all(
+            len(it["leg1"][3]) == 0 and len(it["leg2"][3]) == 0 for it in flat_items
+        )
 
-                    k_t = dirs1[0]
-                    k_i_sp = dirs1[-1]
-                    k_s_sp = dirs2[0]
-                    k_r = -dirs2[-1]
+        if all_los:
+            p_tx = tx_pos[t_idx]              # [N, 3]
+            p_sp = spst_positions[sp_idx]     # [N, 3]
+            p_rx = rx_pos[r_idx]              # [N, 3]
+            v1 = p_sp - p_tx
+            v2 = p_rx - p_sp
+            d1 = torch.linalg.norm(v1, dim=-1).clamp_min(1e-9)
+            d2 = torch.linalg.norm(v2, dim=-1).clamp_min(1e-9)
+            k_t = v1 / d1.unsqueeze(-1)
+            k_i_sp = k_t
+            k_s_sp = v2 / d2.unsqueeze(-1)
+            k_r = -k_s_sp
 
-                    th_t, ph_t = theta_phi_from_unit_vec(k_t)
-                    th_r, ph_r = theta_phi_from_unit_vec(k_r)
-                    theta_t[r, t, p] = th_t
-                    phi_t[r, t, p] = ph_t
-                    theta_r[r, t, p] = th_r
-                    phi_r[r, t, p] = ph_r
+            vertices[r_idx, t_idx, 0, p_idx] = p_sp
+            st_obj_t = torch.tensor(st_obj_ids, dtype=torch.int32, device=device)
+            objects[r_idx, t_idx, 0, p_idx] = st_obj_t[st_idx]
+            interactions[r_idx, t_idx, 0, p_idx] = int(InteractionType.SENSING)
+        else:
+            # General multi-bounce legs: collect per-path leg directions & distances
+            d1_l: List[Tensor] = []
+            d2_l: List[Tensor] = []
+            k_t_l: List[Tensor] = []
+            k_i_sp_l: List[Tensor] = []
+            k_s_sp_l: List[Tensor] = []
+            k_r_l: List[Tensor] = []
+            dirs1_all: List[List[Tensor]] = []
+            dirs2_all: List[List[Tensor]] = []
+            for idx_n, item in enumerate(flat_items):
+                r, t, p = flat_r[idx_n], flat_t[idx_n], flat_p[idx_n]
+                sp = flat_sp[idx_n]
+                sti = int(st_idx[idx_n].item())
+                sp_pos = spst_positions[sp]
+                l1_verts, l1_norms, l1_objs, l1_types = item["leg1"]
+                l2_verts, l2_norms, l2_objs, l2_types = item["leg2"]
 
-                    total_dist = d1 + d2
-                    tau[r, t, p] = total_dist / SPEED_OF_LIGHT
-                    doppler[r, t, p] = (
-                        torch.dot(tx_vel[t], k_t)
-                        + torch.dot(st_velocities[st_idx], k_s_sp - k_i_sp)
-                        + torch.dot(rx_vel[r], k_r)
-                    ) / wavelength
+                pts1 = [tx_pos[t]] + l1_verts + [sp_pos]
+                vecs1 = [pts1[i + 1] - pts1[i] for i in range(len(pts1) - 1)]
+                lens1 = [torch.linalg.norm(v).clamp_min(1e-9) for v in vecs1]
+                dirs1 = [v / l for v, l in zip(vecs1, lens1)]
+                d1_l.append(sum(lens1))
 
-                    # Record interaction chain: leg1 -> SENSING -> leg2
-                    d_cursor = 0
-                    for v_pt, o_id, ity in zip(l1_verts, l1_objs, l1_types):
-                        vertices[r, t, d_cursor, p] = v_pt
-                        objects[r, t, d_cursor, p] = o_id
-                        interactions[r, t, d_cursor, p] = ity
-                        d_cursor += 1
-                    vertices[r, t, d_cursor, p] = sp_pos
-                    objects[r, t, d_cursor, p] = st_obj_ids[st_idx]
-                    interactions[r, t, d_cursor, p] = int(InteractionType.SENSING)
+                pts2 = [sp_pos] + l2_verts + [rx_pos[r]]
+                vecs2 = [pts2[i + 1] - pts2[i] for i in range(len(pts2) - 1)]
+                lens2 = [torch.linalg.norm(v).clamp_min(1e-9) for v in vecs2]
+                dirs2 = [v / l for v, l in zip(vecs2, lens2)]
+                d2_l.append(sum(lens2))
+
+                k_t_l.append(dirs1[0])
+                k_i_sp_l.append(dirs1[-1])
+                k_s_sp_l.append(dirs2[0])
+                k_r_l.append(-dirs2[-1])
+                dirs1_all.append(dirs1)
+                dirs2_all.append(dirs2)
+
+                d_cursor = 0
+                for v_pt, o_id, ity in zip(l1_verts, l1_objs, l1_types):
+                    vertices[r, t, d_cursor, p] = v_pt
+                    objects[r, t, d_cursor, p] = o_id
+                    interactions[r, t, d_cursor, p] = ity
                     d_cursor += 1
-                    for v_pt, o_id, ity in zip(l2_verts, l2_objs, l2_types):
-                        vertices[r, t, d_cursor, p] = v_pt
-                        objects[r, t, d_cursor, p] = o_id
-                        interactions[r, t, d_cursor, p] = ity
-                        d_cursor += 1
+                vertices[r, t, d_cursor, p] = sp_pos
+                objects[r, t, d_cursor, p] = st_obj_ids[sti]
+                interactions[r, t, d_cursor, p] = int(InteractionType.SENSING)
+                d_cursor += 1
+                for v_pt, o_id, ity in zip(l2_verts, l2_objs, l2_types):
+                    vertices[r, t, d_cursor, p] = v_pt
+                    objects[r, t, d_cursor, p] = o_id
+                    interactions[r, t, d_cursor, p] = ity
+                    d_cursor += 1
 
-                    # Evaluate TX & RX antenna patterns
-                    c_t_pols = [
-                        antenna_pattern_to_world_implicit(
-                            tx_array.antenna_pattern[pol], tx_rot[t], k_t, direction="out"
-                        )
-                        for pol in range(num_tx_pol)
-                    ]
-                    c_r_pols = [
-                        antenna_pattern_to_world_implicit(
-                            rx_array.antenna_pattern[pol], rx_rot[r], k_r, direction="in"
-                        )
-                        for pol in range(num_rx_pol)
-                    ]
+            d1 = torch.stack(d1_l, dim=0)
+            d2 = torch.stack(d2_l, dim=0)
+            k_t = torch.stack(k_t_l, dim=0)
+            k_i_sp = torch.stack(k_i_sp_l, dim=0)
+            k_s_sp = torch.stack(k_s_sp_l, dim=0)
+            k_r = torch.stack(k_r_l, dim=0)
 
-                    # Evaluate scattering point Jones matrix [1, 2, 2] -> [4, 4]
-                    j_re, j_im = spst.eval_jones_matrix(
-                        k_i_sp.unsqueeze(0),
-                        k_s_sp.unsqueeze(0),
-                        st_orientations,
-                        torch.tensor([st_idx], dtype=torch.long, device=device),
-                        torch.tensor([sp], dtype=torch.long, device=device),
-                        int(seed),
-                    )
-                    j_sp = jones_matrix_from_real_imag(j_re[0], j_im[0])
+        th_t, ph_t = theta_phi_from_unit_vec(k_t)
+        th_r, ph_r = theta_phi_from_unit_vec(k_r)
+        total_dist = d1 + d2
+        dop_act = (
+            (tx_vel[t_idx] * k_t).sum(dim=-1)
+            + (st_velocities[st_idx] * (k_s_sp - k_i_sp)).sum(dim=-1)
+            + (rx_vel[r_idx] * k_r).sum(dim=-1)
+        ) / wavelength
 
-                    spread_1 = _INV_SQRT_4PI / d1
-                    spread_2 = _INV_SQRT_4PI / d2
+        theta_t[r_idx, t_idx, p_idx] = th_t
+        phi_t[r_idx, t_idx, p_idx] = ph_t
+        theta_r[r_idx, t_idx, p_idx] = th_r
+        phi_r[r_idx, t_idx, p_idx] = ph_r
+        tau[r_idx, t_idx, p_idx] = total_dist / SPEED_OF_LIGHT
+        doppler[r_idx, t_idx, p_idx] = dop_act
 
-                    e_rx_pols = []
-                    for tp in range(num_tx_pol):
-                        e_vec = c_t_pols[tp]
-                        for b_idx in range(len(l1_types)):
-                            mat = mat_by_obj[l1_objs[b_idx]]
-                            ity = l1_types[b_idx]
-                            if ity == int(InteractionType.SPECULAR):
-                                jm = mat.eval_reflection(
-                                    dirs1[b_idx], l1_norms[b_idx], frequency=frequency
-                                )
-                            elif ity == int(InteractionType.REFRACTION):
-                                jm = mat.eval_refraction(
-                                    dirs1[b_idx], l1_norms[b_idx], frequency=frequency
-                                )
-                            else:
-                                jm = torch.eye(4, dtype=dtype, device=device)
-                            e_vec = torch.matmul(jm.to(dtype=dtype, device=device), e_vec)
-                        e_vec = e_vec * spread_1
-                        e_vec = torch.matmul(j_sp, e_vec)
-                        for b_idx in range(len(l2_types)):
-                            mat = mat_by_obj[l2_objs[b_idx]]
-                            ity = l2_types[b_idx]
-                            if ity == int(InteractionType.SPECULAR):
-                                jm = mat.eval_reflection(
-                                    dirs2[b_idx], l2_norms[b_idx], frequency=frequency
-                                )
-                            elif ity == int(InteractionType.REFRACTION):
-                                jm = mat.eval_refraction(
-                                    dirs2[b_idx], l2_norms[b_idx], frequency=frequency
-                                )
-                            else:
-                                jm = torch.eye(4, dtype=dtype, device=device)
-                            e_vec = torch.matmul(jm.to(dtype=dtype, device=device), e_vec)
-                        e_vec = e_vec * spread_2
-                        e_rx_pols.append(e_vec)
+        # Batched TX & RX antenna patterns: each [N, 4]
+        c_t_pols = [
+            antenna_pattern_to_world_implicit(
+                tx_array.antenna_pattern[pol], tx_rot[t_idx], k_t, direction="out"
+            )
+            for pol in range(num_tx_pol)
+        ]
+        c_r_pols = [
+            antenna_pattern_to_world_implicit(
+                rx_array.antenna_pattern[pol], rx_rot[r_idx], k_r, direction="in"
+            )
+            for pol in range(num_rx_pol)
+        ]
 
-                    prop_phase = -k0 * total_dist
-                    if synthetic_array:
-                        tx_phase = k0 * torch.matmul(tx_ant_offsets[t], k_t)
-                        rx_phase = k0 * torch.matmul(rx_ant_offsets[r], k_r)
-                        total_phase = prop_phase + rx_phase.unsqueeze(1) + tx_phase.unsqueeze(0)
-                    else:
-                        total_phase = prop_phase.expand(num_rx_ant, num_tx_ant)
+        # Batched scattering point Jones matrices: [N, 2, 2] -> [N, 4, 4]
+        j_re, j_im = spst.eval_jones_matrix(
+            k_i_sp, k_s_sp, st_orientations, st_idx, sp_idx, int(seed)
+        )
+        j_sp = jones_matrix_from_real_imag(j_re, j_im)  # [N, 4, 4]
 
-                    cos_p = torch.cos(total_phase)
-                    sin_p = torch.sin(total_phase)
+        spread_1 = (_INV_SQRT_4PI / d1).unsqueeze(-1)  # [N, 1]
+        spread_2 = (_INV_SQRT_4PI / d2).unsqueeze(-1)  # [N, 1]
 
-                    pol_re = torch.empty((num_rx_pol, num_tx_pol), dtype=dtype, device=device)
-                    pol_im = torch.empty((num_rx_pol, num_tx_pol), dtype=dtype, device=device)
-                    for rp in range(num_rx_pol):
-                        for tp in range(num_tx_pol):
-                            dot_c = jones_vec_dot(c_r_pols[rp], e_rx_pols[tp])
-                            pol_re[rp, tp] = dot_c.real
-                            pol_im[rp, tp] = dot_c.imag
+        if all_los:
+            e_rx_pols = [
+                torch.matmul(j_sp, (c_t_pols[tp] * spread_1).unsqueeze(-1)).squeeze(-1) * spread_2
+                for tp in range(num_tx_pol)
+            ]
+        else:
+            e_rx_pols = []
+            for tp in range(num_tx_pol):
+                e_list = []
+                for idx_n, item in enumerate(flat_items):
+                    _, l1_norms, l1_objs, l1_types = item["leg1"]
+                    _, l2_norms, l2_objs, l2_types = item["leg2"]
+                    e_vec = c_t_pols[tp][idx_n]
+                    for b_idx in range(len(l1_types)):
+                        mat = mat_by_obj[l1_objs[b_idx]]
+                        ity = l1_types[b_idx]
+                        if ity == int(InteractionType.SPECULAR):
+                            jm = mat.eval_reflection(dirs1_all[idx_n][b_idx], l1_norms[b_idx], frequency=frequency)
+                        elif ity == int(InteractionType.REFRACTION):
+                            jm = mat.eval_refraction(dirs1_all[idx_n][b_idx], l1_norms[b_idx], frequency=frequency)
+                        else:
+                            jm = torch.eye(4, dtype=dtype, device=device)
+                        e_vec = torch.matmul(jm.to(dtype=dtype, device=device), e_vec)
+                    e_vec = e_vec * spread_1[idx_n]
+                    e_vec = torch.matmul(j_sp[idx_n], e_vec)
+                    for b_idx in range(len(l2_types)):
+                        mat = mat_by_obj[l2_objs[b_idx]]
+                        ity = l2_types[b_idx]
+                        if ity == int(InteractionType.SPECULAR):
+                            jm = mat.eval_reflection(dirs2_all[idx_n][b_idx], l2_norms[b_idx], frequency=frequency)
+                        elif ity == int(InteractionType.REFRACTION):
+                            jm = mat.eval_refraction(dirs2_all[idx_n][b_idx], l2_norms[b_idx], frequency=frequency)
+                        else:
+                            jm = torch.eye(4, dtype=dtype, device=device)
+                        e_vec = torch.matmul(jm.to(dtype=dtype, device=device), e_vec)
+                    e_list.append(e_vec * spread_2[idx_n])
+                e_rx_pols.append(torch.stack(e_list, dim=0))
 
-                    dot_re = pol_re[rp_t.unsqueeze(1), tp_t.unsqueeze(0)]
-                    dot_im = pol_im[rp_t.unsqueeze(1), tp_t.unsqueeze(0)]
+        prop_phase = -k0 * total_dist  # [N]
+        if synthetic_array:
+            tx_off_t = torch.stack(tx_ant_offsets, dim=0)  # [T, Ta, 3]
+            rx_off_t = torch.stack(rx_ant_offsets, dim=0)  # [R, Ra, 3]
+            tx_phase = k0 * torch.matmul(tx_off_t[t_idx], k_t.unsqueeze(-1)).squeeze(-1)  # [N, Ta]
+            rx_phase = k0 * torch.matmul(rx_off_t[r_idx], k_r.unsqueeze(-1)).squeeze(-1)  # [N, Ra]
+            total_phase = prop_phase.unsqueeze(1).unsqueeze(2) + rx_phase.unsqueeze(2) + tx_phase.unsqueeze(1)
+        else:
+            total_phase = prop_phase.unsqueeze(1).unsqueeze(2).expand(n_valid, num_rx_ant, num_tx_ant)
 
-                    a_real[r, :, t, :, p] = rx_aperture * (dot_re * cos_p - dot_im * sin_p)
-                    a_imag[r, :, t, :, p] = rx_aperture * (dot_re * sin_p + dot_im * cos_p)
-                    valid[r, t, p] = True
+        cos_p = torch.cos(total_phase)
+        sin_p = torch.sin(total_phase)
+
+        pol_re = torch.empty((n_valid, num_rx_pol, num_tx_pol), dtype=dtype, device=device)
+        pol_im = torch.empty((n_valid, num_rx_pol, num_tx_pol), dtype=dtype, device=device)
+        for rp in range(num_rx_pol):
+            for tp in range(num_tx_pol):
+                dot_c = jones_vec_dot(c_r_pols[rp], e_rx_pols[tp])
+                pol_re[:, rp, tp] = dot_c.real
+                pol_im[:, rp, tp] = dot_c.imag
+
+        dot_re = pol_re[:, rp_t.unsqueeze(1), tp_t.unsqueeze(0)]  # [N, Ra, Ta]
+        dot_im = pol_im[:, rp_t.unsqueeze(1), tp_t.unsqueeze(0)]  # [N, Ra, Ta]
+
+        a_real[r_idx, :, t_idx, :, p_idx] = rx_aperture * (dot_re * cos_p - dot_im * sin_p)
+        a_imag[r_idx, :, t_idx, :, p_idx] = rx_aperture * (dot_re * sin_p + dot_im * cos_p)
+        valid[r_idx, t_idx, p_idx] = True
 
         return Paths(
             a=(a_real, a_imag),

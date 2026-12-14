@@ -73,6 +73,41 @@ class PathSolver:
             dim=0,
         )
 
+        # Fast-path for LoS-only (`max_depth == 0`): single GPU/CPU BVH any-hit query, zero CPU copies.
+        if max_depth == 0:
+            num_tx = tx_pos.shape[0]
+            num_rx = rx_pos.shape[0]
+            dev = scene.device
+            if los:
+                if scene.bvh["tri_v0"].shape[0] > 0:
+                    o = tx_pos.unsqueeze(0).expand(num_rx, num_tx, 3).reshape(-1, 3)
+                    d = (rx_pos.unsqueeze(1) - tx_pos.unsqueeze(0)).reshape(-1, 3)
+                    occ = scene.trace_occluded(o, d, t_min=1e-4, t_max=1.0 - 1e-4)
+                    valid = (~occ).reshape(num_rx, num_tx, 1)
+                else:
+                    valid = torch.ones((num_rx, num_tx, 1), dtype=torch.bool, device=dev)
+                traced = {
+                    "vertices": torch.zeros((num_rx, num_tx, 0, 1, 3), dtype=torch.float32, device=dev),
+                    "normals": torch.zeros((num_rx, num_tx, 0, 1, 3), dtype=torch.float32, device=dev),
+                    "objects": torch.full((num_rx, num_tx, 0, 1), -1, dtype=torch.int32, device=dev),
+                    "interactions": torch.zeros((num_rx, num_tx, 0, 1), dtype=torch.int32, device=dev),
+                    "valid": valid,
+                }
+            else:
+                traced = {
+                    "vertices": torch.zeros((num_rx, num_tx, 0, 0, 3), dtype=torch.float32, device=dev),
+                    "normals": torch.zeros((num_rx, num_tx, 0, 0, 3), dtype=torch.float32, device=dev),
+                    "objects": torch.full((num_rx, num_tx, 0, 0), -1, dtype=torch.int32, device=dev),
+                    "interactions": torch.zeros((num_rx, num_tx, 0, 0), dtype=torch.int32, device=dev),
+                    "valid": torch.zeros((num_rx, num_tx, 0), dtype=torch.bool, device=dev),
+                }
+            return compute_fields(
+                scene,
+                traced,
+                synthetic_array=synthetic_array,
+                num_samples=samples_per_src,
+            )
+
         # Cap per-pair paths cleanly to avoid huge dense buffers when max_num_paths_per_src is huge.
         max_paths_per_pair = min(int(max_num_paths_per_src), 4096)
 

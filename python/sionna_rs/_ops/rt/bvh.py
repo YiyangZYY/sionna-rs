@@ -65,25 +65,31 @@ def build_bvh(vertices: Tensor, faces: Tensor, obj_ids: Tensor) -> dict[str, Ten
 
     num_nodes = len(node_meta) // 3
     num_tris = len(tri_ids) // 2
+    nb_cpu = torch.tensor(node_bounds, dtype=torch.float32).reshape(num_nodes, 6).contiguous()
+    nm_cpu = torch.tensor(node_meta, dtype=torch.int32).reshape(num_nodes, 3).contiguous()
+    v0_cpu = torch.tensor(tri_v0, dtype=torch.float32).reshape(num_tris, 3).contiguous()
+    e1_cpu = torch.tensor(tri_e1, dtype=torch.float32).reshape(num_tris, 3).contiguous()
+    e2_cpu = torch.tensor(tri_e2, dtype=torch.float32).reshape(num_tris, 3).contiguous()
+    ids_cpu = torch.tensor(tri_ids, dtype=torch.int32).reshape(num_tris, 2).contiguous()
+
+    cpu_mirror = {
+        "node_bounds": nb_cpu,
+        "node_meta": nm_cpu,
+        "tri_v0": v0_cpu,
+        "tri_e1": e1_cpu,
+        "tri_e2": e2_cpu,
+        "tri_ids": ids_cpu,
+    }
+    if device.type == "cpu":
+        return {**cpu_mirror, "_cpu": cpu_mirror}
     return {
-        "node_bounds": torch.tensor(
-            node_bounds, dtype=torch.float32, device=device
-        ).reshape(num_nodes, 6),
-        "node_meta": torch.tensor(node_meta, dtype=torch.int32, device=device).reshape(
-            num_nodes, 3
-        ),
-        "tri_v0": torch.tensor(tri_v0, dtype=torch.float32, device=device).reshape(
-            num_tris, 3
-        ),
-        "tri_e1": torch.tensor(tri_e1, dtype=torch.float32, device=device).reshape(
-            num_tris, 3
-        ),
-        "tri_e2": torch.tensor(tri_e2, dtype=torch.float32, device=device).reshape(
-            num_tris, 3
-        ),
-        "tri_ids": torch.tensor(tri_ids, dtype=torch.int32, device=device).reshape(
-            num_tris, 2
-        ),
+        "node_bounds": nb_cpu.to(device=device),
+        "node_meta": nm_cpu.to(device=device),
+        "tri_v0": v0_cpu.to(device=device),
+        "tri_e1": e1_cpu.to(device=device),
+        "tri_e2": e2_cpu.to(device=device),
+        "tri_ids": ids_cpu.to(device=device),
+        "_cpu": cpu_mirror,
     }
 
 

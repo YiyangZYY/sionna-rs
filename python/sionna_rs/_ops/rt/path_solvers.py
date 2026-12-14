@@ -36,12 +36,21 @@ def trace_paths(
     num_tx = tx_cpu.shape[0]
     num_rx = rx_cpu.shape[0]
 
-    nb = bvh["node_bounds"].detach().to(dtype=torch.float32, device="cpu").contiguous()
-    nm = bvh["node_meta"].detach().to(dtype=torch.int32, device="cpu").contiguous()
-    v0 = bvh["tri_v0"].detach().to(dtype=torch.float32, device="cpu").contiguous()
-    e1 = bvh["tri_e1"].detach().to(dtype=torch.float32, device="cpu").contiguous()
-    e2 = bvh["tri_e2"].detach().to(dtype=torch.float32, device="cpu").contiguous()
-    ids = bvh["tri_ids"].detach().to(dtype=torch.int32, device="cpu").contiguous()
+    cpu_bvh = bvh.get("_cpu")
+    if cpu_bvh is not None:
+        nb = cpu_bvh["node_bounds"]
+        nm = cpu_bvh["node_meta"]
+        v0 = cpu_bvh["tri_v0"]
+        e1 = cpu_bvh["tri_e1"]
+        e2 = cpu_bvh["tri_e2"]
+        ids = cpu_bvh["tri_ids"]
+    else:
+        nb = bvh["node_bounds"].detach().to(dtype=torch.float32, device="cpu").contiguous()
+        nm = bvh["node_meta"].detach().to(dtype=torch.int32, device="cpu").contiguous()
+        v0 = bvh["tri_v0"].detach().to(dtype=torch.float32, device="cpu").contiguous()
+        e1 = bvh["tri_e1"].detach().to(dtype=torch.float32, device="cpu").contiguous()
+        e2 = bvh["tri_e2"].detach().to(dtype=torch.float32, device="cpu").contiguous()
+        ids = bvh["tri_ids"].detach().to(dtype=torch.int32, device="cpu").contiguous()
 
     verts_l, norms_l, objs_l, inter_l, valid_l, max_paths = (
         _native.rt.path_solvers.trace_paths(
