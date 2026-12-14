@@ -139,6 +139,70 @@ pub unsafe fn trace_occluded(
     Ok(())
 }
 
+/// Queues the fused multi-bounce planar radio-map kernel on `stream`.
+///
+/// # Safety
+/// Every pointer must be a live device buffer on GPU `device` of the sizes
+/// documented in `../ops.rs`, kept alive until `stream` finishes.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn trace_radio_map_planar(
+    out_cells: u64,
+    out_contribs: u64,
+    ray_orig: u64,
+    ray_dir: u64,
+    ray_power: u64,
+    obj_refl: u64,
+    node_bounds: u64,
+    node_meta: u64,
+    tri_v0: u64,
+    tri_e1: u64,
+    tri_e2: u64,
+    tri_ids: u64,
+    plane_params: u64,
+    num_rays: usize,
+    num_nodes: usize,
+    num_tris: usize,
+    nx: i32,
+    ny: i32,
+    max_depth: i32,
+    max_obj_id: i32,
+    coeff: f32,
+    device: usize,
+    stream: u64,
+) -> Result<()> {
+    let blocks = check(num_rays, num_nodes, num_tris)?;
+    let (_ctx, stream) = context_and_stream(device, stream)?;
+
+    // SAFETY: forwarded from the caller; ordered by `stream`.
+    let _ = unsafe {
+        bvh_kernel::trace_radio_map_planar(
+            ptr::<i32>(out_cells),
+            ptr::<f32>(out_contribs),
+            ptr::<f32>(ray_orig),
+            ptr::<f32>(ray_dir),
+            ptr::<f32>(ray_power),
+            ptr::<f32>(obj_refl),
+            ptr::<f32>(node_bounds),
+            ptr::<i32>(node_meta),
+            ptr::<f32>(tri_v0),
+            ptr::<f32>(tri_e1),
+            ptr::<f32>(tri_e2),
+            ptr::<i32>(tri_ids),
+            ptr::<f32>(plane_params),
+            nx,
+            ny,
+            max_depth,
+            max_obj_id,
+            coeff,
+        )
+        .grid((blocks, 1, 1))
+        .generics(vec![BLOCK.to_string()])
+        .async_on(&stream)
+    }
+    .map_err(|e| Error::Cuda(format!("bvh trace_radio_map_planar launch failed: {e:?}")))?;
+    Ok(())
+}
+
 /// Every kernel this module launches, for filling the shipped kernel cache.
 pub(crate) fn variants() -> Vec<Variant> {
     vec![
@@ -180,6 +244,28 @@ pub(crate) fn variants() -> Vec<Variant> {
                 "tri_e2",
             ],
         },
+        Variant {
+            ast: bvh_kernel::__module_ast_self,
+            module: "bvh_kernel",
+            function: "trace_radio_map_planar",
+            generics: vec![BLOCK.to_string()],
+            params: Vec::new(),
+            scalars: vec![
+                "out_cells",
+                "out_contribs",
+                "ray_orig",
+                "ray_dir",
+                "ray_power",
+                "obj_refl",
+                "node_bounds",
+                "node_meta",
+                "tri_v0",
+                "tri_e1",
+                "tri_e2",
+                "tri_ids",
+                "plane_params",
+            ],
+        },
     ]
 }
 
@@ -199,6 +285,6 @@ mod tests {
 
     #[test]
     fn shipped_variants_count() {
-        assert_eq!(variants().len(), 2);
+        assert_eq!(variants().len(), 3);
     }
 }

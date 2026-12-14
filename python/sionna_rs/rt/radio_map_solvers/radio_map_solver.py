@@ -9,6 +9,7 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
+from sionna_rs._ops.rt import bvh as _bvh_ops
 from sionna_rs.rt.antenna_pattern import IsoPattern
 from sionna_rs.rt.constants import PI
 from sionna_rs.rt.radio_map_solvers.mesh_radio_map import MeshRadioMap
@@ -193,6 +194,76 @@ class RadioMapSolver:
         dirs0 = fibonacci_lattice(samples_per_tx, dtype=dtype, device=device)  # [N, 3]
         solid_angle = 4.0 * PI / float(samples_per_tx)
         mat_by_obj = scene._material_per_object
+
+        if specular_reflection and not refraction:
+            # Fused Rust/CUDA multi-bounce megakernel: traces all `max_depth` bounces
+            # in a single kernel launch with zero per-bounce Python overhead.
+            max_oid = max(mat_by_obj.keys(), default=0)
+            obj_refl = torch.zeros(max_oid + 1, dtype=torch.float32, device=device)
+            # Precompute representative 45-deg specular power reflectance per object.
+            k_ref = torch.tensor([[0.70710678, 0.0, -0.70710678]], dtype=dtype, device=device)
+            n_ref = torch.tensor([[0.0, 0.0, 1.0]], dtype=dtype, device=device)
+            for oid, mat in mat_by_obj.items():
+                if mat is None:
+                    continue
+                jm = mat.eval_reflection(k_ref, n_ref, frequency=frequency)
+                obj_refl[int(oid)] = ((jm ** 2).sum() * 0.25).to(dtype=torch.float32, device=device)
+
+            plane_u = plane_rot[:, 0]
+            plane_v = plane_rot[:, 1]
+            plane_params = torch.tensor(
+                [
+                    float(plane_c[0].item()),
+                    float(plane_c[1].item()),
+                    float(plane_c[2].item()),
+                    float(plane_u[0].item()),
+                    float(plane_u[1].item()),
+                    float(plane_u[2].item()),
+                    float(plane_v[0].item()),
+                    float(plane_v[1].item()),
+                    float(plane_v[2].item()),
+                    float(plane_n[0].item()),
+                    float(plane_n[1].item()),
+                    float(plane_n[2].item()),
+                    1.0 / cs_x,
+                    1.0 / cs_y,
+                    0.5 * sx,
+                    0.5 * sy,
+                ],
+                dtype=torch.float32,
+                device=device,
+            )
+            coeff = float((wavelength ** 2) * solid_angle / (16.0 * PI * PI * cell_area))
+
+            for t_idx, tx in enumerate(scene.transmitters.values()):
+                orig = (
+                    tx.position.to(dtype=torch.float32, device=device)
+                    .unsqueeze(0)
+                    .expand(samples_per_tx, 3)
+                    .contiguous()
+                )
+                tx_rot = rotation_matrix(tx.orientation.to(dtype=dtype, device=device))
+                power = _eval_antenna_power_gain(tx_array.antenna_pattern, tx_rot, dirs0)
+                cells, contribs = _bvh_ops.trace_radio_map_planar(
+                    scene.bvh,
+                    orig,
+                    dirs0,
+                    power,
+                    obj_refl,
+                    plane_params,
+                    nx=nx,
+                    ny=ny,
+                    max_depth=max_depth,
+                    coeff=coeff,
+                )
+                cells_flat = cells.reshape(-1)
+                contribs_flat = contribs.reshape(-1).to(dtype=dtype)
+                valid_m = cells_flat >= 0
+                if bool(valid_m.any().item()):
+                    pg_flat[t_idx].scatter_add_(
+                        0, cells_flat[valid_m].long(), contribs_flat[valid_m]
+                    )
+            return
 
         for t_idx, tx in enumerate(scene.transmitters.values()):
             orig = tx.position.to(dtype=dtype, device=device).unsqueeze(0).expand(samples_per_tx, 3)

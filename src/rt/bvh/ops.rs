@@ -269,6 +269,189 @@ pub unsafe fn trace_occluded(
     }
 }
 
+/// Fused multi-bounce planar radio-map ray tracing on `device`.
+///
+/// # Safety
+/// Every pointer must be valid on `device` for the sizes documented in `cuda::trace_radio_map_planar`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn trace_radio_map_planar(
+    out_cells: *mut i32,
+    out_contribs: *mut f32,
+    ray_orig: *const f32,
+    ray_dir: *const f32,
+    ray_power: *const f32,
+    obj_refl: *const f32,
+    node_bounds: *const f32,
+    node_meta: *const i32,
+    tri_v0: *const f32,
+    tri_e1: *const f32,
+    tri_e2: *const f32,
+    tri_ids: *const i32,
+    plane_params: *const f32,
+    num_rays: usize,
+    num_nodes: usize,
+    num_tris: usize,
+    nx: i32,
+    ny: i32,
+    max_depth: i32,
+    max_obj_id: i32,
+    coeff: f32,
+    device: Device,
+) -> Result<()> {
+    if num_rays == 0 || max_depth <= 0 {
+        return Ok(());
+    }
+    let md = max_depth as usize;
+    match device {
+        Device::Cpu => {
+            let (cells, contribs) = unsafe {
+                (
+                    std::slice::from_raw_parts_mut(out_cells, num_rays * md),
+                    std::slice::from_raw_parts_mut(out_contribs, num_rays * md),
+                )
+            };
+            cells.fill(-1);
+            contribs.fill(0.0);
+            if num_nodes == 0 || num_tris == 0 {
+                return Ok(());
+            }
+            let (orig, dir, pow, refl, bounds, meta, v0, e1, e2, ids, pp) = unsafe {
+                (
+                    std::slice::from_raw_parts(ray_orig, num_rays * 3),
+                    std::slice::from_raw_parts(ray_dir, num_rays * 3),
+                    std::slice::from_raw_parts(ray_power, num_rays),
+                    std::slice::from_raw_parts(obj_refl, (max_obj_id.max(0) as usize) + 1),
+                    std::slice::from_raw_parts(node_bounds, num_nodes * 6),
+                    std::slice::from_raw_parts(node_meta, num_nodes * 3),
+                    std::slice::from_raw_parts(tri_v0, num_tris * 3),
+                    std::slice::from_raw_parts(tri_e1, num_tris * 3),
+                    std::slice::from_raw_parts(tri_e2, num_tris * 3),
+                    std::slice::from_raw_parts(tri_ids, num_tris * 2),
+                    std::slice::from_raw_parts(plane_params, 16),
+                )
+            };
+            let view = BvhView {
+                num_nodes,
+                num_tris,
+                node_bounds: bounds,
+                node_meta: meta,
+                tri_v0: v0,
+                tri_e1: e1,
+                tri_e2: e2,
+                tri_ids: ids,
+            };
+            let pc = [pp[0], pp[1], pp[2]];
+            let pu = [pp[3], pp[4], pp[5]];
+            let pv = [pp[6], pp[7], pp[8]];
+            let pn = [pp[9], pp[10], pp[11]];
+            let (inv_cs_x, inv_cs_y, half_sx, half_sy) = (pp[12], pp[13], pp[14], pp[15]);
+
+            cells
+                .par_chunks_mut(CPU_CHUNK * md)
+                .zip(contribs.par_chunks_mut(CPU_CHUNK * md))
+                .enumerate()
+                .for_each(|(c, (c_chunk, w_chunk))| {
+                    let base = c * CPU_CHUNK;
+                    let count = c_chunk.len() / md;
+                    for i in 0..count {
+                        let r = base + i;
+                        let mut o = [orig[3 * r], orig[3 * r + 1], orig[3 * r + 2]];
+                        let mut d = [dir[3 * r], dir[3 * r + 1], dir[3 * r + 2]];
+                        let mut p = pow[r];
+                        if p <= 1.0e-12 {
+                            continue;
+                        }
+                        for depth in 0..=md {
+                            let hit = trace_closest_ray_view(&view, o, d, 1.0e-3, 1.0e9);
+                            if depth >= 1 {
+                                let denom = d[0] * pn[0] + d[1] * pn[1] + d[2] * pn[2];
+                                if denom.abs() > 1.0e-6 {
+                                    let t_plane = ((pc[0] - o[0]) * pn[0]
+                                        + (pc[1] - o[1]) * pn[1]
+                                        + (pc[2] - o[2]) * pn[2])
+                                        / denom;
+                                    if t_plane > 1.0e-3 && (hit.obj_id < 0 || t_plane < hit.t) {
+                                        let px = o[0] + d[0] * t_plane - pc[0];
+                                        let py = o[1] + d[1] * t_plane - pc[1];
+                                        let pz = o[2] + d[2] * t_plane - pc[2];
+                                        let lx = px * pu[0] + py * pu[1] + pz * pu[2];
+                                        let ly = px * pv[0] + py * pv[1] + pz * pv[2];
+                                        let ix = ((lx + half_sx) * inv_cs_x).floor() as i32;
+                                        let iy = ((ly + half_sy) * inv_cs_y).floor() as i32;
+                                        if ix >= 0 && ix < nx && iy >= 0 && iy < ny {
+                                            let slot = i * md + (depth - 1);
+                                            c_chunk[slot] = iy * nx + ix;
+                                            w_chunk[slot] = coeff * p / denom.abs().max(1.0e-2);
+                                        }
+                                    }
+                                }
+                            }
+                            if depth == md || hit.obj_id < 0 {
+                                break;
+                            }
+                            let oid = hit.obj_id.clamp(0, max_obj_id) as usize;
+                            p *= refl[oid];
+                            if p <= 1.0e-12 {
+                                break;
+                            }
+                            let mut n = hit.normal;
+                            if d[0] * n[0] + d[1] * n[1] + d[2] * n[2] > 0.0 {
+                                n = [-n[0], -n[1], -n[2]];
+                            }
+                            let two_dn = 2.0 * (d[0] * n[0] + d[1] * n[1] + d[2] * n[2]);
+                            o = [
+                                o[0] + d[0] * hit.t,
+                                o[1] + d[1] * hit.t,
+                                o[2] + d[2] * hit.t,
+                            ];
+                            d = [
+                                d[0] - two_dn * n[0],
+                                d[1] - two_dn * n[1],
+                                d[2] - two_dn * n[2],
+                            ];
+                        }
+                    }
+                });
+            Ok(())
+        }
+        Device::Cuda { index, stream } => {
+            check_cuda()?;
+            #[cfg(feature = "cuda")]
+            {
+                unsafe {
+                    super::cuda::trace_radio_map_planar(
+                        out_cells as u64,
+                        out_contribs as u64,
+                        ray_orig as u64,
+                        ray_dir as u64,
+                        ray_power as u64,
+                        obj_refl as u64,
+                        node_bounds as u64,
+                        node_meta as u64,
+                        tri_v0 as u64,
+                        tri_e1 as u64,
+                        tri_e2 as u64,
+                        tri_ids as u64,
+                        plane_params as u64,
+                        num_rays,
+                        num_nodes,
+                        num_tris,
+                        nx,
+                        ny,
+                        max_depth,
+                        max_obj_id,
+                        coeff,
+                        index,
+                        stream,
+                    )
+                }
+            }
+            #[cfg(not(feature = "cuda"))]
+            unreachable!("check_cuda refuses every call without the cuda feature: {index} {stream}")
+        }
+    }
+}
+
 fn check_cuda() -> Result<()> {
     if !cfg!(feature = "cuda") {
         return Err(Error::Unsupported(
