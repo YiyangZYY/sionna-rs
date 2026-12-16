@@ -6,6 +6,7 @@ import torch
 from torch import Tensor
 
 from sionna_rs import _native
+from sionna_rs._ops.rt import bvh as _bvh_ops
 
 
 def trace_paths(
@@ -21,14 +22,11 @@ def trace_paths(
     diffuse_reflection: bool = False,
     refraction: bool = True,
 ) -> dict[str, Tensor]:
-    """Run Rust Shoot-and-Bounce + Image Method path finding on `bvh`.
+    """Run Shoot-and-Bounce + Image Method path finding on `bvh`.
 
-    Returns tensors placed on `tx_positions.device`:
-    - `vertices`: `[num_rx, num_tx, max_depth, max_paths, 3]` float32
-    - `normals`: `[num_rx, num_tx, max_depth, max_paths, 3]` float32
-    - `objects`: `[num_rx, num_tx, max_depth, max_paths]` int32 (`-1` unused)
-    - `interactions`: `[num_rx, num_tx, max_depth, max_paths]` int32 (`0` = NONE)
-    - `valid`: `[num_rx, num_tx, max_paths]` bool
+    For large specular-only GPU ray budgets (`num_samples >= 32_768`), runs the
+    Shoot-and-Bounce stage in the fused `cutile-rs` GPU megakernel (`trace_sb_chains`)
+    and refines only the deduplicated candidate chains with the Rust Image Method.
     """
     dev = tx_positions.device
     tx_cpu = tx_positions.detach().to(dtype=torch.float32, device="cpu").contiguous()
@@ -52,29 +50,72 @@ def trace_paths(
         e2 = bvh["tri_e2"].detach().to(dtype=torch.float32, device="cpu").contiguous()
         ids = bvh["tri_ids"].detach().to(dtype=torch.int32, device="cpu").contiguous()
 
-    verts_l, norms_l, objs_l, inter_l, valid_l, max_paths = (
-        _native.rt.path_solvers.trace_paths(
-            nb.data_ptr(),
-            nm.data_ptr(),
-            v0.data_ptr(),
-            e1.data_ptr(),
-            e2.data_ptr(),
-            ids.data_ptr(),
-            nb.shape[0],
-            v0.shape[0],
-            tx_cpu.data_ptr(),
-            num_tx,
-            rx_cpu.data_ptr(),
-            num_rx,
-            int(max_depth),
-            int(num_samples),
-            int(max_paths_per_pair),
-            bool(los),
-            bool(specular_reflection),
-            bool(diffuse_reflection),
-            bool(refraction),
-        )
+    use_gpu_sb = (
+        dev.type == "cuda"
+        and bvh["node_bounds"].is_cuda
+        and max_depth >= 1
+        and num_samples >= 32_768
+        and specular_reflection
+        and not diffuse_reflection
+        and not refraction
+        and v0.shape[0] > 0
     )
+
+    if use_gpu_sb:
+        gpu_chains = torch.stack(
+            [
+                _bvh_ops.trace_sb_chains(
+                    bvh, tx_cpu[t], num_rays=num_samples, max_depth=max_depth
+                )
+                for t in range(num_tx)
+            ],
+            dim=0,
+        ).to(device="cpu", dtype=torch.int32).contiguous()
+        verts_l, norms_l, objs_l, inter_l, valid_l, max_paths = (
+            _native.rt.path_solvers.refine_gpu_sb(
+                nb.data_ptr(),
+                nm.data_ptr(),
+                v0.data_ptr(),
+                e1.data_ptr(),
+                e2.data_ptr(),
+                ids.data_ptr(),
+                nb.shape[0],
+                v0.shape[0],
+                tx_cpu.data_ptr(),
+                num_tx,
+                rx_cpu.data_ptr(),
+                num_rx,
+                gpu_chains.data_ptr(),
+                int(num_samples),
+                int(max_depth),
+                int(max_paths_per_pair),
+                bool(los),
+            )
+        )
+    else:
+        verts_l, norms_l, objs_l, inter_l, valid_l, max_paths = (
+            _native.rt.path_solvers.trace_paths(
+                nb.data_ptr(),
+                nm.data_ptr(),
+                v0.data_ptr(),
+                e1.data_ptr(),
+                e2.data_ptr(),
+                ids.data_ptr(),
+                nb.shape[0],
+                v0.shape[0],
+                tx_cpu.data_ptr(),
+                num_tx,
+                rx_cpu.data_ptr(),
+                num_rx,
+                int(max_depth),
+                int(num_samples),
+                int(max_paths_per_pair),
+                bool(los),
+                bool(specular_reflection),
+                bool(diffuse_reflection),
+                bool(refraction),
+            )
+        )
 
     if max_paths == 0:
         return {

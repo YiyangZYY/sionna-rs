@@ -23,6 +23,28 @@ from sionna_rs.rt.utils.geometry import (
 from sionna_rs.rt.utils.jones import jones_vec_dot
 
 
+def _scene_requires_grad(scene) -> bool:
+    """Return True if any scene radio material or device parameter requires grad."""
+    if not torch.is_grad_enabled():
+        return False
+    for mat in scene.radio_materials.values():
+        for attr in (
+            "_relative_permittivity",
+            "_conductivity",
+            "_scattering_coefficient",
+            "_xpd_coefficient",
+            "_thickness",
+        ):
+            t = getattr(mat, attr, None)
+            if isinstance(t, torch.Tensor) and t.requires_grad:
+                return True
+    for dev_map in (scene.transmitters, scene.receivers):
+        for d in dev_map.values():
+            if d.position.requires_grad or d.orientation.requires_grad or d.velocity.requires_grad:
+                return True
+    return False
+
+
 def compute_fields(
     scene,
     traced: dict[str, Tensor],
@@ -33,9 +55,20 @@ def compute_fields(
     """Compute differentiable complex path gains, delays, angles, and Doppler shifts.
 
     Fully vectorized over all valid paths across `(num_rx, num_tx, num_paths)`.
+    For small path counts (`<= 256`) on CUDA without active autograd, evaluates
+    the field math on CPU and transfers the packed outputs back to `scene.device`
+    in one shot to avoid eager CUDA small-kernel launch overhead.
     """
     dtype = scene.dtype
-    device = scene.device
+    out_device = scene.device
+    valid_raw = traced["valid"]
+    n_valid = int(valid_raw.sum().item())
+    use_cpu_fast = (
+        out_device.type == "cuda"
+        and n_valid <= 256
+        and not _scene_requires_grad(scene)
+    )
+    device = torch.device("cpu") if use_cpu_fast else out_device
     wavelength = scene.wavelength
     frequency = scene.frequency
 
@@ -55,7 +88,7 @@ def compute_fields(
     normals = traced["normals"].to(dtype=dtype, device=device)    # [R, T, D, P, 3]
     objects = traced["objects"].to(device=device)                 # [R, T, D, P]
     interactions = traced["interactions"].to(device=device)       # [R, T, D, P]
-    valid = traced["valid"].to(device=device)                     # [R, T, P]
+    valid = valid_raw.to(device=device)                           # [R, T, P]
 
     max_depth = vertices.shape[2]
     num_paths = vertices.shape[3]
@@ -70,20 +103,19 @@ def compute_fields(
     doppler = torch.zeros((num_rx, num_tx, num_paths), dtype=dtype, device=device)
 
     r_idx, t_idx, p_idx = torch.nonzero(valid, as_tuple=True)
-    n_valid = int(r_idx.numel())
     if num_paths == 0 or n_valid == 0:
         return Paths(
-            a=(a_real, a_imag),
-            tau=tau,
-            theta_t=theta_t,
-            phi_t=phi_t,
-            theta_r=theta_r,
-            phi_r=phi_r,
-            interactions=interactions,
-            vertices=vertices,
-            objects=objects,
-            valid=valid,
-            doppler=doppler,
+            a=(a_real.to(out_device), a_imag.to(out_device)),
+            tau=tau.to(out_device),
+            theta_t=theta_t.to(out_device),
+            phi_t=phi_t.to(out_device),
+            theta_r=theta_r.to(out_device),
+            phi_r=phi_r.to(out_device),
+            interactions=interactions.to(out_device),
+            vertices=vertices.to(out_device),
+            objects=objects.to(out_device),
+            valid=valid.to(out_device),
+            doppler=doppler.to(out_device),
             synthetic_array=synthetic_array,
         )
 
@@ -275,6 +307,22 @@ def compute_fields(
 
     a_real[r_idx, :, t_idx, :, p_idx] = val_re
     a_imag[r_idx, :, t_idx, :, p_idx] = val_im
+
+    if use_cpu_fast:
+        return Paths(
+            a=(a_real.to(out_device), a_imag.to(out_device)),
+            tau=tau.to(out_device),
+            theta_t=theta_t.to(out_device),
+            phi_t=phi_t.to(out_device),
+            theta_r=theta_r.to(out_device),
+            phi_r=phi_r.to(out_device),
+            interactions=interactions.to(out_device),
+            vertices=vertices.to(out_device),
+            objects=objects.to(out_device),
+            valid=valid.to(out_device),
+            doppler=doppler.to(out_device),
+            synthetic_array=synthetic_array,
+        )
 
     return Paths(
         a=(a_real, a_imag),

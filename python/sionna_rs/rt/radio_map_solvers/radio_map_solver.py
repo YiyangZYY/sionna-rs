@@ -191,16 +191,14 @@ class RadioMapSolver:
         sx = nx * cs_x
         sy = ny * cs_y
 
-        dirs0 = fibonacci_lattice(samples_per_tx, dtype=dtype, device=device)  # [N, 3]
         solid_angle = 4.0 * PI / float(samples_per_tx)
         mat_by_obj = scene._material_per_object
 
         if specular_reflection and not refraction:
-            # Fused Rust/CUDA multi-bounce megakernel: traces all `max_depth` bounces
-            # in a single kernel launch with zero per-bounce Python overhead.
+            # Fused Rust/CUDA multi-bounce megakernel with on-chip Fibonacci generation
+            # and dummy-sink scatter_add_ (zero orig/dir VRAM allocation, zero CPU sync).
             max_oid = max(mat_by_obj.keys(), default=0)
             obj_refl = torch.zeros(max_oid + 1, dtype=torch.float32, device=device)
-            # Precompute representative 45-deg specular power reflectance per object.
             k_ref = torch.tensor([[0.70710678, 0.0, -0.70710678]], dtype=dtype, device=device)
             n_ref = torch.tensor([[0.0, 0.0, 1.0]], dtype=dtype, device=device)
             for oid, mat in mat_by_obj.items():
@@ -211,60 +209,58 @@ class RadioMapSolver:
 
             plane_u = plane_rot[:, 0]
             plane_v = plane_rot[:, 1]
-            plane_params = torch.tensor(
-                [
-                    float(plane_c[0].item()),
-                    float(plane_c[1].item()),
-                    float(plane_c[2].item()),
-                    float(plane_u[0].item()),
-                    float(plane_u[1].item()),
-                    float(plane_u[2].item()),
-                    float(plane_v[0].item()),
-                    float(plane_v[1].item()),
-                    float(plane_v[2].item()),
-                    float(plane_n[0].item()),
-                    float(plane_n[1].item()),
-                    float(plane_n[2].item()),
-                    1.0 / cs_x,
-                    1.0 / cs_y,
-                    0.5 * sx,
-                    0.5 * sy,
-                ],
-                dtype=torch.float32,
-                device=device,
-            )
+            base_pp = [
+                float(plane_c[0].item()),
+                float(plane_c[1].item()),
+                float(plane_c[2].item()),
+                float(plane_u[0].item()),
+                float(plane_u[1].item()),
+                float(plane_u[2].item()),
+                float(plane_v[0].item()),
+                float(plane_v[1].item()),
+                float(plane_v[2].item()),
+                float(plane_n[0].item()),
+                float(plane_n[1].item()),
+                float(plane_n[2].item()),
+                1.0 / cs_x,
+                1.0 / cs_y,
+                0.5 * sx,
+                0.5 * sy,
+            ]
             coeff = float((wavelength ** 2) * solid_angle / (16.0 * PI * PI * cell_area))
+            is_iso = isinstance(tx_array.antenna_pattern, IsoPattern)
+            dirs0 = None if is_iso else fibonacci_lattice(samples_per_tx, dtype=dtype, device=device)
+            num_cells = nx * ny
 
             for t_idx, tx in enumerate(scene.transmitters.values()):
-                orig = (
-                    tx.position.to(dtype=torch.float32, device=device)
-                    .unsqueeze(0)
-                    .expand(samples_per_tx, 3)
-                    .contiguous()
+                tx_p = tx.position.detach().cpu().tolist()
+                plane_params = torch.tensor(
+                    base_pp + [float(tx_p[0]), float(tx_p[1]), float(tx_p[2]), 1.0 / float(samples_per_tx)],
+                    dtype=torch.float32,
+                    device=device,
                 )
-                tx_rot = rotation_matrix(tx.orientation.to(dtype=dtype, device=device))
-                power = _eval_antenna_power_gain(tx_array.antenna_pattern, tx_rot, dirs0)
+                if is_iso:
+                    power = None
+                else:
+                    tx_rot = rotation_matrix(tx.orientation.to(dtype=dtype, device=device))
+                    power = _eval_antenna_power_gain(tx_array.antenna_pattern, tx_rot, dirs0)
                 cells, contribs = _bvh_ops.trace_radio_map_planar(
                     scene.bvh,
-                    orig,
-                    dirs0,
                     power,
                     obj_refl,
                     plane_params,
+                    num_rays=samples_per_tx,
                     nx=nx,
                     ny=ny,
                     max_depth=max_depth,
                     coeff=coeff,
                 )
-                cells_flat = cells.reshape(-1)
-                contribs_flat = contribs.reshape(-1).to(dtype=dtype)
-                valid_m = cells_flat >= 0
-                if bool(valid_m.any().item()):
-                    pg_flat[t_idx].scatter_add_(
-                        0, cells_flat[valid_m].long(), contribs_flat[valid_m]
-                    )
+                pg_pad = torch.zeros(num_cells + 1, dtype=dtype, device=device)
+                pg_pad.scatter_add_(0, cells.reshape(-1).long(), contribs.reshape(-1).to(dtype=dtype))
+                pg_flat[t_idx] = pg_flat[t_idx] + pg_pad[:num_cells]
             return
 
+        dirs0 = fibonacci_lattice(samples_per_tx, dtype=dtype, device=device)  # [N, 3]
         for t_idx, tx in enumerate(scene.transmitters.values()):
             orig = tx.position.to(dtype=dtype, device=device).unsqueeze(0).expand(samples_per_tx, 3)
             dirs = dirs0.clone()

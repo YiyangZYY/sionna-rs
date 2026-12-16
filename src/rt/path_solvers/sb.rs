@@ -366,6 +366,182 @@ pub fn trace_paths_cpu(
     }
 }
 
+/// Refines specular candidate triangle chains traced on GPU (`gpu_tris: [num_tx, num_rays, max_depth]`)
+/// via exact Image Method + LoS occlusion check on CPU.
+pub fn refine_gpu_sb_chains(
+    bvh: BvhView<'_>,
+    tx_pos: &[[f32; 3]],
+    rx_pos: &[[f32; 3]],
+    gpu_tris: &[i32],
+    num_rays: usize,
+    cfg: TraceConfig,
+) -> TracedPaths {
+    let num_tx = tx_pos.len();
+    let num_rx = rx_pos.len();
+    let max_depth = cfg.max_depth;
+
+    // 1. Deduplicate unique plane-key chains per TX from GPU-traced triangle indices.
+    let per_tx_chains: Vec<Vec<Vec<CandidateInteraction>>> = (0..num_tx)
+        .map(|t| {
+            let mut seen: HashSet<Vec<PlaneKey>> = HashSet::new();
+            let mut chains: Vec<Vec<CandidateInteraction>> = Vec::new();
+            if bvh.num_tris == 0 || max_depth == 0 {
+                return chains;
+            }
+            let tx_slice = &gpu_tris[t * num_rays * max_depth..(t + 1) * num_rays * max_depth];
+
+            // Parallel chunk scan to collect local unique triangle-index prefixes first.
+            let local_sets: Vec<HashSet<Vec<i32>>> = tx_slice
+                .par_chunks(16_384 * max_depth)
+                .map(|chunk| {
+                    let mut loc: HashSet<Vec<i32>> = HashSet::new();
+                    let n_c = chunk.len() / max_depth;
+                    for r in 0..n_c {
+                        let base = r * max_depth;
+                        let mut pref = Vec::with_capacity(max_depth);
+                        for d in 0..max_depth {
+                            let tri = chunk[base + d];
+                            if tri < 0 || (tri as usize) >= bvh.num_tris {
+                                break;
+                            }
+                            pref.push(tri);
+                            loc.insert(pref.clone());
+                        }
+                    }
+                    loc
+                })
+                .collect();
+
+            let mut unique_tri_chains: HashSet<Vec<i32>> = HashSet::new();
+            for s in local_sets {
+                unique_tri_chains.extend(s);
+            }
+
+            for tri_chain in unique_tri_chains {
+                let mut cands = Vec::with_capacity(tri_chain.len());
+                let mut keys = Vec::with_capacity(tri_chain.len());
+                for &tri in &tri_chain {
+                    let ti = tri as usize;
+                    let v0 = [
+                        bvh.tri_v0[3 * ti],
+                        bvh.tri_v0[3 * ti + 1],
+                        bvh.tri_v0[3 * ti + 2],
+                    ];
+                    let e1 = [
+                        bvh.tri_e1[3 * ti],
+                        bvh.tri_e1[3 * ti + 1],
+                        bvh.tri_e1[3 * ti + 2],
+                    ];
+                    let e2 = [
+                        bvh.tri_e2[3 * ti],
+                        bvh.tri_e2[3 * ti + 1],
+                        bvh.tri_e2[3 * ti + 2],
+                    ];
+                    let nx = e1[1] * e2[2] - e1[2] * e2[1];
+                    let ny = e1[2] * e2[0] - e1[0] * e2[2];
+                    let nz = e1[0] * e2[1] - e1[1] * e2[0];
+                    let len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-12);
+                    let normal = [nx / len, ny / len, nz / len];
+                    let obj_id = bvh.tri_ids[2 * ti];
+                    let c = CandidateInteraction {
+                        point: v0,
+                        normal,
+                        obj_id,
+                        interaction_type: INTERACTION_SPECULAR,
+                    };
+                    keys.push(PlaneKey::from_candidate(&c));
+                    cands.push(c);
+                }
+                if seen.insert(keys) {
+                    chains.push(cands);
+                }
+            }
+            chains
+        })
+        .collect();
+
+    // 2. Refine every unique chain via exact Image Method for each (rx, tx) pair.
+    let pair_paths: Vec<Vec<ValidatedPath>> = (0..num_rx * num_tx)
+        .into_par_iter()
+        .map(|pair_idx| {
+            let r = pair_idx / num_tx;
+            let t = pair_idx % num_tx;
+            let tx = tx_pos[t];
+            let rx = rx_pos[r];
+            let mut paths: Vec<ValidatedPath> = Vec::new();
+            let mut seen_verts: HashSet<Vec<(i32, i32, i32, i32)>> = HashSet::new();
+
+            if cfg.los {
+                let diff = sub3(rx, tx);
+                let dist = norm3(diff);
+                if dist > 2.0 * RAY_EPS {
+                    let dir = scale3(diff, 1.0 / dist);
+                    if !trace_occluded_ray_view(&bvh, tx, dir, RAY_EPS, dist - RAY_EPS) {
+                        paths.push(ValidatedPath {
+                            vertices: Vec::new(),
+                            normals: Vec::new(),
+                            obj_ids: Vec::new(),
+                            interactions: Vec::new(),
+                        });
+                    }
+                }
+            }
+
+            for chain in &per_tx_chains[t] {
+                if paths.len() >= cfg.max_paths_per_pair {
+                    break;
+                }
+                if let Some(vp) = refine_specular_chain(bvh, tx, rx, chain) {
+                    let vkey = path_vertex_key(&vp);
+                    if seen_verts.insert(vkey) {
+                        paths.push(vp);
+                    }
+                }
+            }
+            paths
+        })
+        .collect();
+
+    let max_paths = pair_paths.iter().map(Vec::len).max().unwrap_or(0);
+    let total_slots = num_rx * num_tx * max_depth * max_paths;
+    let mut vertices = vec![0.0f32; total_slots * 3];
+    let mut normals = vec![0.0f32; total_slots * 3];
+    let mut objects = vec![-1i32; total_slots];
+    let mut interactions = vec![INTERACTION_NONE; total_slots];
+    let mut valid = vec![0u8; num_rx * num_tx * max_paths];
+
+    for (pair_idx, paths) in pair_paths.iter().enumerate() {
+        let r = pair_idx / num_tx;
+        let t = pair_idx % num_tx;
+        for (p_idx, path) in paths.iter().enumerate() {
+            valid[(r * num_tx + t) * max_paths + p_idx] = 1;
+            for d in 0..path.vertices.len().min(max_depth) {
+                let slot = (((r * num_tx + t) * max_depth + d) * max_paths) + p_idx;
+                vertices[slot * 3] = path.vertices[d][0];
+                vertices[slot * 3 + 1] = path.vertices[d][1];
+                vertices[slot * 3 + 2] = path.vertices[d][2];
+                normals[slot * 3] = path.normals[d][0];
+                normals[slot * 3 + 1] = path.normals[d][1];
+                normals[slot * 3 + 2] = path.normals[d][2];
+                objects[slot] = path.obj_ids[d];
+                interactions[slot] = path.interactions[d];
+            }
+        }
+    }
+
+    TracedPaths {
+        num_rx,
+        num_tx,
+        max_depth,
+        max_paths,
+        vertices,
+        normals,
+        objects,
+        interactions,
+        valid,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

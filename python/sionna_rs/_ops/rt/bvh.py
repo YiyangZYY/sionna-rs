@@ -368,8 +368,6 @@ def trace_occluded(
 
 @torch.library.custom_op("sionna_rs::bvh_trace_radio_map_planar", mutates_args=())
 def _bvh_trace_radio_map_planar(
-    orig: Tensor,
-    direction: Tensor,
     power: Tensor,
     obj_refl: Tensor,
     node_bounds: Tensor,
@@ -379,25 +377,26 @@ def _bvh_trace_radio_map_planar(
     tri_e2: Tensor,
     tri_ids: Tensor,
     plane_params: Tensor,
+    num_rays: int,
     nx: int,
     ny: int,
     max_depth: int,
     max_obj_id: int,
+    iso_power: int,
     coeff: float,
 ) -> tuple[Tensor, Tensor]:
-    num_rays = orig.shape[0]
     num_nodes = node_bounds.shape[0]
     num_tris = tri_v0.shape[0]
-    device = orig.device
+    device = plane_params.device
+    sink = nx * ny
     if num_rays == 0 or max_depth <= 0 or num_nodes == 0 or num_tris == 0:
         return (
-            torch.full((num_rays, max(max_depth, 0)), -1, dtype=torch.int32, device=device),
+            torch.full((num_rays, max(max_depth, 0)), sink, dtype=torch.int32, device=device),
             torch.zeros((num_rays, max(max_depth, 0)), dtype=torch.float32, device=device),
         )
 
-    orig_p = padded(aligned(orig), fill=0.0)
-    dir_p = padded(aligned(direction), fill=1.0)
-    pow_p = padded(aligned(power), fill=0.0)
+    m = ((num_rays + 63) // 64) * 64
+    pow_p = padded(aligned(power), fill=0.0) if iso_power == 0 else aligned(power)
     refl_a = aligned(obj_refl)
     nb = aligned(node_bounds)
     nm = aligned(node_meta)
@@ -407,15 +406,12 @@ def _bvh_trace_radio_map_planar(
     ids = aligned(tri_ids)
     pp = aligned(plane_params)
 
-    m = orig_p.shape[0]
-    out_cells = torch.full((m, max_depth), -1, dtype=torch.int32, device=device)
-    out_contribs = torch.zeros((m, max_depth), dtype=torch.float32, device=device)
+    out_cells = torch.empty((m, max_depth), dtype=torch.int32, device=device)
+    out_contribs = torch.empty((m, max_depth), dtype=torch.float32, device=device)
 
     _native_mod().trace_radio_map_planar(
         out_cells.data_ptr(),
         out_contribs.data_ptr(),
-        orig_p.data_ptr(),
-        dir_p.data_ptr(),
         pow_p.data_ptr(),
         refl_a.data_ptr(),
         nb.data_ptr(),
@@ -426,22 +422,22 @@ def _bvh_trace_radio_map_planar(
         ids.data_ptr(),
         pp.data_ptr(),
         m,
+        int(num_rays),
         num_nodes,
         num_tris,
         int(nx),
         int(ny),
         int(max_depth),
         int(max_obj_id),
+        int(iso_power),
         float(coeff),
-        *raw(orig_p),
+        *raw(pp),
     )
     return out_cells[:num_rays], out_contribs[:num_rays]
 
 
 @_bvh_trace_radio_map_planar.register_fake
 def _(
-    orig,
-    direction,
     power,
     obj_refl,
     node_bounds,
@@ -451,42 +447,44 @@ def _(
     tri_e2,
     tri_ids,
     plane_params,
+    num_rays,
     nx,
     ny,
     max_depth,
     max_obj_id,
+    iso_power,
     coeff,
 ):
-    num_rays = orig.shape[0]
     return (
-        orig.new_empty((num_rays, max_depth), dtype=torch.int32),
-        orig.new_empty((num_rays, max_depth), dtype=torch.float32),
+        plane_params.new_empty((num_rays, max_depth), dtype=torch.int32),
+        plane_params.new_empty((num_rays, max_depth), dtype=torch.float32),
     )
 
 
 def trace_radio_map_planar(
     bvh: dict[str, Tensor],
-    orig: Tensor,
-    dir: Tensor,
-    power: Tensor,
+    power: Tensor | None,
     obj_refl: Tensor,
     plane_params: Tensor,
     *,
+    num_rays: int,
     nx: int,
     ny: int,
     max_depth: int,
     coeff: float,
 ) -> tuple[Tensor, Tensor]:
-    """Fused multi-bounce specular planar radio-map kernel (CPU + CUDA)."""
-    orig_f = orig.reshape(-1, 3).to(dtype=torch.float32).contiguous()
-    dir_f = dir.reshape(-1, 3).to(dtype=torch.float32).contiguous()
-    pow_f = power.reshape(-1).to(dtype=torch.float32).contiguous()
+    """Fused multi-bounce specular planar radio-map kernel with on-chip Fibonacci rays."""
+    dev = plane_params.device
+    if power is None:
+        pow_f = torch.ones(1, dtype=torch.float32, device=dev)
+        iso_power = 1
+    else:
+        pow_f = power.reshape(-1).to(dtype=torch.float32).contiguous()
+        iso_power = 0
     refl_f = obj_refl.reshape(-1).to(dtype=torch.float32).contiguous()
-    pp_f = plane_params.reshape(16).to(dtype=torch.float32).contiguous()
+    pp_f = plane_params.reshape(20).to(dtype=torch.float32).contiguous()
     max_obj_id = max(int(refl_f.shape[0]) - 1, 0)
     return _bvh_trace_radio_map_planar(
-        orig_f,
-        dir_f,
         pow_f,
         refl_f,
         bvh["node_bounds"],
@@ -496,9 +494,56 @@ def trace_radio_map_planar(
         bvh["tri_e2"],
         bvh["tri_ids"],
         pp_f,
+        int(num_rays),
         nx,
         ny,
         max_depth,
         max_obj_id,
+        iso_power,
         coeff,
     )
+
+
+def trace_sb_chains(
+    bvh: dict[str, Tensor],
+    tx_pos: Tensor,
+    *,
+    num_rays: int,
+    max_depth: int,
+) -> Tensor:
+    """Trace `num_rays` specular bounce chains from `tx_pos [3]` on GPU/CPU.
+
+    Returns `out_tris [num_rays, max_depth]` int32 (`-1` on miss).
+    """
+    dev = bvh["node_bounds"].device
+    num_nodes = bvh["node_bounds"].shape[0]
+    num_tris = bvh["tri_v0"].shape[0]
+    if num_rays == 0 or max_depth <= 0 or num_nodes == 0 or num_tris == 0:
+        return torch.full((num_rays, max(max_depth, 0)), -1, dtype=torch.int32, device=dev)
+
+    m = ((num_rays + 63) // 64) * 64
+    out_tris = torch.empty((m, max_depth), dtype=torch.int32, device=dev)
+    nb = aligned(bvh["node_bounds"])
+    nm = aligned(bvh["node_meta"])
+    v0 = aligned(bvh["tri_v0"])
+    e1 = aligned(bvh["tri_e1"])
+    e2 = aligned(bvh["tri_e2"])
+    tx_l = tx_pos.detach().cpu().tolist()
+    _native_mod().trace_sb_chains(
+        out_tris.data_ptr(),
+        nb.data_ptr(),
+        nm.data_ptr(),
+        v0.data_ptr(),
+        e1.data_ptr(),
+        e2.data_ptr(),
+        m,
+        int(num_rays),
+        num_nodes,
+        num_tris,
+        float(tx_l[0]),
+        float(tx_l[1]),
+        float(tx_l[2]),
+        int(max_depth),
+        *raw(nb),
+    )
+    return out_tris[:num_rays]

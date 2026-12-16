@@ -269,7 +269,7 @@ pub unsafe fn trace_occluded(
     }
 }
 
-/// Fused multi-bounce planar radio-map ray tracing on `device`.
+/// Fused multi-bounce planar radio-map ray tracing on `device` with on-chip Fibonacci generation.
 ///
 /// # Safety
 /// Every pointer must be valid on `device` for the sizes documented in `cuda::trace_radio_map_planar`.
@@ -277,8 +277,6 @@ pub unsafe fn trace_occluded(
 pub unsafe fn trace_radio_map_planar(
     out_cells: *mut i32,
     out_contribs: *mut f32,
-    ray_orig: *const f32,
-    ray_dir: *const f32,
     ray_power: *const f32,
     obj_refl: *const f32,
     node_bounds: *const f32,
@@ -288,38 +286,43 @@ pub unsafe fn trace_radio_map_planar(
     tri_e2: *const f32,
     tri_ids: *const i32,
     plane_params: *const f32,
-    num_rays: usize,
+    num_rays_padded: usize,
+    num_rays_logical: usize,
     num_nodes: usize,
     num_tris: usize,
     nx: i32,
     ny: i32,
     max_depth: i32,
     max_obj_id: i32,
+    iso_power: i32,
     coeff: f32,
     device: Device,
 ) -> Result<()> {
-    if num_rays == 0 || max_depth <= 0 {
+    if num_rays_logical == 0 || max_depth <= 0 {
         return Ok(());
     }
     let md = max_depth as usize;
+    let sink_cell = nx * ny;
     match device {
         Device::Cpu => {
             let (cells, contribs) = unsafe {
                 (
-                    std::slice::from_raw_parts_mut(out_cells, num_rays * md),
-                    std::slice::from_raw_parts_mut(out_contribs, num_rays * md),
+                    std::slice::from_raw_parts_mut(out_cells, num_rays_padded * md),
+                    std::slice::from_raw_parts_mut(out_contribs, num_rays_padded * md),
                 )
             };
-            cells.fill(-1);
+            cells.fill(sink_cell);
             contribs.fill(0.0);
             if num_nodes == 0 || num_tris == 0 {
                 return Ok(());
             }
-            let (orig, dir, pow, refl, bounds, meta, v0, e1, e2, ids, pp) = unsafe {
+            let (pow_s, refl, bounds, meta, v0, e1, e2, ids, pp) = unsafe {
                 (
-                    std::slice::from_raw_parts(ray_orig, num_rays * 3),
-                    std::slice::from_raw_parts(ray_dir, num_rays * 3),
-                    std::slice::from_raw_parts(ray_power, num_rays),
+                    if iso_power != 0 {
+                        &[][..]
+                    } else {
+                        std::slice::from_raw_parts(ray_power, num_rays_logical)
+                    },
                     std::slice::from_raw_parts(obj_refl, (max_obj_id.max(0) as usize) + 1),
                     std::slice::from_raw_parts(node_bounds, num_nodes * 6),
                     std::slice::from_raw_parts(node_meta, num_nodes * 3),
@@ -327,7 +330,7 @@ pub unsafe fn trace_radio_map_planar(
                     std::slice::from_raw_parts(tri_e1, num_tris * 3),
                     std::slice::from_raw_parts(tri_e2, num_tris * 3),
                     std::slice::from_raw_parts(tri_ids, num_tris * 2),
-                    std::slice::from_raw_parts(plane_params, 16),
+                    std::slice::from_raw_parts(plane_params, 20),
                 )
             };
             let view = BvhView {
@@ -345,19 +348,26 @@ pub unsafe fn trace_radio_map_planar(
             let pv = [pp[6], pp[7], pp[8]];
             let pn = [pp[9], pp[10], pp[11]];
             let (inv_cs_x, inv_cs_y, half_sx, half_sy) = (pp[12], pp[13], pp[14], pp[15]);
+            let tx_o = [pp[16], pp[17], pp[18]];
+            let inv_n = pp[19];
+            let golden_angle: f32 = 2.399_963_1;
 
-            cells
+            cells[..num_rays_logical * md]
                 .par_chunks_mut(CPU_CHUNK * md)
-                .zip(contribs.par_chunks_mut(CPU_CHUNK * md))
+                .zip(contribs[..num_rays_logical * md].par_chunks_mut(CPU_CHUNK * md))
                 .enumerate()
                 .for_each(|(c, (c_chunk, w_chunk))| {
                     let base = c * CPU_CHUNK;
                     let count = c_chunk.len() / md;
                     for i in 0..count {
                         let r = base + i;
-                        let mut o = [orig[3 * r], orig[3 * r + 1], orig[3 * r + 2]];
-                        let mut d = [dir[3 * r], dir[3 * r + 1], dir[3 * r + 2]];
-                        let mut p = pow[r];
+                        let rf = r as f32;
+                        let fy = 1.0 - 2.0 * (rf + 0.5) * inv_n;
+                        let fr = (1.0 - fy * fy).max(0.0).sqrt();
+                        let fphi = rf * golden_angle;
+                        let mut o = tx_o;
+                        let mut d = [fr * fphi.cos(), fy, fr * fphi.sin()];
+                        let mut p = if iso_power != 0 { 1.0 } else { pow_s[r] };
                         if p <= 1.0e-12 {
                             continue;
                         }
@@ -422,8 +432,6 @@ pub unsafe fn trace_radio_map_planar(
                     super::cuda::trace_radio_map_planar(
                         out_cells as u64,
                         out_contribs as u64,
-                        ray_orig as u64,
-                        ray_dir as u64,
                         ray_power as u64,
                         obj_refl as u64,
                         node_bounds as u64,
@@ -433,14 +441,142 @@ pub unsafe fn trace_radio_map_planar(
                         tri_e2 as u64,
                         tri_ids as u64,
                         plane_params as u64,
-                        num_rays,
+                        num_rays_padded,
+                        num_rays_logical as i32,
                         num_nodes,
                         num_tris,
                         nx,
                         ny,
                         max_depth,
                         max_obj_id,
+                        iso_power,
                         coeff,
+                        index,
+                        stream,
+                    )
+                }
+            }
+            #[cfg(not(feature = "cuda"))]
+            unreachable!("check_cuda refuses every call without the cuda feature: {index} {stream}")
+        }
+    }
+}
+
+/// Fused Shoot-and-Bounce specular chain tracing on `device`.
+///
+/// # Safety
+/// Every pointer must be valid on `device` for the sizes documented in `cuda::trace_sb_chains`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn trace_sb_chains(
+    out_tris: *mut i32,
+    node_bounds: *const f32,
+    node_meta: *const i32,
+    tri_v0: *const f32,
+    tri_e1: *const f32,
+    tri_e2: *const f32,
+    num_rays_padded: usize,
+    num_rays_logical: usize,
+    num_nodes: usize,
+    num_tris: usize,
+    tx_x: f32,
+    tx_y: f32,
+    tx_z: f32,
+    max_depth: i32,
+    device: Device,
+) -> Result<()> {
+    if num_rays_logical == 0 || max_depth <= 0 {
+        return Ok(());
+    }
+    match device {
+        Device::Cpu => {
+            let md = max_depth as usize;
+            let out = unsafe { std::slice::from_raw_parts_mut(out_tris, num_rays_padded * md) };
+            out.fill(-1);
+            if num_nodes == 0 || num_tris == 0 {
+                return Ok(());
+            }
+            let (bounds, meta, v0, e1, e2) = unsafe {
+                (
+                    std::slice::from_raw_parts(node_bounds, num_nodes * 6),
+                    std::slice::from_raw_parts(node_meta, num_nodes * 3),
+                    std::slice::from_raw_parts(tri_v0, num_tris * 3),
+                    std::slice::from_raw_parts(tri_e1, num_tris * 3),
+                    std::slice::from_raw_parts(tri_e2, num_tris * 3),
+                )
+            };
+            let fake_ids = vec![0i32; num_tris * 2];
+            let view = BvhView {
+                num_nodes,
+                num_tris,
+                node_bounds: bounds,
+                node_meta: meta,
+                tri_v0: v0,
+                tri_e1: e1,
+                tri_e2: e2,
+                tri_ids: &fake_ids,
+            };
+            let inv_n = 1.0f32 / (num_rays_logical as f32);
+            let golden_angle: f32 = 2.399_963_1;
+            out[..num_rays_logical * md]
+                .par_chunks_mut(CPU_CHUNK * md)
+                .enumerate()
+                .for_each(|(c, chunk)| {
+                    let base = c * CPU_CHUNK;
+                    let count = chunk.len() / md;
+                    for i in 0..count {
+                        let rf = (base + i) as f32;
+                        let fy = 1.0 - 2.0 * (rf + 0.5) * inv_n;
+                        let fr = (1.0 - fy * fy).max(0.0).sqrt();
+                        let fphi = rf * golden_angle;
+                        let mut o = [tx_x, tx_y, tx_z];
+                        let mut d = [fr * fphi.cos(), fy, fr * fphi.sin()];
+                        for depth in 0..md {
+                            let hit = trace_closest_ray_view(&view, o, d, 1.0e-3, 1.0e9);
+                            if hit.prim_id < 0 {
+                                break;
+                            }
+                            // prim_id is not raw tri_idx here, so CPU path uses trace_paths_cpu directly.
+                            chunk[i * md + depth] = hit.prim_id;
+                            let mut n = hit.normal;
+                            if d[0] * n[0] + d[1] * n[1] + d[2] * n[2] > 0.0 {
+                                n = [-n[0], -n[1], -n[2]];
+                            }
+                            let two_dn = 2.0 * (d[0] * n[0] + d[1] * n[1] + d[2] * n[2]);
+                            o = [
+                                o[0] + d[0] * hit.t,
+                                o[1] + d[1] * hit.t,
+                                o[2] + d[2] * hit.t,
+                            ];
+                            d = [
+                                d[0] - two_dn * n[0],
+                                d[1] - two_dn * n[1],
+                                d[2] - two_dn * n[2],
+                            ];
+                        }
+                    }
+                });
+            Ok(())
+        }
+        Device::Cuda { index, stream } => {
+            check_cuda()?;
+            #[cfg(feature = "cuda")]
+            {
+                unsafe {
+                    super::cuda::trace_sb_chains(
+                        out_tris as u64,
+                        node_bounds as u64,
+                        node_meta as u64,
+                        tri_v0 as u64,
+                        tri_e1 as u64,
+                        tri_e2 as u64,
+                        num_rays_padded,
+                        num_rays_logical as i32,
+                        num_nodes,
+                        num_tris,
+                        tx_x,
+                        tx_y,
+                        tx_z,
+                        max_depth,
                         index,
                         stream,
                     )
