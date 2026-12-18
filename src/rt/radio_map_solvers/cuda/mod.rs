@@ -1,0 +1,119 @@
+//! Launching the planar radio-map cutile-rs kernel on PyTorch's memory and stream.
+
+mod planar;
+
+use crate::cuda::BLOCK;
+use crate::cuda::borrow::context_and_stream;
+use crate::cuda::kernel_cache::Variant;
+use crate::{Error, Result};
+use cutile::cuda_async::device_buffer::DevicePointer;
+use cutile::prelude::*;
+use planar::planar_radio_map_kernel;
+
+fn ptr<T>(p: u64) -> DevicePointer<T> {
+    unsafe { DevicePointer::from_cu_deviceptr(p) }
+}
+
+fn check(num_rays: usize, num_nodes: usize, num_tris: usize) -> Result<u32> {
+    if num_rays == 0 || !num_rays.is_multiple_of(BLOCK) {
+        return Err(Error::Invalid(format!(
+            "num_rays must be a positive multiple of {BLOCK}, got {num_rays}"
+        )));
+    }
+    if num_nodes == 0 || num_tris == 0 {
+        return Err(Error::Invalid(
+            "BVH must contain at least one node and one triangle".into(),
+        ));
+    }
+    Ok((num_rays / BLOCK) as u32)
+}
+
+/// Queues the fused multi-bounce planar radio-map kernel on `stream`.
+///
+/// # Safety
+/// Every pointer must be a live device buffer on GPU `device`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn trace_radio_map_planar(
+    out_cells: u64,
+    out_contribs: u64,
+    ray_power: u64,
+    obj_refl: u64,
+    node_bounds: u64,
+    node_meta: u64,
+    tri_v0: u64,
+    tri_e1: u64,
+    tri_e2: u64,
+    tri_ids: u64,
+    plane_params: u64,
+    num_rays_padded: usize,
+    num_rays_logical: i32,
+    num_nodes: usize,
+    num_tris: usize,
+    nx: i32,
+    ny: i32,
+    max_depth: i32,
+    max_obj_id: i32,
+    iso_power: i32,
+    coeff: f32,
+    device: usize,
+    stream: u64,
+) -> Result<()> {
+    let blocks = check(num_rays_padded, num_nodes, num_tris)?;
+    let (_ctx, stream) = context_and_stream(device, stream)?;
+
+    let _ = unsafe {
+        planar_radio_map_kernel::trace_radio_map_planar(
+            ptr::<i32>(out_cells),
+            ptr::<f32>(out_contribs),
+            ptr::<f32>(ray_power),
+            ptr::<f32>(obj_refl),
+            ptr::<f32>(node_bounds),
+            ptr::<i32>(node_meta),
+            ptr::<f32>(tri_v0),
+            ptr::<f32>(tri_e1),
+            ptr::<f32>(tri_e2),
+            ptr::<i32>(tri_ids),
+            ptr::<f32>(plane_params),
+            nx,
+            ny,
+            max_depth,
+            max_obj_id,
+            iso_power,
+            num_rays_logical,
+            coeff,
+        )
+        .grid((blocks, 1, 1))
+        .generics(vec![BLOCK.to_string()])
+        .async_on(&stream)
+    }
+    .map_err(|e| {
+        Error::Cuda(format!(
+            "radio_map trace_radio_map_planar launch failed: {e:?}"
+        ))
+    })?;
+    Ok(())
+}
+
+/// Every kernel this module launches, for filling the shipped kernel cache.
+pub(crate) fn variants() -> Vec<Variant> {
+    vec![Variant {
+        ast: planar_radio_map_kernel::__module_ast_self,
+        module: "planar_radio_map_kernel",
+        function: "trace_radio_map_planar",
+        generics: vec![BLOCK.to_string()],
+        params: Vec::new(),
+        scalars: vec![
+            "out_cells",
+            "out_contribs",
+            "ray_power",
+            "obj_refl",
+            "node_bounds",
+            "node_meta",
+            "tri_v0",
+            "tri_e1",
+            "tri_e2",
+            "tri_ids",
+            "plane_params",
+        ],
+    }]
+}

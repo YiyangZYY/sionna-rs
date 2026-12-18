@@ -6,7 +6,52 @@ import torch
 from torch import Tensor
 
 from sionna_rs import _native
-from sionna_rs._ops.rt import bvh as _bvh_ops
+from sionna_rs._ops.launch import aligned, raw
+
+
+def trace_sb_chains(
+    bvh: dict[str, Tensor],
+    tx_pos: Tensor,
+    *,
+    num_rays: int,
+    max_depth: int,
+) -> Tensor:
+    """Trace `num_rays` specular bounce chains from `tx_pos [3]` on GPU/CPU.
+
+    Returns `out_tris [num_rays, max_depth]` int32 (`-1` on miss).
+    """
+    dev = bvh["node_bounds"].device
+    num_nodes = bvh["node_bounds"].shape[0]
+    num_tris = bvh["tri_v0"].shape[0]
+    if num_rays == 0 or max_depth <= 0 or num_nodes == 0 or num_tris == 0:
+        return torch.full((num_rays, max(max_depth, 0)), -1, dtype=torch.int32, device=dev)
+
+    m = ((num_rays + 63) // 64) * 64
+    out_tris = torch.empty((m, max_depth), dtype=torch.int32, device=dev)
+    nb = aligned(bvh["node_bounds"])
+    nm = aligned(bvh["node_meta"])
+    v0 = aligned(bvh["tri_v0"])
+    e1 = aligned(bvh["tri_e1"])
+    e2 = aligned(bvh["tri_e2"])
+    tx_l = tx_pos.detach().cpu().tolist()
+    _native.rt.path_solvers.trace_sb_chains(
+        out_tris.data_ptr(),
+        nb.data_ptr(),
+        nm.data_ptr(),
+        v0.data_ptr(),
+        e1.data_ptr(),
+        e2.data_ptr(),
+        m,
+        int(num_rays),
+        num_nodes,
+        num_tris,
+        float(tx_l[0]),
+        float(tx_l[1]),
+        float(tx_l[2]),
+        int(max_depth),
+        *raw(nb),
+    )
+    return out_tris[:num_rays]
 
 
 def trace_paths(
@@ -64,7 +109,7 @@ def trace_paths(
     if use_gpu_sb:
         gpu_chains = torch.stack(
             [
-                _bvh_ops.trace_sb_chains(
+                trace_sb_chains(
                     bvh, tx_cpu[t], num_rays=num_samples, max_depth=max_depth
                 )
                 for t in range(num_tx)

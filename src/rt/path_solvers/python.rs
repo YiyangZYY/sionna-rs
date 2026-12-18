@@ -1,14 +1,17 @@
-//! `_native.rt.path_solvers`: Rust Shoot-and-Bounce + Image Method path finder.
+//! `_native.rt.path_solvers`: PyO3 boundary for Shoot-and-Bounce + Image Method.
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use super::sb::{TraceConfig, refine_gpu_sb_chains, trace_paths_cpu};
+use super::ops;
+use super::sb::TraceConfig;
+use crate::python::{device, py_err};
 use crate::rt::bvh::BvhView;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(trace_paths, m)?)?;
-    m.add_function(wrap_pyfunction!(refine_gpu_sb, m)?)
+    m.add_function(wrap_pyfunction!(refine_gpu_sb, m)?)?;
+    m.add_function(wrap_pyfunction!(trace_sb_chains, m)?)
 }
 
 type TracePathsResult = (Vec<f32>, Vec<f32>, Vec<i32>, Vec<i32>, Vec<u8>, usize);
@@ -104,7 +107,9 @@ fn trace_paths(
         refraction,
     };
 
-    let out = py.detach(|| trace_paths_cpu(bvh, &tx_pos, &rx_pos, cfg));
+    let out = py
+        .detach(|| ops::trace_paths(bvh, &tx_pos, &rx_pos, cfg))
+        .map_err(py_err)?;
     Ok((
         out.vertices,
         out.normals,
@@ -201,7 +206,9 @@ fn refine_gpu_sb(
         diffuse_reflection: false,
         refraction: false,
     };
-    let out = py.detach(|| refine_gpu_sb_chains(bvh, &tx_pos, &rx_pos, gpu_tris, num_rays, cfg));
+    let out = py
+        .detach(|| ops::refine_gpu_sb(bvh, &tx_pos, &rx_pos, gpu_tris, num_rays, cfg))
+        .map_err(py_err)?;
     Ok((
         out.vertices,
         out.normals,
@@ -210,4 +217,56 @@ fn refine_gpu_sb(
         out.valid,
         out.max_paths,
     ))
+}
+
+/// Fused Shoot-and-Bounce specular candidate chain tracing into `out_tris`.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn trace_sb_chains(
+    py: Python<'_>,
+    out_tris: usize,
+    node_bounds: usize,
+    node_meta: usize,
+    tri_v0: usize,
+    tri_e1: usize,
+    tri_e2: usize,
+    num_rays_padded: usize,
+    num_rays_logical: usize,
+    num_nodes: usize,
+    num_tris: usize,
+    tx_x: f32,
+    tx_y: f32,
+    tx_z: f32,
+    max_depth: i32,
+    dtype: &str,
+    device_type: &str,
+    device_index: usize,
+    stream: u64,
+) -> PyResult<()> {
+    if dtype != "float32" {
+        return Err(PyValueError::new_err(format!(
+            "path_solvers trace_sb_chains requires float32, got {dtype}"
+        )));
+    }
+    let dev = device(device_type, device_index, stream)?;
+    py.detach(|| unsafe {
+        ops::trace_sb_chains(
+            out_tris as *mut i32,
+            node_bounds as *const f32,
+            node_meta as *const i32,
+            tri_v0 as *const f32,
+            tri_e1 as *const f32,
+            tri_e2 as *const f32,
+            num_rays_padded,
+            num_rays_logical,
+            num_nodes,
+            num_tris,
+            tx_x,
+            tx_y,
+            tx_z,
+            max_depth,
+            dev,
+        )
+    })
+    .map_err(py_err)
 }

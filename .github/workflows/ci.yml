@@ -38,5 +38,27 @@ jobs:
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install maturin
           (cd python && maturin build --release --out ../wheels)
-          pip install wheels/*.whl pytest numpy
-      - run: pytest python/tests
+          pip install wheels/*.whl pytest numpy "scipy>=1.11" "matplotlib>=3.8"
+      - name: Verify zero runtime dependency on sionna/mitsuba/drjit
+        run: |
+          python -c "
+          import ast, pathlib, sys
+          forbidden = {'sionna', 'mitsuba', 'drjit'}
+          bad = []
+          for p in pathlib.Path('python/sionna_rs').rglob('*.py'):
+              tree = ast.parse(p.read_text(encoding='utf-8'), filename=str(p))
+              for n in ast.walk(tree):
+                  if isinstance(n, ast.Import):
+                      for a in n.names:
+                          if a.name.split('.')[0] in forbidden:
+                              bad.append((str(p), a.name))
+                  elif isinstance(n, ast.ImportFrom) and n.module:
+                      if n.module.split('.')[0] in forbidden:
+                          bad.append((str(p), n.module))
+          assert not bad, f'Forbidden runtime imports: {bad}'
+          print('Import hygiene check passed.')
+          "
+      - name: Run Python tests (CPU)
+        env:
+          MPLBACKEND: Agg
+        run: pytest python/tests

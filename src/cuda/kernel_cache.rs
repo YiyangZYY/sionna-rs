@@ -63,6 +63,8 @@ fn variants() -> Vec<Variant> {
     out.extend(crate::sys::scheduling::cuda::variants());
     out.extend(crate::sys::topology::cuda::variants());
     out.extend(crate::rt::bvh::cuda::variants());
+    out.extend(crate::rt::path_solvers::cuda::variants());
+    out.extend(crate::rt::radio_map_solvers::cuda::variants());
     out
 }
 

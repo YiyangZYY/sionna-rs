@@ -11,9 +11,7 @@ type BuiltBvhBuffers = (Vec<f32>, Vec<i32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<i3
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(build_bvh, m)?)?;
     m.add_function(wrap_pyfunction!(trace_closest, m)?)?;
-    m.add_function(wrap_pyfunction!(trace_occluded, m)?)?;
-    m.add_function(wrap_pyfunction!(trace_radio_map_planar, m)?)?;
-    m.add_function(wrap_pyfunction!(trace_sb_chains, m)?)
+    m.add_function(wrap_pyfunction!(trace_occluded, m)?)
 }
 
 /// Builds a flattened SAH-binned pre-order BVH on CPU from contiguous tensors:
@@ -177,124 +175,6 @@ fn trace_occluded(
             num_tris,
             t_min,
             t_max,
-            dev,
-        )
-    })
-    .map_err(py_err)
-}
-
-/// Fused multi-bounce planar radio-map ray tracing into `out_cells` and `out_contribs`.
-#[pyfunction]
-#[allow(clippy::too_many_arguments)]
-fn trace_radio_map_planar(
-    py: Python<'_>,
-    out_cells: usize,
-    out_contribs: usize,
-    ray_power: usize,
-    obj_refl: usize,
-    node_bounds: usize,
-    node_meta: usize,
-    tri_v0: usize,
-    tri_e1: usize,
-    tri_e2: usize,
-    tri_ids: usize,
-    plane_params: usize,
-    num_rays_padded: usize,
-    num_rays_logical: usize,
-    num_nodes: usize,
-    num_tris: usize,
-    nx: i32,
-    ny: i32,
-    max_depth: i32,
-    max_obj_id: i32,
-    iso_power: i32,
-    coeff: f32,
-    dtype: &str,
-    device_type: &str,
-    device_index: usize,
-    stream: u64,
-) -> PyResult<()> {
-    if dtype != "float32" {
-        return Err(PyValueError::new_err(format!(
-            "bvh trace_radio_map_planar requires float32, got {dtype}"
-        )));
-    }
-    let dev = device(device_type, device_index, stream)?;
-    py.detach(|| unsafe {
-        ops::trace_radio_map_planar(
-            out_cells as *mut i32,
-            out_contribs as *mut f32,
-            ray_power as *const f32,
-            obj_refl as *const f32,
-            node_bounds as *const f32,
-            node_meta as *const i32,
-            tri_v0 as *const f32,
-            tri_e1 as *const f32,
-            tri_e2 as *const f32,
-            tri_ids as *const i32,
-            plane_params as *const f32,
-            num_rays_padded,
-            num_rays_logical,
-            num_nodes,
-            num_tris,
-            nx,
-            ny,
-            max_depth,
-            max_obj_id,
-            iso_power,
-            coeff,
-            dev,
-        )
-    })
-    .map_err(py_err)
-}
-
-/// Fused Shoot-and-Bounce specular candidate chain tracing into `out_tris`.
-#[pyfunction]
-#[allow(clippy::too_many_arguments)]
-fn trace_sb_chains(
-    py: Python<'_>,
-    out_tris: usize,
-    node_bounds: usize,
-    node_meta: usize,
-    tri_v0: usize,
-    tri_e1: usize,
-    tri_e2: usize,
-    num_rays_padded: usize,
-    num_rays_logical: usize,
-    num_nodes: usize,
-    num_tris: usize,
-    tx_x: f32,
-    tx_y: f32,
-    tx_z: f32,
-    max_depth: i32,
-    dtype: &str,
-    device_type: &str,
-    device_index: usize,
-    stream: u64,
-) -> PyResult<()> {
-    if dtype != "float32" {
-        return Err(PyValueError::new_err(format!(
-            "bvh trace_sb_chains requires float32, got {dtype}"
-        )));
-    }
-    let dev = device(device_type, device_index, stream)?;
-    py.detach(|| unsafe {
-        ops::trace_sb_chains(
-            out_tris as *mut i32,
-            node_bounds as *const f32,
-            node_meta as *const i32,
-            tri_v0 as *const f32,
-            tri_e1 as *const f32,
-            tri_e2 as *const f32,
-            num_rays_padded,
-            num_rays_logical,
-            num_nodes,
-            num_tris,
-            tx_x,
-            tx_y,
-            tx_z,
-            max_depth,
             dev,
         )
     })

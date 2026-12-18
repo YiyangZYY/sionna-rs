@@ -9,7 +9,7 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
-from sionna_rs._ops.rt import bvh as _bvh_ops
+from sionna_rs._ops.rt import radio_map_solvers as _radio_map_ops
 from sionna_rs.rt.antenna_pattern import IsoPattern
 from sionna_rs.rt.constants import PI
 from sionna_rs.rt.radio_map_solvers.mesh_radio_map import MeshRadioMap
@@ -244,7 +244,7 @@ class RadioMapSolver:
                 else:
                     tx_rot = rotation_matrix(tx.orientation.to(dtype=dtype, device=device))
                     power = _eval_antenna_power_gain(tx_array.antenna_pattern, tx_rot, dirs0)
-                cells, contribs = _bvh_ops.trace_radio_map_planar(
+                cells, contribs = _radio_map_ops.trace_radio_map_planar(
                     scene.bvh,
                     power,
                     obj_refl,

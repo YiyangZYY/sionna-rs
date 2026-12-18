@@ -112,6 +112,11 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
             rt,
             "path_solvers",
             crate::rt::path_solvers::python::register,
+        )?;
+        submodule(
+            rt,
+            "radio_map_solvers",
+            crate::rt::radio_map_solvers::python::register,
         )
     })
 }

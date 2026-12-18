@@ -1,0 +1,157 @@
+"""Planar radio-map ray tracing as a PyTorch custom operation:
+`sionna_rs::rt_trace_radio_map_planar`.
+
+Registered with `torch.library.custom_op`, so it works with `torch.compile`
+and CUDA graphs. PyTorch allocates every output; the engine
+(`_native.rt.radio_map_solvers`) writes into it on PyTorch's current stream.
+"""
+
+from __future__ import annotations
+
+import torch
+from torch import Tensor
+
+from sionna_rs import _native
+from sionna_rs._ops.launch import aligned, padded, raw
+
+
+def _native_mod():
+    return _native.rt.radio_map_solvers
+
+
+@torch.library.custom_op("sionna_rs::rt_trace_radio_map_planar", mutates_args=())
+def _rt_trace_radio_map_planar(
+    power: Tensor,
+    obj_refl: Tensor,
+    node_bounds: Tensor,
+    node_meta: Tensor,
+    tri_v0: Tensor,
+    tri_e1: Tensor,
+    tri_e2: Tensor,
+    tri_ids: Tensor,
+    plane_params: Tensor,
+    num_rays: int,
+    nx: int,
+    ny: int,
+    max_depth: int,
+    max_obj_id: int,
+    iso_power: int,
+    coeff: float,
+) -> tuple[Tensor, Tensor]:
+    num_nodes = node_bounds.shape[0]
+    num_tris = tri_v0.shape[0]
+    device = plane_params.device
+    sink = nx * ny
+    if num_rays == 0 or max_depth <= 0 or num_nodes == 0 or num_tris == 0:
+        return (
+            torch.full((num_rays, max(max_depth, 0)), sink, dtype=torch.int32, device=device),
+            torch.zeros((num_rays, max(max_depth, 0)), dtype=torch.float32, device=device),
+        )
+
+    m = ((num_rays + 63) // 64) * 64
+    pow_p = padded(aligned(power), fill=0.0) if iso_power == 0 else aligned(power)
+    refl_a = aligned(obj_refl)
+    nb = aligned(node_bounds)
+    nm = aligned(node_meta)
+    v0 = aligned(tri_v0)
+    e1 = aligned(tri_e1)
+    e2 = aligned(tri_e2)
+    ids = aligned(tri_ids)
+    pp = aligned(plane_params)
+
+    out_cells = torch.empty((m, max_depth), dtype=torch.int32, device=device)
+    out_contribs = torch.empty((m, max_depth), dtype=torch.float32, device=device)
+
+    _native_mod().trace_radio_map_planar(
+        out_cells.data_ptr(),
+        out_contribs.data_ptr(),
+        pow_p.data_ptr(),
+        refl_a.data_ptr(),
+        nb.data_ptr(),
+        nm.data_ptr(),
+        v0.data_ptr(),
+        e1.data_ptr(),
+        e2.data_ptr(),
+        ids.data_ptr(),
+        pp.data_ptr(),
+        m,
+        int(num_rays),
+        num_nodes,
+        num_tris,
+        int(nx),
+        int(ny),
+        int(max_depth),
+        int(max_obj_id),
+        int(iso_power),
+        float(coeff),
+        *raw(pp),
+    )
+    return out_cells[:num_rays], out_contribs[:num_rays]
+
+
+@_rt_trace_radio_map_planar.register_fake
+def _(
+    power,
+    obj_refl,
+    node_bounds,
+    node_meta,
+    tri_v0,
+    tri_e1,
+    tri_e2,
+    tri_ids,
+    plane_params,
+    num_rays,
+    nx,
+    ny,
+    max_depth,
+    max_obj_id,
+    iso_power,
+    coeff,
+):
+    return (
+        plane_params.new_empty((num_rays, max_depth), dtype=torch.int32),
+        plane_params.new_empty((num_rays, max_depth), dtype=torch.float32),
+    )
+
+
+def trace_radio_map_planar(
+    bvh: dict[str, Tensor],
+    power: Tensor | None,
+    obj_refl: Tensor,
+    plane_params: Tensor,
+    *,
+    num_rays: int,
+    nx: int,
+    ny: int,
+    max_depth: int,
+    coeff: float,
+) -> tuple[Tensor, Tensor]:
+    """Fused multi-bounce specular planar radio-map kernel with on-chip Fibonacci rays."""
+    dev = plane_params.device
+    if power is None:
+        pow_f = torch.ones(1, dtype=torch.float32, device=dev)
+        iso_power = 1
+    else:
+        pow_f = power.reshape(-1).to(dtype=torch.float32).contiguous()
+        iso_power = 0
+    refl_f = obj_refl.reshape(-1).to(dtype=torch.float32).contiguous()
+    pp_f = plane_params.reshape(20).to(dtype=torch.float32).contiguous()
+    max_obj_id = max(int(refl_f.shape[0]) - 1, 0)
+    return _rt_trace_radio_map_planar(
+        pow_f,
+        refl_f,
+        bvh["node_bounds"],
+        bvh["node_meta"],
+        bvh["tri_v0"],
+        bvh["tri_e1"],
+        bvh["tri_e2"],
+        bvh["tri_ids"],
+        pp_f,
+        int(num_rays),
+        nx,
+        ny,
+        max_depth,
+        max_obj_id,
+        iso_power,
+        coeff,
+    )
