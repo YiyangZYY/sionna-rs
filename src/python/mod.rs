@@ -104,6 +104,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
             crate::sys::power_control::python::register,
         )?;
         submodule(sys, "scheduling", crate::sys::scheduling::python::register)?;
+        submodule(sys, "sim", crate::sys::sim::python::register)?;
         submodule(sys, "topology", crate::sys::topology::python::register)
     })?;
     submodule(m, "rt", |rt| {

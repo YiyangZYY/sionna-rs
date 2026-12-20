@@ -15,3 +15,4 @@ pub(crate) mod cuda;
 pub(crate) mod python;
 
 pub use la::{BlerTableGrid, illa_sample, illa_select_from_tbler, olla_update_sample};
+pub(crate) use la::{decode_mcs_nr, tb_cb_nr};

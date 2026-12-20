@@ -6,4 +6,5 @@ pub mod metrics;
 pub mod phy_abstraction;
 pub mod power_control;
 pub mod scheduling;
+pub mod sim;
 pub mod topology;

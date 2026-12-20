@@ -19,6 +19,7 @@ from sionna_rs.sys.power_control import (
     open_loop_uplink_power_control,
 )
 from sionna_rs.sys.scheduling import PFSchedulerSUMIMO
+from sionna_rs.sys.sim import simulate_slots
 from sionna_rs.sys.topology import (
     HexGrid,
     Hexagon,
@@ -57,6 +58,8 @@ __all__ = [
     "downlink_fair_power_control",
     # scheduling
     "PFSchedulerSUMIMO",
+    # sim
+    "simulate_slots",
     # topology
     "get_num_hex_in_grid",
     "convert_hex_coord",

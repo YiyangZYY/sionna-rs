@@ -187,6 +187,53 @@ def main() -> None:
         reps=30,
     )
 
+    # 8. Macro-fused 50-slot SYS simulation (batch=8, 6 UTs, 14x12 REs)
+    b_sim, t_sim, s_sim, f_sim, u_sim = 8, 50, 14, 12, 6
+    pl_sim = 10.0 ** (-8.5 - 1.5 * torch.rand(b_sim, t_sim, u_sim, device=dev))
+    if_sim = torch.full((b_sim, t_sim, u_sim), 1e-11, device=dev)
+    ra_sim = torch.rand(b_sim, t_sim, s_sim, f_sim, u_sim, device=dev) * 4.0 + 0.5
+    phy_sim_rs = rs_sys.PHYAbstraction(device="cpu")
+
+    def _nv_50_slots():
+        phy_nv_s = nv_sys.PHYAbstraction(device=dev_nv)
+        sched_nv_s = nv_sys.PFSchedulerSUMIMO(
+            num_ut=u_sim, num_freq_res=f_sim, num_ofdm_sym=s_sim, batch_size=[b_sim], device=dev_nv
+        )
+        olla_nv_s = nv_sys.OuterLoopLinkAdaptation(
+            phy_abstraction=phy_nv_s, num_ut=u_sim, batch_size=[b_sim], device=dev_nv
+        )
+        rate_l = torch.zeros(b_sim, u_sim, device=dev)
+        harq_prev = torch.full((b_sim, u_sim), -1, dtype=torch.int32, device=dev)
+        sinr_prev = torch.zeros(b_sim, u_sim, device=dev)
+        for t in range(t_sim):
+            sched_mask = sched_nv_s(rate_l, ra_sim[:, t])
+            n_re_t = sched_mask.sum(dim=(1, 2, 4)).to(torch.int32)
+            p_t, _ = nv_sys.downlink_fair_power_control(
+                pl_sim[:, t], if_sim[:, t], n_re_t, bs_max_power_dbm=40.0, fairness=1.0
+            )
+            sinr_t = (p_t / n_re_t.clamp_min(1).float()) / (pl_sim[:, t] * if_sim[:, t])
+            mcs_t = olla_nv_s(
+                num_allocated_re=n_re_t,
+                sinr_eff=sinr_t if t == 0 else sinr_prev,
+                harq_feedback=harq_prev,
+            )
+            bits_t, harq_t, _, _, _ = phy_nv_s(
+                mcs_t, sinr_eff=sinr_t, num_allocated_re=n_re_t
+            )
+            rate_l = bits_t.float()
+            harq_prev = harq_t
+            sinr_prev = sinr_t
+        return rate_l
+
+    run_case(
+        "Fused 50-slot SYS sim (8x50x6)",
+        lambda: rs_sys.simulate_slots(
+            pl_sim, if_sim, ra_sim, phy_abstraction=phy_sim_rs, bs_max_power_dbm=40.0, fairness=1.0
+        ),
+        _nv_50_slots if HAS_SIONNA else None,
+        reps=3,
+    )
+
 
 if __name__ == "__main__":
     main()

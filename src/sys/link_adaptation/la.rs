@@ -133,7 +133,7 @@ const TAB51321: [i32; 94] = [
 
 /// Returns `(modulation_order, target_coderate)` for a 5G NR MCS index, or `None` if invalid.
 #[inline]
-fn decode_mcs_nr(
+pub(crate) fn decode_mcs_nr(
     mcs_index: usize,
     mcs_table_index: usize,
     mcs_category: usize,
@@ -162,12 +162,13 @@ fn decode_mcs_nr(
 
 /// Computes `(cb_size, num_cb)` from `(modulation_order, target_coderate, num_coded_bits)`
 /// following 3GPP TS 38.214 Section 5.1.3.2.
+/// Computes `(tb_size, cb_size, num_cb)` following 3GPP TS 38.214 Section 5.1.3.2.
 #[inline]
-fn cb_size_and_num_cb_nr(
+pub(crate) fn tb_cb_nr(
     modulation_order: i32,
     target_coderate: f64,
     num_allocated_re: i32,
-) -> (i32, i32) {
+) -> (i32, i32, i32) {
     let coded_bits = (modulation_order * num_allocated_re) as f64;
     let target = target_coderate * coded_bits;
 
@@ -204,6 +205,16 @@ fn cb_size_and_num_cb_nr(
     let tb_crc = if tb_size > 3824 { 24 } else { 16 };
     let cb_crc = if num_cb > 1 { 24 } else { 0 };
     let cb_size = (tb_size + tb_crc) / num_cb + cb_crc;
+    (tb_size, cb_size, num_cb)
+}
+
+#[inline]
+fn cb_size_and_num_cb_nr(
+    modulation_order: i32,
+    target_coderate: f64,
+    num_allocated_re: i32,
+) -> (i32, i32) {
+    let (_tb_size, cb_size, num_cb) = tb_cb_nr(modulation_order, target_coderate, num_allocated_re);
     (cb_size, num_cb)
 }
 
