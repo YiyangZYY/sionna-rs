@@ -14,6 +14,10 @@ from sionna_rs.rt.antenna_pattern import IsoPattern
 from sionna_rs.rt.constants import PI
 from sionna_rs.rt.radio_map_solvers.mesh_radio_map import MeshRadioMap
 from sionna_rs.rt.radio_map_solvers.planar_radio_map import PlanarRadioMap
+from sionna_rs.rt.radio_materials.radio_material import (
+    RadioMaterial,
+    itu_coefficients_single_layer_slab,
+)
 from sionna_rs.rt.utils.fibonacci import fibonacci_lattice
 from sionna_rs.rt.utils.geometry import rotation_matrix, theta_phi_from_unit_vec
 
@@ -196,68 +200,114 @@ class RadioMapSolver:
 
         if specular_reflection and not refraction:
             # Fused Rust/CUDA multi-bounce megakernel with on-chip Fibonacci generation
-            # and dummy-sink scatter_add_ (zero orig/dir VRAM allocation, zero CPU sync).
+            # and 4096-bucket sink scatter_add_ (zero orig/dir VRAM allocation, zero CPU sync).
             max_oid = max(mat_by_obj.keys(), default=0)
             obj_refl = torch.zeros(max_oid + 1, dtype=torch.float32, device=device)
-            k_ref = torch.tensor([[0.70710678, 0.0, -0.70710678]], dtype=dtype, device=device)
-            n_ref = torch.tensor([[0.0, 0.0, 1.0]], dtype=dtype, device=device)
+            uniq_std: list[RadioMaterial] = []
+            std_mat_to_u: dict[int, int] = {}
+            std_oids: list[int] = []
+            std_uidx: list[int] = []
+            other_mats: list[tuple[int, object]] = []
             for oid, mat in mat_by_obj.items():
                 if mat is None:
                     continue
-                jm = mat.eval_reflection(k_ref, n_ref, frequency=frequency)
-                obj_refl[int(oid)] = ((jm ** 2).sum() * 0.25).to(dtype=torch.float32, device=device)
+                if isinstance(mat, RadioMaterial):
+                    mid = id(mat)
+                    u = std_mat_to_u.get(mid)
+                    if u is None:
+                        u = len(uniq_std)
+                        std_mat_to_u[mid] = u
+                        uniq_std.append(mat)
+                    std_oids.append(int(oid))
+                    std_uidx.append(u)
+                else:
+                    other_mats.append((int(oid), mat))
+
+            if uniq_std:
+                eta_u = torch.stack(
+                    [m.complex_relative_permittivity(frequency).to(device=device) for m in uniq_std],
+                    dim=0,
+                )
+                d_u = torch.stack([m._d.to(dtype=dtype, device=device) for m in uniq_std], dim=0)
+                s_u = torch.stack([m._s.to(dtype=dtype, device=device) for m in uniq_std], dim=0)
+                cos45 = torch.full((len(uniq_std),), 0.70710678, dtype=dtype, device=device)
+                r_te, r_tm, _, _ = itu_coefficients_single_layer_slab(
+                    cos45, eta_u, d_u, wavelength
+                )
+                # Basis-invariant Frobenius power reflectivity: 0.5*(|r_te|^2 + |r_tm|^2)*(1 - s^2)
+                refl_u = (
+                    0.5
+                    * (r_te.real ** 2 + r_te.imag ** 2 + r_tm.real ** 2 + r_tm.imag ** 2)
+                    * torch.clamp(1.0 - s_u * s_u, min=0.0)
+                ).to(dtype=torch.float32)
+                obj_refl[torch.tensor(std_oids, dtype=torch.long, device=device)] = refl_u[
+                    torch.tensor(std_uidx, dtype=torch.long, device=device)
+                ]
+
+            if other_mats:
+                k_ref = torch.tensor([[0.70710678, 0.0, -0.70710678]], dtype=dtype, device=device)
+                n_ref = torch.tensor([[0.0, 0.0, 1.0]], dtype=dtype, device=device)
+                for oid, mat in other_mats:
+                    jm = mat.eval_reflection(k_ref, n_ref, frequency=frequency)
+                    obj_refl[oid] = ((jm ** 2).sum() * 0.25).to(dtype=torch.float32, device=device)
 
             plane_u = plane_rot[:, 0]
             plane_v = plane_rot[:, 1]
-            base_pp = [
-                float(plane_c[0].item()),
-                float(plane_c[1].item()),
-                float(plane_c[2].item()),
-                float(plane_u[0].item()),
-                float(plane_u[1].item()),
-                float(plane_u[2].item()),
-                float(plane_v[0].item()),
-                float(plane_v[1].item()),
-                float(plane_v[2].item()),
-                float(plane_n[0].item()),
-                float(plane_n[1].item()),
-                float(plane_n[2].item()),
-                1.0 / cs_x,
-                1.0 / cs_y,
-                0.5 * sx,
-                0.5 * sy,
-            ]
+            tail_pp = torch.tensor(
+                [1.0 / cs_x, 1.0 / cs_y, 0.5 * sx, 0.5 * sy, 1.0 / float(samples_per_tx)],
+                dtype=torch.float32,
+                device=device,
+            )
+            plane_params = torch.cat(
+                [
+                    plane_c.to(dtype=torch.float32),
+                    plane_u.to(dtype=torch.float32),
+                    plane_v.to(dtype=torch.float32),
+                    plane_n.to(dtype=torch.float32),
+                    tail_pp,
+                ],
+                dim=0,
+            )
             coeff = float((wavelength ** 2) * solid_angle / (16.0 * PI * PI * cell_area))
             is_iso = isinstance(tx_array.antenna_pattern, IsoPattern)
-            dirs0 = None if is_iso else fibonacci_lattice(samples_per_tx, dtype=dtype, device=device)
+            tx_list = list(scene.transmitters.values())
+            num_tx = len(tx_list)
+            tx_pos_all = torch.stack(
+                [tx.position.to(dtype=torch.float32, device=device) for tx in tx_list], dim=0
+            )
+            if is_iso:
+                power = None
+            else:
+                dirs0 = fibonacci_lattice(samples_per_tx, dtype=dtype, device=device)
+                tx_rots = torch.stack(
+                    [rotation_matrix(tx.orientation.to(dtype=dtype, device=device)) for tx in tx_list],
+                    dim=0,
+                )  # [T, 3, 3]
+                power = _eval_antenna_power_gain(
+                    tx_array.antenna_pattern,
+                    tx_rots.unsqueeze(1).expand(num_tx, samples_per_tx, 3, 3),
+                    dirs0.unsqueeze(0).expand(num_tx, samples_per_tx, 3),
+                )
             num_cells = nx * ny
-
-            for t_idx, tx in enumerate(scene.transmitters.values()):
-                tx_p = tx.position.detach().cpu().tolist()
-                plane_params = torch.tensor(
-                    base_pp + [float(tx_p[0]), float(tx_p[1]), float(tx_p[2]), 1.0 / float(samples_per_tx)],
-                    dtype=torch.float32,
-                    device=device,
-                )
-                if is_iso:
-                    power = None
-                else:
-                    tx_rot = rotation_matrix(tx.orientation.to(dtype=dtype, device=device))
-                    power = _eval_antenna_power_gain(tx_array.antenna_pattern, tx_rot, dirs0)
-                cells, contribs = _radio_map_ops.trace_radio_map_planar(
-                    scene.bvh,
-                    power,
-                    obj_refl,
-                    plane_params,
-                    num_rays=samples_per_tx,
-                    nx=nx,
-                    ny=ny,
-                    max_depth=max_depth,
-                    coeff=coeff,
-                )
-                pg_pad = torch.zeros(num_cells + 1, dtype=dtype, device=device)
-                pg_pad.scatter_add_(0, cells.reshape(-1).long(), contribs.reshape(-1).to(dtype=dtype))
-                pg_flat[t_idx] = pg_flat[t_idx] + pg_pad[:num_cells]
+            cells, contribs = _radio_map_ops.trace_radio_map_planar(
+                scene.bvh,
+                tx_pos_all,
+                power,
+                obj_refl,
+                plane_params,
+                num_rays=samples_per_tx,
+                nx=nx,
+                ny=ny,
+                max_depth=max_depth,
+                coeff=coeff,
+            )
+            pg_pad = torch.zeros((num_tx, num_cells + 4096), dtype=dtype, device=device)
+            pg_pad.scatter_add_(
+                1,
+                cells.reshape(num_tx, -1).long(),
+                contribs.reshape(num_tx, -1).to(dtype=dtype),
+            )
+            pg_flat.add_(pg_pad[:, :num_cells])
             return
 
         dirs0 = fibonacci_lattice(samples_per_tx, dtype=dtype, device=device)  # [N, 3]

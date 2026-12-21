@@ -11,47 +11,50 @@ from sionna_rs._ops.launch import aligned, raw
 
 def trace_sb_chains(
     bvh: dict[str, Tensor],
-    tx_pos: Tensor,
+    tx_positions: Tensor,
     *,
     num_rays: int,
     max_depth: int,
 ) -> Tensor:
-    """Trace `num_rays` specular bounce chains from `tx_pos [3]` on GPU/CPU.
+    """Trace `num_rays` specular bounce chains for all `tx_positions [T, 3]` in one launch.
 
-    Returns `out_tris [num_rays, max_depth]` int32 (`-1` on miss).
+    Returns `out_tris [T, num_rays, max_depth]` int32 (`-1` on miss).
     """
     dev = bvh["node_bounds"].device
+    tx_f = tx_positions.reshape(-1, 3).to(dtype=torch.float32, device=dev).contiguous()
+    num_tx = tx_f.shape[0]
     num_nodes = bvh["node_bounds"].shape[0]
     num_tris = bvh["tri_v0"].shape[0]
-    if num_rays == 0 or max_depth <= 0 or num_nodes == 0 or num_tris == 0:
-        return torch.full((num_rays, max(max_depth, 0)), -1, dtype=torch.int32, device=dev)
+    if num_tx == 0 or num_rays == 0 or max_depth <= 0 or num_nodes == 0 or num_tris == 0:
+        return torch.full(
+            (num_tx, num_rays, max(max_depth, 0)), -1, dtype=torch.int32, device=dev
+        )
 
     m = ((num_rays + 63) // 64) * 64
-    out_tris = torch.empty((m, max_depth), dtype=torch.int32, device=dev)
+    out_tris = torch.empty((num_tx, m, max_depth), dtype=torch.int32, device=dev)
+    tx_a = aligned(tx_f)
     nb = aligned(bvh["node_bounds"])
     nm = aligned(bvh["node_meta"])
     v0 = aligned(bvh["tri_v0"])
     e1 = aligned(bvh["tri_e1"])
     e2 = aligned(bvh["tri_e2"])
-    tx_l = tx_pos.detach().cpu().tolist()
     _native.rt.path_solvers.trace_sb_chains(
         out_tris.data_ptr(),
+        tx_a.data_ptr(),
         nb.data_ptr(),
         nm.data_ptr(),
         v0.data_ptr(),
         e1.data_ptr(),
         e2.data_ptr(),
+        int(num_tx),
         m,
         int(num_rays),
         num_nodes,
         num_tris,
-        float(tx_l[0]),
-        float(tx_l[1]),
-        float(tx_l[2]),
         int(max_depth),
         *raw(nb),
     )
-    return out_tris[:num_rays]
+    return out_tris[:, :num_rays]
 
 
 def trace_paths(
@@ -99,7 +102,7 @@ def trace_paths(
         dev.type == "cuda"
         and bvh["node_bounds"].is_cuda
         and max_depth >= 1
-        and num_samples >= 32_768
+        and num_samples >= 1024
         and specular_reflection
         and not diffuse_reflection
         and not refraction
@@ -107,15 +110,42 @@ def trace_paths(
     )
 
     if use_gpu_sb:
-        gpu_chains = torch.stack(
-            [
-                trace_sb_chains(
-                    bvh, tx_cpu[t], num_rays=num_samples, max_depth=max_depth
-                )
-                for t in range(num_tx)
-            ],
-            dim=0,
-        ).to(device="cpu", dtype=torch.int32).contiguous()
+        raw_chains = trace_sb_chains(
+            bvh, tx_positions, num_rays=num_samples, max_depth=max_depth
+        )
+        # Deduplicate candidate triangle chains on GPU before D2H copy + Image Method.
+        # Packs up to 3 triangle indices (< 2^20) into one int64 key so `torch.unique`
+        # shrinks 500k rays down to a few hundred unique chains in ~2-3 ms.
+        if max_depth <= 3 and v0.shape[0] < (1 << 20):
+            c64 = raw_chains.to(torch.int64) + 1  # [T, R, D], 0 == miss (-1)
+            keys = c64[:, :, 0]
+            if max_depth >= 2:
+                keys = keys | (c64[:, :, 1] << 21)
+            if max_depth >= 3:
+                keys = keys | (c64[:, :, 2] << 42)
+            mask21 = (1 << 21) - 1
+            uniq_list = []
+            max_u = 1
+            for t in range(num_tx):
+                u_keys = torch.unique(keys[t])
+                u_cols = [(u_keys & mask21) - 1]
+                if max_depth >= 2:
+                    u_cols.append(((u_keys >> 21) & mask21) - 1)
+                if max_depth >= 3:
+                    u_cols.append(((u_keys >> 42) & mask21) - 1)
+                u_mat = torch.stack(u_cols, dim=-1).to(torch.int32)
+                uniq_list.append(u_mat)
+                if u_mat.shape[0] > max_u:
+                    max_u = u_mat.shape[0]
+            gpu_chains = torch.full((num_tx, max_u, max_depth), -1, dtype=torch.int32)
+            for t, u_mat in enumerate(uniq_list):
+                gpu_chains[t, : u_mat.shape[0]] = u_mat.to(device="cpu")
+            gpu_chains = gpu_chains.contiguous()
+            refined_rays = max_u
+        else:
+            gpu_chains = raw_chains.to(device="cpu", dtype=torch.int32).contiguous()
+            refined_rays = int(num_samples)
+
         verts_l, norms_l, objs_l, inter_l, valid_l, max_paths = (
             _native.rt.path_solvers.refine_gpu_sb(
                 nb.data_ptr(),
@@ -131,7 +161,7 @@ def trace_paths(
                 rx_cpu.data_ptr(),
                 num_rx,
                 gpu_chains.data_ptr(),
-                int(num_samples),
+                refined_rays,
                 int(max_depth),
                 int(max_paths_per_pair),
                 bool(los),

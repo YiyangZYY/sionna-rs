@@ -136,9 +136,9 @@ pub fn trace_paths_cpu(
     };
 
     // Per-TX candidate discovery: shoot Fibonacci rays and collect unique plane chains
-    // (plus optional diffuse hit points).
+    // (plus optional diffuse hit points) in parallel across TXs and ray chunks.
     let per_tx_candidates: Vec<(Vec<Vec<CandidateInteraction>>, Vec<ValidatedPath>)> = tx_pos
-        .iter()
+        .par_iter()
         .map(|&tx| {
             if dirs.is_empty() || bvh.num_tris == 0 {
                 return (Vec::new(), Vec::new());
@@ -380,8 +380,9 @@ pub fn refine_gpu_sb_chains(
     let num_rx = rx_pos.len();
     let max_depth = cfg.max_depth;
 
-    // 1. Deduplicate unique plane-key chains per TX from GPU-traced triangle indices.
+    // 1. Deduplicate unique plane-key chains per TX in parallel from GPU-traced triangle indices.
     let per_tx_chains: Vec<Vec<Vec<CandidateInteraction>>> = (0..num_tx)
+        .into_par_iter()
         .map(|t| {
             let mut seen: HashSet<Vec<PlaneKey>> = HashSet::new();
             let mut chains: Vec<Vec<CandidateInteraction>> = Vec::new();

@@ -16,6 +16,10 @@ from sionna_rs.rt.constants import (
     InteractionType,
 )
 from sionna_rs.rt.path_solvers.paths import Paths
+from sionna_rs.rt.radio_materials.radio_material import (
+    RadioMaterial,
+    eval_reflection_batched,
+)
 from sionna_rs.rt.utils.geometry import (
     rotation_matrix,
     theta_phi_from_unit_vec,
@@ -28,13 +32,7 @@ def _scene_requires_grad(scene) -> bool:
     if not torch.is_grad_enabled():
         return False
     for mat in scene.radio_materials.values():
-        for attr in (
-            "_relative_permittivity",
-            "_conductivity",
-            "_scattering_coefficient",
-            "_xpd_coefficient",
-            "_thickness",
-        ):
+        for attr in ("_eta_r", "_sigma", "_s", "_kx", "_d"):
             t = getattr(mat, attr, None)
             if isinstance(t, torch.Tensor) and t.requires_grad:
                 return True
@@ -196,27 +194,81 @@ def compute_fields(
     ]
 
     # Propagate each TX polarization's Jones vector through all bounce depths in batch.
-    # Group by (interaction_type, object_id) at each depth so each material is evaluated once.
+    # Pre-evaluate ALL standard RadioMaterial specular bounces across all depths and
+    # materials in ONE batched call (eliminates O(depths * materials) small-kernel overhead).
     e_rx_pols = [e.clone() for e in c_t_pols]
     if max_depth > 0:
         i_act_cpu = i_act.detach().cpu().numpy()
         o_act_cpu = o_act.detach().cpu().numpy()
+
+        # Collect all standard RadioMaterial specular bounces across every depth.
+        spec_n_idx: list[int] = []
+        spec_d_idx: list[int] = []
+        spec_mat_idx: list[int] = []
+        uniq_mats: list[RadioMaterial] = []
+        mat_to_u: dict[int, int] = {}
+        per_depth_spec_slice: list[tuple[int, int]] = []
+        per_depth_other: list[dict[tuple[int, int], tuple[object, list[int]]]] = []
+
         for d in range(max_depth):
             i_d = i_act_cpu[:, d]
-            if not (i_d != int(InteractionType.NONE)).any():
-                continue
             o_d = o_act_cpu[:, d]
-            # Group path indices by (interaction_type, material_instance)
-            groups: dict[tuple[int, int], list[int]] = {}
+            start_s = len(spec_n_idx)
+            other_groups: dict[tuple[int, int], tuple[object, list[int]]] = {}
             for idx_n in range(n_valid):
                 ity = int(i_d[idx_n])
                 if ity == int(InteractionType.NONE):
                     continue
-                oid = int(o_d[idx_n])
-                groups.setdefault((ity, oid), []).append(idx_n)
+                mat = mat_by_obj[int(o_d[idx_n])]
+                if ity == int(InteractionType.SPECULAR) and isinstance(mat, RadioMaterial):
+                    mid = id(mat)
+                    u = mat_to_u.get(mid)
+                    if u is None:
+                        u = len(uniq_mats)
+                        mat_to_u[mid] = u
+                        uniq_mats.append(mat)
+                    spec_n_idx.append(idx_n)
+                    spec_d_idx.append(d)
+                    spec_mat_idx.append(u)
+                else:
+                    key = (ity, id(mat))
+                    if key not in other_groups:
+                        other_groups[key] = (mat, [idx_n])
+                    else:
+                        other_groups[key][1].append(idx_n)
+            per_depth_spec_slice.append((start_s, len(spec_n_idx)))
+            per_depth_other.append(other_groups)
 
-            for (ity, oid), idx_list in groups.items():
-                mat = mat_by_obj[oid]
+        # Single fused Fresnel reflection evaluation across all depths & materials.
+        all_spec_j: Tensor | None = None
+        if spec_n_idx:
+            sn_t = torch.tensor(spec_n_idx, dtype=torch.long, device=device)
+            sd_t = torch.tensor(spec_d_idx, dtype=torch.long, device=device)
+            sm_t = torch.tensor(spec_mat_idx, dtype=torch.long, device=device)
+            eta_u = torch.stack(
+                [m.complex_relative_permittivity(frequency).to(device=device) for m in uniq_mats],
+                dim=0,
+            )
+            d_u = torch.stack([m._d.to(dtype=dtype, device=device) for m in uniq_mats], dim=0)
+            s_u = torch.stack([m._s.to(dtype=dtype, device=device) for m in uniq_mats], dim=0)
+            all_spec_j = eval_reflection_batched(
+                seg_dirs[sn_t, sd_t, :],
+                n_act[sn_t, sd_t, :],
+                eta_u[sm_t],
+                d_u[sm_t],
+                s_u[sm_t],
+                wavelength,
+            )
+
+        for d in range(max_depth):
+            s0, s1 = per_depth_spec_slice[d]
+            if s1 > s0 and all_spec_j is not None:
+                sub = torch.tensor(spec_n_idx[s0:s1], dtype=torch.long, device=device)
+                j_mat = all_spec_j[s0:s1]
+                for tp in range(num_tx_pol):
+                    e_rx_pols[tp] = _scatter_matmul(e_rx_pols[tp], sub, j_mat)
+
+            for (ity, _mat_id), (mat, idx_list) in per_depth_other[d].items():
                 sub = torch.tensor(idx_list, dtype=torch.long, device=device)
                 k_i_sub = seg_dirs[sub, d, :]
                 k_s_sub = seg_dirs[sub, d + 1, :]

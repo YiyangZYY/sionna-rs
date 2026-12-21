@@ -1,4 +1,4 @@
-"""Planar radio-map ray tracing as a PyTorch custom operation:
+"""Batched multi-TX planar radio-map ray tracing as a PyTorch custom operation:
 `sionna_rs::rt_trace_radio_map_planar`.
 
 Registered with `torch.library.custom_op`, so it works with `torch.compile`
@@ -12,7 +12,7 @@ import torch
 from torch import Tensor
 
 from sionna_rs import _native
-from sionna_rs._ops.launch import aligned, padded, raw
+from sionna_rs._ops.launch import aligned, raw
 
 
 def _native_mod():
@@ -21,6 +21,7 @@ def _native_mod():
 
 @torch.library.custom_op("sionna_rs::rt_trace_radio_map_planar", mutates_args=())
 def _rt_trace_radio_map_planar(
+    tx_positions: Tensor,
     power: Tensor,
     obj_refl: Tensor,
     node_bounds: Tensor,
@@ -38,18 +39,27 @@ def _rt_trace_radio_map_planar(
     iso_power: int,
     coeff: float,
 ) -> tuple[Tensor, Tensor]:
+    num_tx = tx_positions.shape[0]
     num_nodes = node_bounds.shape[0]
     num_tris = tri_v0.shape[0]
     device = plane_params.device
     sink = nx * ny
-    if num_rays == 0 or max_depth <= 0 or num_nodes == 0 or num_tris == 0:
+    if num_tx == 0 or num_rays == 0 or max_depth <= 0 or num_nodes == 0 or num_tris == 0:
         return (
-            torch.full((num_rays, max(max_depth, 0)), sink, dtype=torch.int32, device=device),
-            torch.zeros((num_rays, max(max_depth, 0)), dtype=torch.float32, device=device),
+            torch.full((num_tx, num_rays, max(max_depth, 0)), sink, dtype=torch.int32, device=device),
+            torch.zeros((num_tx, num_rays, max(max_depth, 0)), dtype=torch.float32, device=device),
         )
 
     m = ((num_rays + 63) // 64) * 64
-    pow_p = padded(aligned(power), fill=0.0) if iso_power == 0 else aligned(power)
+    tx_a = aligned(tx_positions)
+    if iso_power == 0:
+        if m == num_rays:
+            pow_p = aligned(power)
+        else:
+            pow_p = torch.zeros((num_tx, m), dtype=torch.float32, device=device)
+            pow_p[:, :num_rays] = power
+    else:
+        pow_p = aligned(power)
     refl_a = aligned(obj_refl)
     nb = aligned(node_bounds)
     nm = aligned(node_meta)
@@ -59,12 +69,13 @@ def _rt_trace_radio_map_planar(
     ids = aligned(tri_ids)
     pp = aligned(plane_params)
 
-    out_cells = torch.empty((m, max_depth), dtype=torch.int32, device=device)
-    out_contribs = torch.empty((m, max_depth), dtype=torch.float32, device=device)
+    out_cells = torch.empty((num_tx, m, max_depth), dtype=torch.int32, device=device)
+    out_contribs = torch.empty((num_tx, m, max_depth), dtype=torch.float32, device=device)
 
     _native_mod().trace_radio_map_planar(
         out_cells.data_ptr(),
         out_contribs.data_ptr(),
+        tx_a.data_ptr(),
         pow_p.data_ptr(),
         refl_a.data_ptr(),
         nb.data_ptr(),
@@ -74,6 +85,7 @@ def _rt_trace_radio_map_planar(
         e2.data_ptr(),
         ids.data_ptr(),
         pp.data_ptr(),
+        int(num_tx),
         m,
         int(num_rays),
         num_nodes,
@@ -86,11 +98,12 @@ def _rt_trace_radio_map_planar(
         float(coeff),
         *raw(pp),
     )
-    return out_cells[:num_rays], out_contribs[:num_rays]
+    return out_cells[:, :num_rays], out_contribs[:, :num_rays]
 
 
 @_rt_trace_radio_map_planar.register_fake
 def _(
+    tx_positions,
     power,
     obj_refl,
     node_bounds,
@@ -108,14 +121,16 @@ def _(
     iso_power,
     coeff,
 ):
+    num_tx = tx_positions.shape[0]
     return (
-        plane_params.new_empty((num_rays, max_depth), dtype=torch.int32),
-        plane_params.new_empty((num_rays, max_depth), dtype=torch.float32),
+        plane_params.new_empty((num_tx, num_rays, max_depth), dtype=torch.int32),
+        plane_params.new_empty((num_tx, num_rays, max_depth), dtype=torch.float32),
     )
 
 
 def trace_radio_map_planar(
     bvh: dict[str, Tensor],
+    tx_positions: Tensor,
     power: Tensor | None,
     obj_refl: Tensor,
     plane_params: Tensor,
@@ -126,18 +141,20 @@ def trace_radio_map_planar(
     max_depth: int,
     coeff: float,
 ) -> tuple[Tensor, Tensor]:
-    """Fused multi-bounce specular planar radio-map kernel with on-chip Fibonacci rays."""
+    """Fused multi-TX multi-bounce specular planar radio-map kernel with on-chip Fibonacci rays."""
     dev = plane_params.device
+    tx_f = tx_positions.reshape(-1, 3).to(dtype=torch.float32, device=dev).contiguous()
     if power is None:
         pow_f = torch.ones(1, dtype=torch.float32, device=dev)
         iso_power = 1
     else:
-        pow_f = power.reshape(-1).to(dtype=torch.float32).contiguous()
+        pow_f = power.reshape(tx_f.shape[0], num_rays).to(dtype=torch.float32, device=dev).contiguous()
         iso_power = 0
-    refl_f = obj_refl.reshape(-1).to(dtype=torch.float32).contiguous()
-    pp_f = plane_params.reshape(20).to(dtype=torch.float32).contiguous()
+    refl_f = obj_refl.reshape(-1).to(dtype=torch.float32, device=dev).contiguous()
+    pp_f = plane_params.reshape(17).to(dtype=torch.float32, device=dev).contiguous()
     max_obj_id = max(int(refl_f.shape[0]) - 1, 0)
     return _rt_trace_radio_map_planar(
+        tx_f,
         pow_f,
         refl_f,
         bvh["node_bounds"],

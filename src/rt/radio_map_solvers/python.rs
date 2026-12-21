@@ -1,4 +1,4 @@
-//! `_native.rt.radio_map_solvers`: PyO3 boundary for planar radio-map tracing.
+//! `_native.rt.radio_map_solvers`: PyO3 boundary for batched planar radio-map tracing.
 
 use super::ops;
 use crate::python::{device, py_err};
@@ -9,13 +9,14 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(trace_radio_map_planar, m)?)
 }
 
-/// Fused multi-bounce planar radio-map ray tracing into `out_cells` and `out_contribs`.
+/// Fused multi-TX multi-bounce planar radio-map ray tracing into `out_cells` and `out_contribs`.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn trace_radio_map_planar(
     py: Python<'_>,
     out_cells: usize,
     out_contribs: usize,
+    tx_positions: usize,
     ray_power: usize,
     obj_refl: usize,
     node_bounds: usize,
@@ -25,6 +26,7 @@ fn trace_radio_map_planar(
     tri_e2: usize,
     tri_ids: usize,
     plane_params: usize,
+    num_tx: usize,
     num_rays_padded: usize,
     num_rays_logical: usize,
     num_nodes: usize,
@@ -50,6 +52,7 @@ fn trace_radio_map_planar(
         ops::trace_radio_map_planar(
             out_cells as *mut i32,
             out_contribs as *mut f32,
+            tx_positions as *const f32,
             ray_power as *const f32,
             obj_refl as *const f32,
             node_bounds as *const f32,
@@ -59,6 +62,7 @@ fn trace_radio_map_planar(
             tri_e2 as *const f32,
             tri_ids as *const i32,
             plane_params as *const f32,
+            num_tx,
             num_rays_padded,
             num_rays_logical,
             num_nodes,

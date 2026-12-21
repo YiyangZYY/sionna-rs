@@ -113,6 +113,7 @@ pub mod planar_radio_map_kernel {
     pub unsafe fn trace_radio_map_planar<const BLOCK: i32>(
         out_cells: *mut i32,
         out_contribs: *mut f32,
+        tx_positions: *const f32,
         ray_power: *const f32,
         obj_refl: *const f32,
         node_bounds: *const f32,
@@ -128,11 +129,14 @@ pub mod planar_radio_map_kernel {
         max_obj_id: i32,
         iso_power: i32,
         num_rays: i32,
+        num_rays_padded: i32,
         coeff: f32,
     ) {
         let shape: Shape<{ [BLOCK] }> = shape![BLOCK];
         let pid: (i32, i32, i32) = get_tile_block_id();
         let r_base: i32 = pid.0 * BLOCK;
+        let tx_idx: i32 = pid.1;
+        let tx_ray_base: Tile<i32, { [BLOCK] }> = (tx_idx * num_rays_padded).broadcast(shape);
         let lanes: Tile<i32, { [BLOCK] }> = iota(shape);
         let r_idx: Tile<i32, { [BLOCK] }> = r_base.broadcast(shape) + lanes;
 
@@ -163,7 +167,9 @@ pub mod planar_radio_map_kernel {
 
         let nx_t: Tile<i32, { [BLOCK] }> = nx.broadcast(shape);
         let ny_t: Tile<i32, { [BLOCK] }> = ny.broadcast(shape);
-        let sink_cell: Tile<i32, { [BLOCK] }> = (nx * ny).broadcast(shape);
+        let sink_buckets: Tile<i32, { [BLOCK] }> = 4096i32.broadcast(shape);
+        let sink_off: Tile<i32, { [BLOCK] }> = r_idx - (r_idx / sink_buckets) * sink_buckets;
+        let sink_cell: Tile<i32, { [BLOCK] }> = (nx * ny).broadcast(shape) + sink_off;
         let max_d_t: Tile<i32, { [BLOCK] }> = max_depth.broadcast(shape);
         let max_oid_t: Tile<i32, { [BLOCK] }> = max_obj_id.broadcast(shape);
         let num_rays_t: Tile<i32, { [BLOCK] }> = num_rays.broadcast(shape);
@@ -198,14 +204,15 @@ pub mod planar_radio_map_kernel {
             unsafe { load_f32_indexed::<BLOCK>(plane_params, 14i32.broadcast(shape)) };
         let half_sy: Tile<f32, { [BLOCK] }> =
             unsafe { load_f32_indexed::<BLOCK>(plane_params, 15i32.broadcast(shape)) };
+        let tx_off: Tile<i32, { [BLOCK] }> = (tx_idx * 3i32).broadcast(shape);
         let mut ox: Tile<f32, { [BLOCK] }> =
-            unsafe { load_f32_indexed::<BLOCK>(plane_params, 16i32.broadcast(shape)) };
+            unsafe { load_f32_indexed::<BLOCK>(tx_positions, tx_off) };
         let mut oy: Tile<f32, { [BLOCK] }> =
-            unsafe { load_f32_indexed::<BLOCK>(plane_params, 17i32.broadcast(shape)) };
+            unsafe { load_f32_indexed::<BLOCK>(tx_positions, tx_off + one_i) };
         let mut oz: Tile<f32, { [BLOCK] }> =
-            unsafe { load_f32_indexed::<BLOCK>(plane_params, 18i32.broadcast(shape)) };
+            unsafe { load_f32_indexed::<BLOCK>(tx_positions, tx_off + two_i) };
         let inv_n: Tile<f32, { [BLOCK] }> =
-            unsafe { load_f32_indexed::<BLOCK>(plane_params, 19i32.broadcast(shape)) };
+            unsafe { load_f32_indexed::<BLOCK>(plane_params, 16i32.broadcast(shape)) };
 
         let in_bounds: Tile<bool, { [BLOCK] }> = lt_tile(r_idx, num_rays_t);
         let safe_r: Tile<i32, { [BLOCK] }> = select(in_bounds, r_idx, zero_i);
@@ -226,7 +233,7 @@ pub mod planar_radio_map_kernel {
         } else {
             select(
                 in_bounds,
-                unsafe { load_f32_indexed::<BLOCK>(ray_power, safe_r) },
+                unsafe { load_f32_indexed::<BLOCK>(ray_power, tx_ray_base + safe_r) },
                 zero_f,
             )
         };
@@ -429,7 +436,7 @@ pub mod planar_radio_map_kernel {
                     select(in_grid, coeff_t * power / cos_inc, zero_f);
 
                 let out_off: Tile<i32, { [BLOCK] }> =
-                    r_idx * max_d_t + (depth - 1i32).broadcast(shape);
+                    (tx_ray_base + r_idx) * max_d_t + (depth - 1i32).broadcast(shape);
                 unsafe {
                     store_i32_indexed::<BLOCK>(out_cells, out_off, cell_idx);
                     store_f32_indexed::<BLOCK>(out_contribs, out_off, contrib);

@@ -93,21 +93,22 @@ pub mod sb_kernel {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn trace_sb_chains<const BLOCK: i32>(
         out_tris: *mut i32,
+        tx_positions: *const f32,
         node_bounds: *const f32,
         node_meta: *const i32,
         tri_v0: *const f32,
         tri_e1: *const f32,
         tri_e2: *const f32,
-        tx_x: f32,
-        tx_y: f32,
-        tx_z: f32,
         inv_num_rays: f32,
         num_rays: i32,
+        num_rays_padded: i32,
         max_depth: i32,
     ) {
         let shape: Shape<{ [BLOCK] }> = shape![BLOCK];
         let pid: (i32, i32, i32) = get_tile_block_id();
         let r_base: i32 = pid.0 * BLOCK;
+        let tx_idx: i32 = pid.1;
+        let tx_ray_base: Tile<i32, { [BLOCK] }> = (tx_idx * num_rays_padded).broadcast(shape);
         let lanes: Tile<i32, { [BLOCK] }> = iota(shape);
         let r_idx: Tile<i32, { [BLOCK] }> = r_base.broadcast(shape) + lanes;
 
@@ -136,9 +137,13 @@ pub mod sb_kernel {
         let num_rays_t: Tile<i32, { [BLOCK] }> = num_rays.broadcast(shape);
         let inv_n: Tile<f32, { [BLOCK] }> = inv_num_rays.broadcast(shape);
 
-        let mut ox: Tile<f32, { [BLOCK] }> = tx_x.broadcast(shape);
-        let mut oy: Tile<f32, { [BLOCK] }> = tx_y.broadcast(shape);
-        let mut oz: Tile<f32, { [BLOCK] }> = tx_z.broadcast(shape);
+        let tx_off: Tile<i32, { [BLOCK] }> = (tx_idx * 3i32).broadcast(shape);
+        let mut ox: Tile<f32, { [BLOCK] }> =
+            unsafe { load_f32_indexed::<BLOCK>(tx_positions, tx_off) };
+        let mut oy: Tile<f32, { [BLOCK] }> =
+            unsafe { load_f32_indexed::<BLOCK>(tx_positions, tx_off + one_i) };
+        let mut oz: Tile<f32, { [BLOCK] }> =
+            unsafe { load_f32_indexed::<BLOCK>(tx_positions, tx_off + two_i) };
 
         let in_bounds: Tile<bool, { [BLOCK] }> = lt_tile(r_idx, num_rays_t);
         let safe_r: Tile<i32, { [BLOCK] }> = select(in_bounds, r_idx, zero_i);
@@ -310,7 +315,8 @@ pub mod sb_kernel {
 
             let has_hit: Tile<bool, { [BLOCK] }> =
                 and_b::<BLOCK>(alive, ge_tile(best_tri, zero_i), false_b);
-            let out_off: Tile<i32, { [BLOCK] }> = r_idx * max_d_t + depth.broadcast(shape);
+            let out_off: Tile<i32, { [BLOCK] }> =
+                (tx_ray_base + r_idx) * max_d_t + depth.broadcast(shape);
             unsafe {
                 store_i32_indexed::<BLOCK>(out_tris, out_off, select(has_hit, best_tri, neg_one));
             }

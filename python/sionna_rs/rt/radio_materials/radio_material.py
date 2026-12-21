@@ -239,6 +239,29 @@ def itu_coefficients_single_layer_slab(
 ###############################################################################
 
 
+def eval_reflection_batched(
+    k_i: torch.Tensor,
+    n_hat: torch.Tensor,
+    eta: torch.Tensor,
+    thickness: torch.Tensor,
+    scattering_coeff: torch.Tensor,
+    wavelength: float | torch.Tensor,
+) -> torch.Tensor:
+    """Evaluate specular reflection 4x4 Jones matrices for a batch of mixed RadioMaterials in one call."""
+    tw = _frame_from_normal(n_hat)
+    ki_local = torch.einsum("...ji,...j->...i", tw, k_i)
+    cos_theta_i = -ki_local[..., 2]
+    r_te, r_tm, _, _ = itu_coefficients_single_layer_slab(
+        cos_theta_i, eta, thickness, wavelength
+    )
+    ko_local = torch.stack(
+        [ki_local[..., 0], ki_local[..., 1], -ki_local[..., 2]], dim=-1
+    )
+    jones = jones_matrix_to_world_implicit(r_te, r_tm, tw, ki_local, ko_local)
+    reduction = torch.sqrt(torch.clamp(1.0 - scattering_coeff * scattering_coeff, min=0.0))
+    return jones * reduction.unsqueeze(-1).unsqueeze(-1)
+
+
 class RadioMaterial(RadioMaterialBase):
     r"""Radio material model based on ITU-R P.2040 single-layer slab Fresnel
     equations and diffuse scattering.
@@ -319,6 +342,7 @@ class RadioMaterial(RadioMaterialBase):
             sp = factory(dtype=self._dtype, device=self._device, **kwargs)
         self.add_module("_scattering_pattern", sp)
 
+        self._last_callback_freq: float | None = None
         self.frequency_update_callback = frequency_update_callback
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -454,6 +478,17 @@ class RadioMaterial(RadioMaterialBase):
                 return
             frequency = self.scene.frequency
 
+        if not isinstance(frequency, torch.Tensor):
+            f_val = float(frequency)
+            if self._last_callback_freq == f_val:
+                return
+            eta_r, sigma = self._frequency_update_callback(f_val)
+            self.relative_permittivity = eta_r
+            self.conductivity = sigma
+            self._last_callback_freq = f_val
+            return
+
+        self._last_callback_freq = None
         eta_r, sigma = self._frequency_update_callback(frequency)
         self.relative_permittivity = eta_r
         self.conductivity = sigma

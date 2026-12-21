@@ -219,24 +219,23 @@ fn refine_gpu_sb(
     ))
 }
 
-/// Fused Shoot-and-Bounce specular candidate chain tracing into `out_tris`.
+/// Fused multi-TX Shoot-and-Bounce specular candidate chain tracing into `out_tris`.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn trace_sb_chains(
     py: Python<'_>,
     out_tris: usize,
+    tx_positions: usize,
     node_bounds: usize,
     node_meta: usize,
     tri_v0: usize,
     tri_e1: usize,
     tri_e2: usize,
+    num_tx: usize,
     num_rays_padded: usize,
     num_rays_logical: usize,
     num_nodes: usize,
     num_tris: usize,
-    tx_x: f32,
-    tx_y: f32,
-    tx_z: f32,
     max_depth: i32,
     dtype: &str,
     device_type: &str,
@@ -252,18 +251,17 @@ fn trace_sb_chains(
     py.detach(|| unsafe {
         ops::trace_sb_chains(
             out_tris as *mut i32,
+            tx_positions as *const f32,
             node_bounds as *const f32,
             node_meta as *const i32,
             tri_v0 as *const f32,
             tri_e1 as *const f32,
             tri_e2 as *const f32,
+            num_tx,
             num_rays_padded,
             num_rays_logical,
             num_nodes,
             num_tris,
-            tx_x,
-            tx_y,
-            tx_z,
             max_depth,
             dev,
         )

@@ -1,4 +1,4 @@
-//! Launching the Shoot-and-Bounce cutile-rs kernel on PyTorch's memory and stream.
+//! Launching the batched multi-TX Shoot-and-Bounce cutile-rs kernel on PyTorch's memory and stream.
 
 mod sb;
 
@@ -35,29 +35,31 @@ fn check(num_rays: usize, num_nodes: usize, num_tris: usize) -> Result<u32> {
     Ok((num_rays / BLOCK) as u32)
 }
 
-/// Queues the fused GPU Shoot-and-Bounce specular chain tracer on `stream`.
+/// Queues the fused multi-TX GPU Shoot-and-Bounce specular chain tracer on `stream`.
 ///
 /// # Safety
 /// Every pointer must be a live device buffer on GPU `device`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn trace_sb_chains(
     out_tris: u64,
+    tx_positions: u64,
     node_bounds: u64,
     node_meta: u64,
     tri_v0: u64,
     tri_e1: u64,
     tri_e2: u64,
+    num_tx: usize,
     num_rays_padded: usize,
     num_rays_logical: i32,
     num_nodes: usize,
     num_tris: usize,
-    tx_x: f32,
-    tx_y: f32,
-    tx_z: f32,
     max_depth: i32,
     device: usize,
     stream: u64,
 ) -> Result<()> {
+    if num_tx == 0 {
+        return Ok(());
+    }
     let blocks = check(num_rays_padded, num_nodes, num_tris)?;
     let (_ctx, stream) = context_and_stream(device, stream)?;
     let inv_num_rays = 1.0f32 / (num_rays_logical.max(1) as f32);
@@ -65,19 +67,18 @@ pub unsafe fn trace_sb_chains(
     let _ = unsafe {
         sb_kernel::trace_sb_chains(
             ptr::<i32>(out_tris),
+            ptr::<f32>(tx_positions),
             ptr::<f32>(node_bounds),
             ptr::<i32>(node_meta),
             ptr::<f32>(tri_v0),
             ptr::<f32>(tri_e1),
             ptr::<f32>(tri_e2),
-            tx_x,
-            tx_y,
-            tx_z,
             inv_num_rays,
             num_rays_logical,
+            num_rays_padded as i32,
             max_depth,
         )
-        .grid((blocks, 1, 1))
+        .grid((blocks, num_tx as u32, 1))
         .generics(vec![BLOCK.to_string()])
         .async_on(&stream)
     }
@@ -95,6 +96,7 @@ pub(crate) fn variants() -> Vec<Variant> {
         params: Vec::new(),
         scalars: vec![
             "out_tris",
+            "tx_positions",
             "node_bounds",
             "node_meta",
             "tri_v0",

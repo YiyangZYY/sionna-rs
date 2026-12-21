@@ -1,4 +1,4 @@
-//! Launching the planar radio-map cutile-rs kernel on PyTorch's memory and stream.
+//! Launching the batched multi-TX planar radio-map cutile-rs kernel on PyTorch's memory and stream.
 
 mod planar;
 
@@ -28,7 +28,7 @@ fn check(num_rays: usize, num_nodes: usize, num_tris: usize) -> Result<u32> {
     Ok((num_rays / BLOCK) as u32)
 }
 
-/// Queues the fused multi-bounce planar radio-map kernel on `stream`.
+/// Queues the fused multi-TX multi-bounce planar radio-map kernel on `stream`.
 ///
 /// # Safety
 /// Every pointer must be a live device buffer on GPU `device`.
@@ -36,6 +36,7 @@ fn check(num_rays: usize, num_nodes: usize, num_tris: usize) -> Result<u32> {
 pub unsafe fn trace_radio_map_planar(
     out_cells: u64,
     out_contribs: u64,
+    tx_positions: u64,
     ray_power: u64,
     obj_refl: u64,
     node_bounds: u64,
@@ -45,6 +46,7 @@ pub unsafe fn trace_radio_map_planar(
     tri_e2: u64,
     tri_ids: u64,
     plane_params: u64,
+    num_tx: usize,
     num_rays_padded: usize,
     num_rays_logical: i32,
     num_nodes: usize,
@@ -58,6 +60,9 @@ pub unsafe fn trace_radio_map_planar(
     device: usize,
     stream: u64,
 ) -> Result<()> {
+    if num_tx == 0 {
+        return Ok(());
+    }
     let blocks = check(num_rays_padded, num_nodes, num_tris)?;
     let (_ctx, stream) = context_and_stream(device, stream)?;
 
@@ -65,6 +70,7 @@ pub unsafe fn trace_radio_map_planar(
         planar_radio_map_kernel::trace_radio_map_planar(
             ptr::<i32>(out_cells),
             ptr::<f32>(out_contribs),
+            ptr::<f32>(tx_positions),
             ptr::<f32>(ray_power),
             ptr::<f32>(obj_refl),
             ptr::<f32>(node_bounds),
@@ -80,9 +86,10 @@ pub unsafe fn trace_radio_map_planar(
             max_obj_id,
             iso_power,
             num_rays_logical,
+            num_rays_padded as i32,
             coeff,
         )
-        .grid((blocks, 1, 1))
+        .grid((blocks, num_tx as u32, 1))
         .generics(vec![BLOCK.to_string()])
         .async_on(&stream)
     }
@@ -105,6 +112,7 @@ pub(crate) fn variants() -> Vec<Variant> {
         scalars: vec![
             "out_cells",
             "out_contribs",
+            "tx_positions",
             "ray_power",
             "obj_refl",
             "node_bounds",

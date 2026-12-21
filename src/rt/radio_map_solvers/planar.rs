@@ -27,9 +27,10 @@ pub struct PlanarMapParams {
 }
 
 impl PlanarMapParams {
-    /// Unpacks the 20-float parameter buffer plus scalar dimensions.
+    /// Unpacks the 17-float plane parameter buffer plus transmitter origin and dimensions.
     pub fn from_raw(
         pp: &[f32],
+        tx_o: [f32; 3],
         nx: i32,
         ny: i32,
         max_depth: usize,
@@ -45,8 +46,8 @@ impl PlanarMapParams {
             inv_cs_y: pp[13],
             half_sx: pp[14],
             half_sy: pp[15],
-            tx_o: [pp[16], pp[17], pp[18]],
-            inv_n: pp[19],
+            tx_o,
+            inv_n: pp[16],
             nx,
             ny,
             max_depth,
