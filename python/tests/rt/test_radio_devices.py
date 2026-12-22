@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-import sionna.rt as srt
 import torch
+
+srt = pytest.importorskip("sionna.rt")
 
 from sionna_rs.rt.radio_devices import RadioDevice, Receiver, Transmitter
 

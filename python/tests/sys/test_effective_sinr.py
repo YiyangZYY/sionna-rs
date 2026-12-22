@@ -4,6 +4,8 @@ import json
 
 import pytest
 import torch
+
+pytest.importorskip("sionna.sys")
 from sionna.sys import EESM as RefEESM
 
 from sionna_rs.sys.effective_sinr import EESM, EffectiveSINR

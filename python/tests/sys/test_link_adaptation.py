@@ -2,6 +2,8 @@
 
 import pytest
 import torch
+
+pytest.importorskip("sionna.sys")
 from sionna.sys import (
     InnerLoopLinkAdaptation as RefILLA,
     OuterLoopLinkAdaptation as RefOLLA,

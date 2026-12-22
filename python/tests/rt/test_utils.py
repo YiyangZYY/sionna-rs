@@ -5,11 +5,12 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-import mitsuba as mi
 import numpy as np
 import pytest
-import sionna.rt as srt
 import torch
+
+mi = pytest.importorskip("mitsuba")
+srt = pytest.importorskip("sionna.rt")
 
 from sionna_rs.rt import constants as rt_const
 from sionna_rs.rt.utils import (

@@ -12,11 +12,13 @@ import ast
 import math
 from pathlib import Path
 
-import drjit as dr
-import mitsuba as mi
 import numpy as np
 import pytest
-import sionna.rt as srt
+import torch
+
+dr = pytest.importorskip("drjit")
+mi = pytest.importorskip("mitsuba")
+srt = pytest.importorskip("sionna.rt")
 from sionna.rt.constants import InteractionType as SRTInteractionType
 from sionna.rt.radio_materials.itu import itu_material as srt_itu_material
 from sionna.rt.utils import (
@@ -24,7 +26,6 @@ from sionna.rt.utils import (
     itu_coefficients_single_layer_slab as srt_itu_slab,
     spectrum_to_matrix_4f,
 )
-import torch
 
 from sionna_rs.rt.radio_materials import (
     ITU_MATERIALS_PROPERTIES,

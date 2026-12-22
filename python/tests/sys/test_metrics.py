@@ -2,6 +2,8 @@
 
 import pytest
 import torch
+
+pytest.importorskip("sionna.sys")
 from sionna.sys import metrics as ref_metrics
 
 from sionna_rs.sys import metrics as rs_metrics

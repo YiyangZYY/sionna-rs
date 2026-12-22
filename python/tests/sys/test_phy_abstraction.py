@@ -7,6 +7,8 @@ matplotlib.use("Agg")
 import numpy as np
 import pytest
 import torch
+
+pytest.importorskip("sionna.sys")
 from sionna.sys import PHYAbstraction as RefPHYAbstraction
 
 from sionna_rs.phy.nr.utils import MCSDecoderNR, calculate_tb_size

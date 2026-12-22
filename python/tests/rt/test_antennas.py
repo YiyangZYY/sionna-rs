@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import mitsuba as mi
 import numpy as np
 import pytest
-import sionna.rt as srt
 import torch
+
+mi = pytest.importorskip("mitsuba")
+srt = pytest.importorskip("sionna.rt")
 
 from sionna_rs.rt.antenna_array import AntennaArray, PlanarArray
 from sionna_rs.rt.antenna_pattern import (

@@ -18,7 +18,7 @@ DEVICES = ["cpu"] + (["cuda:0"] if torch.cuda.is_available() else [])
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_planar_radio_map_los_matches_friis_and_sionna(device):
-    import sionna.rt as ref_rt
+    ref_rt = pytest.importorskip("sionna.rt")
 
     scene = load_scene(scenes.empty, device=device)
     scene.frequency = 3.5e9

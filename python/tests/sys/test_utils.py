@@ -2,6 +2,8 @@
 
 import pytest
 import torch
+
+pytest.importorskip("sionna.sys")
 from sionna.sys import utils as ref_utils
 
 from sionna_rs.sys import utils as rs_utils
