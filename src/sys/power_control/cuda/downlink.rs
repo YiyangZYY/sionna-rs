@@ -1,17 +1,11 @@
-//! Fused cutile-rs CUDA kernels for uplink and downlink power control.
+//! Fused cutile-rs CUDA kernel for alpha-fair downlink power control.
 //!
-//! Matches `../uplink.rs` (`open_loop_uplink_power_control_ut`) and
-//! `../downlink.rs` (`downlink_fair_power_control_sample`).
-//!
-//! Each block handles `BLOCK` elements/batches completely in registers with
-//! zero intermediate global memory traffic:
-//! - `ul_open_loop_pc`: elementwise open-loop uplink power control.
-//! - `dl_fair_pc`: batched alpha-fair downlink power control running the
-//!   nested KKT bisection entirely in registers (`FAIRNESS_ZERO == 1` for
-//!   closed-form waterfilling, `0` for general `fairness > 0`).
+//! Matches `../downlink.rs` (`downlink_fair_power_control_sample`), running the
+//! nested KKT bisection completely in registers (`FAIRNESS_ZERO == 1` for
+//! closed-form waterfilling, `0` for general `fairness > 0`).
 
 #[cutile::module]
-pub mod power_kernel {
+pub mod downlink_kernel {
     use cutile::core::*;
 
     /// Loads `base[b0..b0 + BLOCK]` from a 1-D contiguous `f32` buffer.
@@ -111,45 +105,6 @@ pub mod power_kernel {
                 Latency::<0>,
             )
         };
-    }
-
-    /// Fused open-loop uplink power control (3GPP TS 38.213 Sec. 7.1.1).
-    ///
-    /// All buffers are 1-D contiguous `[rows]` `f32` (padded to a multiple of `BLOCK`).
-    #[cutile::entry()]
-    pub unsafe fn ul_open_loop_pc<const BLOCK: i32>(
-        out_tx_power: *mut f32,
-        pathloss: *const f32,
-        num_rb: *const f32,
-        alpha: *const f32,
-        p0_dbm: *const f32,
-        ut_max_power_dbm: *const f32,
-    ) {
-        let b0: i32 = get_tile_block_id().0 * BLOCK;
-        let shape: Shape<{ [BLOCK] }> = shape![BLOCK];
-
-        let zero: Tile<f32, { [BLOCK] }> = constant(0.0f32, shape);
-        let one: Tile<f32, { [BLOCK] }> = constant(1.0f32, shape);
-        let tiny: Tile<f32, { [BLOCK] }> = constant(1.0e-30f32, shape);
-        let thirty: Tile<f32, { [BLOCK] }> = constant(30.0f32, shape);
-        // 10 / ln(10) and ln(10) / 10
-        let c_10_over_ln10: Tile<f32, { [BLOCK] }> = constant(4.3429448f32, shape);
-        let c_ln10_over_10: Tile<f32, { [BLOCK] }> = constant(0.23025851f32, shape);
-
-        let pl: Tile<f32, { [BLOCK] }> = unsafe { load_1d::<BLOCK>(pathloss, b0) };
-        let rb: Tile<f32, { [BLOCK] }> = unsafe { load_1d::<BLOCK>(num_rb, b0) };
-        let a: Tile<f32, { [BLOCK] }> = unsafe { load_1d::<BLOCK>(alpha, b0) };
-        let p0: Tile<f32, { [BLOCK] }> = unsafe { load_1d::<BLOCK>(p0_dbm, b0) };
-        let pmax: Tile<f32, { [BLOCK] }> = unsafe { load_1d::<BLOCK>(ut_max_power_dbm, b0) };
-
-        let has_rb: Tile<bool, { [BLOCK] }> = lt_tile(zero, rb);
-        let pl_db: Tile<f32, { [BLOCK] }> = c_10_over_ln10 * log(max_tile(pl, tiny));
-        let rb_db: Tile<f32, { [BLOCK] }> = c_10_over_ln10 * log(max_tile(rb, one));
-        let p_dbm: Tile<f32, { [BLOCK] }> = min_tile(p0 + a * pl_db + rb_db, pmax);
-        let p_w: Tile<f32, { [BLOCK] }> = exp((p_dbm - thirty) * c_ln10_over_10);
-        let tx_p: Tile<f32, { [BLOCK] }> = select(has_rb, p_w, zero);
-
-        unsafe { store_1d::<BLOCK>(out_tx_power, b0, tx_p) };
     }
 
     /// Evaluates the inner KKT residual `cq * mu_inv - (re * ln(1 + p * cq))^f * (1 + p * cq)`.

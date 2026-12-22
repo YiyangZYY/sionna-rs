@@ -41,6 +41,7 @@ All 22 pure-PHY tutorials below have been adapted to `sionna_rs.phy` (using `tor
 - [Neural_Receiver.ipynb](Neural_Receiver.ipynb) — End-to-end neural OFDM receiver over 3GPP CDL channels
 - [Superimposed_Pilots.ipynb](Superimposed_Pilots.ipynb) — Jointly learned superimposed pilots and neural receiver
 
-## Not Yet Migrated
+## Related Tutorials
 
-- `Link_Level_Simulations_with_RT.ipynb` — Depends on `sionna.rt` (Ray Tracing), which is not yet ported to `sionna-rs`.
+- For Ray Tracing (`sionna_rs.rt`) tutorials, see [../rt/README.md](../rt/README.md).
+- For System-Level (`sionna_rs.sys`) tutorials, see [../sys/README.md](../sys/README.md).

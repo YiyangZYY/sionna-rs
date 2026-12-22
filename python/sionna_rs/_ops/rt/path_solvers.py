@@ -9,22 +9,21 @@ from sionna_rs import _native
 from sionna_rs._ops.launch import aligned, raw
 
 
-def trace_sb_chains(
-    bvh: dict[str, Tensor],
+@torch.library.custom_op("sionna_rs::rt_trace_sb_chains", mutates_args=())
+def _rt_trace_sb_chains(
     tx_positions: Tensor,
-    *,
+    node_bounds: Tensor,
+    node_meta: Tensor,
+    tri_v0: Tensor,
+    tri_e1: Tensor,
+    tri_e2: Tensor,
     num_rays: int,
     max_depth: int,
 ) -> Tensor:
-    """Trace `num_rays` specular bounce chains for all `tx_positions [T, 3]` in one launch.
-
-    Returns `out_tris [T, num_rays, max_depth]` int32 (`-1` on miss).
-    """
-    dev = bvh["node_bounds"].device
-    tx_f = tx_positions.reshape(-1, 3).to(dtype=torch.float32, device=dev).contiguous()
-    num_tx = tx_f.shape[0]
-    num_nodes = bvh["node_bounds"].shape[0]
-    num_tris = bvh["tri_v0"].shape[0]
+    dev = node_bounds.device
+    num_tx = tx_positions.shape[0]
+    num_nodes = node_bounds.shape[0]
+    num_tris = tri_v0.shape[0]
     if num_tx == 0 or num_rays == 0 or max_depth <= 0 or num_nodes == 0 or num_tris == 0:
         return torch.full(
             (num_tx, num_rays, max(max_depth, 0)), -1, dtype=torch.int32, device=dev
@@ -32,12 +31,12 @@ def trace_sb_chains(
 
     m = ((num_rays + 63) // 64) * 64
     out_tris = torch.empty((num_tx, m, max_depth), dtype=torch.int32, device=dev)
-    tx_a = aligned(tx_f)
-    nb = aligned(bvh["node_bounds"])
-    nm = aligned(bvh["node_meta"])
-    v0 = aligned(bvh["tri_v0"])
-    e1 = aligned(bvh["tri_e1"])
-    e2 = aligned(bvh["tri_e2"])
+    tx_a = aligned(tx_positions)
+    nb = aligned(node_bounds)
+    nm = aligned(node_meta)
+    v0 = aligned(tri_v0)
+    e1 = aligned(tri_e1)
+    e2 = aligned(tri_e2)
     _native.rt.path_solvers.trace_sb_chains(
         out_tris.data_ptr(),
         tx_a.data_ptr(),
@@ -55,6 +54,47 @@ def trace_sb_chains(
         *raw(nb),
     )
     return out_tris[:, :num_rays]
+
+
+@_rt_trace_sb_chains.register_fake
+def _(
+    tx_positions,
+    node_bounds,
+    node_meta,
+    tri_v0,
+    tri_e1,
+    tri_e2,
+    num_rays,
+    max_depth,
+):
+    return node_bounds.new_empty(
+        (tx_positions.shape[0], num_rays, max(max_depth, 0)), dtype=torch.int32
+    )
+
+
+def trace_sb_chains(
+    bvh: dict[str, Tensor],
+    tx_positions: Tensor,
+    *,
+    num_rays: int,
+    max_depth: int,
+) -> Tensor:
+    """Trace `num_rays` specular bounce chains for all `tx_positions [T, 3]` in one launch.
+
+    Returns `out_tris [T, num_rays, max_depth]` int32 (`-1` on miss).
+    """
+    dev = bvh["node_bounds"].device
+    tx_f = tx_positions.reshape(-1, 3).to(dtype=torch.float32, device=dev).contiguous()
+    return _rt_trace_sb_chains(
+        tx_f,
+        bvh["node_bounds"],
+        bvh["node_meta"],
+        bvh["tri_v0"],
+        bvh["tri_e1"],
+        bvh["tri_e2"],
+        int(num_rays),
+        int(max_depth),
+    )
 
 
 def trace_paths(

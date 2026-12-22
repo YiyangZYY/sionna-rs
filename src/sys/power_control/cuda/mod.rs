@@ -1,6 +1,7 @@
 //! Launching the power control CUDA kernels on PyTorch's memory and stream.
 
-mod power;
+mod downlink;
+mod uplink;
 
 use crate::{Error, Result};
 use cutile::cuda_async::device_buffer::DevicePointer;
@@ -9,7 +10,8 @@ use cutile::prelude::*;
 use crate::cuda::BLOCK;
 use crate::cuda::borrow::context_and_stream;
 use crate::cuda::kernel_cache::Variant;
-use power::power_kernel;
+use downlink::downlink_kernel;
+use uplink::uplink_kernel;
 
 fn ptr<T>(p: u64) -> DevicePointer<T> {
     // SAFETY: address only; caller guarantees live device memory.
@@ -49,7 +51,7 @@ pub unsafe fn ul_open_loop_pc(
     let (_ctx, stream) = context_and_stream(device, stream)?;
     // SAFETY: forwarded from caller; stream orders execution.
     let _ = unsafe {
-        power_kernel::ul_open_loop_pc(
+        uplink_kernel::ul_open_loop_pc(
             ptr::<f32>(out_tx_power),
             ptr::<f32>(pathloss),
             ptr::<f32>(num_rb),
@@ -91,7 +93,7 @@ pub unsafe fn dl_fair_pc(
     let fairness_zero = usize::from(fairness == 0.0);
     // SAFETY: forwarded from caller; stream orders execution.
     let _ = unsafe {
-        power_kernel::dl_fair_pc(
+        downlink_kernel::dl_fair_pc(
             ptr::<f32>(out_tx_power),
             ptr::<f32>(out_utility),
             ptr::<f32>(out_mu_inv),
@@ -114,8 +116,8 @@ pub unsafe fn dl_fair_pc(
 /// Every power control kernel variant for the pre-built kernel cache.
 pub(crate) fn variants() -> Vec<Variant> {
     let mut out = vec![Variant {
-        ast: power_kernel::__module_ast_self,
-        module: "power_kernel",
+        ast: uplink_kernel::__module_ast_self,
+        module: "uplink_kernel",
         function: "ul_open_loop_pc",
         generics: gens(&[BLOCK]),
         params: Vec::new(),
@@ -130,8 +132,8 @@ pub(crate) fn variants() -> Vec<Variant> {
     }];
     for fairness_zero in [0usize, 1] {
         out.push(Variant {
-            ast: power_kernel::__module_ast_self,
-            module: "power_kernel",
+            ast: downlink_kernel::__module_ast_self,
+            module: "downlink_kernel",
             function: "dl_fair_pc",
             generics: gens(&[BLOCK, fairness_zero]),
             params: Vec::new(),

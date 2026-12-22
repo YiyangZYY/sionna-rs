@@ -1,4 +1,7 @@
 //! `_native.sys.sim`: PyO3 boundary for the macro-fused multi-slot SYS engine.
+//!
+//! Writes directly into PyTorch-allocated output buffers (zero-copy `data_ptr()`
+//! convention matching the rest of `_native`).
 
 use super::ops;
 use super::slots::SlotSimConfig;
@@ -10,22 +13,20 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(simulate_slots, m)?)
 }
 
-type SimResult = (
-    Vec<i32>,
-    Vec<i32>,
-    Vec<i32>,
-    Vec<i32>,
-    Vec<f32>,
-    Vec<f32>,
-    Vec<f32>,
-    Vec<f32>,
-);
-
-/// Runs `num_slots` fused SYS slots across `batch_size` cells in parallel on CPU.
+/// Runs `num_slots` fused SYS slots across `batch_size` cells, writing into
+/// pre-allocated CPU output buffers `[batch_size, num_slots, num_ut]`.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn simulate_slots(
     py: Python<'_>,
+    out_mcs_ptr: usize,
+    out_harq_ptr: usize,
+    out_bits_ptr: usize,
+    out_re_ptr: usize,
+    out_tx_power_ptr: usize,
+    out_sinr_eff_ptr: usize,
+    out_tbler_ptr: usize,
+    out_olla_offset_ptr: usize,
     pathloss_ptr: usize,
     interference_ptr: usize,
     rate_ach_ptr: usize,
@@ -56,7 +57,7 @@ fn simulate_slots(
     mcs_category: usize,
     mcs_table_index: usize,
     seed: u64,
-) -> PyResult<SimResult> {
+) -> PyResult<()> {
     let total = batch_size * num_slots * num_ut;
     let n_re = num_ofdm_sym * num_freq_res;
     let grid = BlerTableGrid {
@@ -72,9 +73,30 @@ fn simulate_slots(
     };
     let table_len = grid.len();
 
-    // SAFETY: `sionna_rs._ops.sys.sim` passes live contiguous CPU tensors.
-    let (pl, interf, rate_ach, bler_table) = unsafe {
+    // SAFETY: `sionna_rs._ops.sys.sim` passes live contiguous non-overlapping CPU tensors.
+    let (
+        out_mcs,
+        out_harq,
+        out_bits,
+        out_re,
+        out_tx_power,
+        out_sinr_eff,
+        out_tbler,
+        out_olla_offset,
+        pl,
+        interf,
+        rate_ach,
+        bler_table,
+    ) = unsafe {
         (
+            std::slice::from_raw_parts_mut(out_mcs_ptr as *mut i32, total),
+            std::slice::from_raw_parts_mut(out_harq_ptr as *mut i32, total),
+            std::slice::from_raw_parts_mut(out_bits_ptr as *mut i32, total),
+            std::slice::from_raw_parts_mut(out_re_ptr as *mut i32, total),
+            std::slice::from_raw_parts_mut(out_tx_power_ptr as *mut f32, total),
+            std::slice::from_raw_parts_mut(out_sinr_eff_ptr as *mut f32, total),
+            std::slice::from_raw_parts_mut(out_tbler_ptr as *mut f32, total),
+            std::slice::from_raw_parts_mut(out_olla_offset_ptr as *mut f32, total),
             std::slice::from_raw_parts(pathloss_ptr as *const f32, total),
             std::slice::from_raw_parts(interference_ptr as *const f32, total),
             std::slice::from_raw_parts(rate_ach_ptr as *const f32, total * n_re),
@@ -100,17 +122,24 @@ fn simulate_slots(
         seed,
     };
 
-    let out = py
-        .detach(|| ops::simulate_slots(batch_size, pl, interf, rate_ach, bler_table, grid, cfg))
-        .map_err(py_err)?;
-    Ok((
-        out.mcs,
-        out.harq,
-        out.num_decoded_bits,
-        out.num_allocated_re,
-        out.tx_power,
-        out.sinr_eff,
-        out.tbler,
-        out.olla_offset,
-    ))
+    py.detach(|| {
+        ops::simulate_slots_into(
+            batch_size,
+            pl,
+            interf,
+            rate_ach,
+            bler_table,
+            grid,
+            cfg,
+            out_mcs,
+            out_harq,
+            out_bits,
+            out_re,
+            out_tx_power,
+            out_sinr_eff,
+            out_tbler,
+            out_olla_offset,
+        )
+    })
+    .map_err(py_err)
 }

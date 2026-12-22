@@ -4,7 +4,7 @@
 //! [`BLOCK`] on GPU, and all buffers contiguous and 16-byte aligned).
 
 mod bcjr;
-mod encode;
+mod trellis;
 mod viterbi;
 
 use crate::{Error, Result};
@@ -16,7 +16,7 @@ use crate::cuda::BLOCK;
 use crate::cuda::borrow::context_and_stream;
 use crate::cuda::kernel_cache::Variant;
 use bcjr::bcjr_kernel;
-use encode::encode_kernel;
+use trellis::encode_kernel;
 use viterbi::viterbi_kernel;
 
 /// Sizes of one convolutional GPU launch.
