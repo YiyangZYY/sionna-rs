@@ -16,6 +16,7 @@ from sionna_rs.rt.radio_map_solvers.mesh_radio_map import MeshRadioMap
 from sionna_rs.rt.radio_map_solvers.planar_radio_map import PlanarRadioMap
 from sionna_rs.rt.radio_materials.radio_material import (
     RadioMaterial,
+    complex_relative_permittivity,
     itu_coefficients_single_layer_slab,
 )
 from sionna_rs.rt.utils.fibonacci import fibonacci_lattice
@@ -116,10 +117,6 @@ class RadioMapSolver:
             tx_pos_all = torch.stack(
                 [tx.position.to(dtype=dtype, device=device) for tx in tx_list], dim=0
             )  # [T, 3]
-            tx_rot_all = torch.stack(
-                [rotation_matrix(tx.orientation.to(dtype=dtype, device=device)) for tx in tx_list],
-                dim=0,
-            )  # [T, 3, 3]
 
             diff = centers_flat.unsqueeze(0) - tx_pos_all.unsqueeze(1)  # [T, C, 3]
             dist = torch.linalg.norm(diff, dim=-1).clamp_min(1e-6)      # [T, C]
@@ -135,10 +132,17 @@ class RadioMapSolver:
             else:
                 blocked = torch.zeros((num_tx, num_cells), dtype=torch.bool, device=device)
 
-            # Batched TX & RX scalar power gains (no Jones basis rotation needed for power)
-            tx_rot_exp = tx_rot_all.unsqueeze(1).expand(num_tx, num_cells, 3, 3)
-            tx_gain = _eval_antenna_power_gain(tx_array.antenna_pattern, tx_rot_exp, dirs)
-            if rx_array is not None:
+            # Batched TX & RX scalar power gains (skip rotation_matrix for IsoPattern)
+            if isinstance(tx_array.antenna_pattern, IsoPattern):
+                tx_gain = torch.ones((num_tx, num_cells), dtype=dtype, device=device)
+            else:
+                tx_rot_all = torch.stack(
+                    [rotation_matrix(tx.orientation.to(dtype=dtype, device=device)) for tx in tx_list],
+                    dim=0,
+                )  # [T, 3, 3]
+                tx_rot_exp = tx_rot_all.unsqueeze(1).expand(num_tx, num_cells, 3, 3)
+                tx_gain = _eval_antenna_power_gain(tx_array.antenna_pattern, tx_rot_exp, dirs)
+            if rx_array is not None and not isinstance(rx_array.antenna_pattern, IsoPattern):
                 rx_gain = _eval_antenna_power_gain(rx_array.antenna_pattern, None, -dirs)
             else:
                 rx_gain = torch.ones((num_tx, num_cells), dtype=dtype, device=device)
@@ -224,13 +228,28 @@ class RadioMapSolver:
                     other_mats.append((int(oid), mat))
 
             if uniq_std:
-                eta_u = torch.stack(
-                    [m.complex_relative_permittivity(frequency).to(device=device) for m in uniq_std],
-                    dim=0,
+                # Evaluate the handful of scalar material reflectivities on CPU (~0.08 ms)
+                # and upload the tiny [max_oid + 1] table to `device` in one shot.
+                omega = 2.0 * PI * float(frequency)
+                eta_list = []
+                for m in uniq_std:
+                    if m._frequency_update_callback is not None:
+                        m.frequency_update(frequency)
+                    eta_list.append(
+                        complex_relative_permittivity(
+                            m._eta_r.detach().to(dtype=dtype, device="cpu"),
+                            m._sigma.detach().to(dtype=dtype, device="cpu"),
+                            omega,
+                        )
+                    )
+                eta_u = torch.stack(eta_list, dim=0)
+                d_u = torch.stack(
+                    [m._d.detach().to(dtype=dtype, device="cpu") for m in uniq_std], dim=0
                 )
-                d_u = torch.stack([m._d.to(dtype=dtype, device=device) for m in uniq_std], dim=0)
-                s_u = torch.stack([m._s.to(dtype=dtype, device=device) for m in uniq_std], dim=0)
-                cos45 = torch.full((len(uniq_std),), 0.70710678, dtype=dtype, device=device)
+                s_u = torch.stack(
+                    [m._s.detach().to(dtype=dtype, device="cpu") for m in uniq_std], dim=0
+                )
+                cos45 = torch.full((len(uniq_std),), 0.70710678, dtype=dtype, device="cpu")
                 r_te, r_tm, _, _ = itu_coefficients_single_layer_slab(
                     cos45, eta_u, d_u, wavelength
                 )
@@ -240,9 +259,11 @@ class RadioMapSolver:
                     * (r_te.real ** 2 + r_te.imag ** 2 + r_tm.real ** 2 + r_tm.imag ** 2)
                     * torch.clamp(1.0 - s_u * s_u, min=0.0)
                 ).to(dtype=torch.float32)
-                obj_refl[torch.tensor(std_oids, dtype=torch.long, device=device)] = refl_u[
-                    torch.tensor(std_uidx, dtype=torch.long, device=device)
+                obj_refl_cpu = torch.zeros(max_oid + 1, dtype=torch.float32, device="cpu")
+                obj_refl_cpu[torch.tensor(std_oids, dtype=torch.long)] = refl_u[
+                    torch.tensor(std_uidx, dtype=torch.long)
                 ]
+                obj_refl = obj_refl_cpu.to(device=device)
 
             if other_mats:
                 k_ref = torch.tensor([[0.70710678, 0.0, -0.70710678]], dtype=dtype, device=device)

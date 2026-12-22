@@ -18,6 +18,7 @@ from sionna_rs.rt.constants import (
 from sionna_rs.rt.path_solvers.paths import Paths
 from sionna_rs.rt.radio_materials.radio_material import (
     RadioMaterial,
+    complex_relative_permittivity,
     eval_reflection_batched,
 )
 from sionna_rs.rt.utils.geometry import (
@@ -61,11 +62,11 @@ def compute_fields(
     out_device = scene.device
     valid_raw = traced["valid"]
     n_valid = int(valid_raw.sum().item())
-    use_cpu_fast = (
-        out_device.type == "cuda"
-        and n_valid <= 256
-        and not _scene_requires_grad(scene)
-    )
+    # For small path counts on CUDA, evaluate the small-tensor field math on CPU
+    # and move results back in one shot. `.to("cpu")` / `.to(out_device)` preserves
+    # full PyTorch autograd through material and device parameters while avoiding
+    # ~200 tiny eager CUDA kernel launches.
+    use_cpu_fast = out_device.type == "cuda" and n_valid <= 256
     device = torch.device("cpu") if use_cpu_fast else out_device
     wavelength = scene.wavelength
     frequency = scene.frequency
@@ -245,10 +246,19 @@ def compute_fields(
             sn_t = torch.tensor(spec_n_idx, dtype=torch.long, device=device)
             sd_t = torch.tensor(spec_d_idx, dtype=torch.long, device=device)
             sm_t = torch.tensor(spec_mat_idx, dtype=torch.long, device=device)
-            eta_u = torch.stack(
-                [m.complex_relative_permittivity(frequency).to(device=device) for m in uniq_mats],
-                dim=0,
-            )
+            omega = 2.0 * PI * float(frequency)
+            eta_list = []
+            for m in uniq_mats:
+                if m._frequency_update_callback is not None:
+                    m.frequency_update(frequency)
+                eta_list.append(
+                    complex_relative_permittivity(
+                        m._eta_r.to(dtype=dtype, device=device),
+                        m._sigma.to(dtype=dtype, device=device),
+                        omega,
+                    )
+                )
+            eta_u = torch.stack(eta_list, dim=0)
             d_u = torch.stack([m._d.to(dtype=dtype, device=device) for m in uniq_mats], dim=0)
             s_u = torch.stack([m._s.to(dtype=dtype, device=device) for m in uniq_mats], dim=0)
             all_spec_j = eval_reflection_batched(
