@@ -37,8 +37,9 @@ jobs:
         run: |
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install maturin
-          (cd python && maturin build --release --out ../wheels)
+          python tools/build_wheel.py --out wheels
           pip install wheels/*.whl pytest numpy "scipy>=1.11" "matplotlib>=3.8" --extra-index-url https://download.pytorch.org/whl/cpu
+          python -m sionna_rs.doctor
       - name: Verify zero runtime dependency on sionna/mitsuba/drjit
         run: |
           python -c "

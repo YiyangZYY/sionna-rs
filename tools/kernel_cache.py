@@ -5,8 +5,8 @@ launching anything, so no GPU is needed (`fill` in
 `src/cuda/kernel_cache.rs`). Then writes the stand-in `tileiras` that
 `sionna_rs/_kernel_cache.py` uses on machines without the CUDA toolkit.
 
-Run before building a release wheel, after `maturin develop --release
---features python,cuda`, on a machine with the CUDA toolkit (about 7 minutes):
+For release wheels, tools/build_wheel.py runs this in a fresh staging
+directory. For a local editable CUDA build, replace the development cache with
 
     python tools/kernel_cache.py
 
@@ -14,7 +14,9 @@ The keys include the kernels' source paths, so rerun it after any change to a
 kernel, or to where one lives.
 """
 
+import argparse
 import os
+from pathlib import Path
 import shutil
 import stat
 import subprocess
@@ -27,6 +29,16 @@ from sionna_rs._kernel_cache import KERNELS
 # Every architecture tileiras 13.3 compiles for (`tileiras --help`).
 TARGETS = ["sm_80", "sm_86", "sm_87", "sm_88", "sm_89", "sm_90",
            "sm_100", "sm_103", "sm_110", "sm_120", "sm_121"]
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--stage", type=Path, help="require a fresh wheel staging directory")
+parser.add_argument("--arch", choices=TARGETS, help="compile only for this architecture")
+args = parser.parse_args()
+targets = [args.arch] if args.arch else TARGETS
+if args.stage is not None:
+    expected = args.stage.resolve() / "sionna_rs"
+    if KERNELS.parent != expected or Path(_native.__file__).parent != expected or KERNELS.exists():
+        sys.exit("expected a newly staged extension without a kernel cache")
 
 if not _native.HAS_CUDA:
     sys.exit("build sionna_rs with --features python,cuda first")
@@ -41,17 +53,18 @@ _native.kernel_cache.use_dir(KERNELS)  # recreated empty
 
 start = time.perf_counter()
 per_target = 0
-for target in TARGETS:
+for target in targets:
     per_target = len(_native.kernel_cache.fill(target))
     print(f"{target:>7}: {per_target} kernels")
 compiled, _, written, errors = _native.kernel_cache.stats()
 size = sum(p.stat().st_size for p in KERNELS.rglob("*") if p.is_file())
 print(f"compiled {compiled} kernels in {time.perf_counter() - start:.0f} s: "
       f"{written} entries, {size / 1e6:.1f} MB, {errors} I/O errors")
-assert written == compiled == per_target * len(TARGETS) and errors == 0
+if not (written == compiled == per_target * len(targets) > 0 and errors == 0):
+    sys.exit("incomplete CUDA kernel cache")
 
 # The stand-in: the real tileiras' answers, recorded now.
-real = shutil.which("tileiras") or os.path.join(
+real = os.environ.get("CUTILE_TILEIRAS_PATH") or shutil.which("tileiras") or os.path.join(
     os.environ.get("CUDA_TOOLKIT_PATH", "/usr/local/cuda"), "bin", "tileiras")
 answers = {flag: subprocess.run([real, flag], capture_output=True, text=True, check=True).stdout
            for flag in ("--version", "--list-versions")}

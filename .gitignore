@@ -11,6 +11,7 @@ venv/
 *.egg-info/
 /dist/
 /build/
+/.wheel-stage-*/
 .pytest_cache/
 
 # Profiling and benchmark output

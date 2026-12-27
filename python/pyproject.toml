@@ -8,6 +8,7 @@ dynamic = ["version"]
 description = "A fast rewrite of NVIDIA Sionna, with its engine in Rust and CUDA"
 readme = "../README.md"
 license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.12"
 dependencies = ["torch>=2.6", "scipy>=1.11"]
 
@@ -27,6 +28,7 @@ module-name = "sionna_rs._native"
 # Python sources are in ./sionna_rs, next to this file.
 # The compiled kernels, when tools/kernel_cache.py has filled them.
 include = [{ path = "sionna_rs/kernels/**/*", format = ["wheel"] }]
+exclude = ["**/__pycache__/**", "**/*.pyc"]
 
 [tool.pytest.ini_options]
 # Multiple blocks share test filenames (e.g. ldpc/test_decoding.py and polar/test_decoding.py).
