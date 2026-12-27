@@ -2,9 +2,22 @@
 
 A fast rewrite of [Sionna](https://github.com/NVlabs/sionna), NVIDIA's library for simulating wireless communication systems: a Python library whose engine is written in Rust and CUDA, the way NumPy's core is written in C. The goals are to be **faster** and **easier to read and change** than the original, while keeping its scope and its differentiability.
 
-> **Status:** PHY, SYS, and RT complete (CPU and CUDA, validated against Sionna 2.2.1; zero Mitsuba/Dr.Jit/Sionna runtime dependency). See [docs/dev/porting-map.md](docs/dev/porting-map.md).
+> PHY, SYS and RT have CPU and CUDA implementations. Tests use Sionna 2.2.1 as a reference. Coverage varies by operation and configuration. See [validation and limitations](docs/validation.md) before comparing experiments.
 
-## What it will cover
+## Build and check a CPU wheel
+
+From the repository root with Python 3.12+, stable Rust and PyTorch installed, run
+
+```bash
+python -m pip install "maturin>=1.16,<2"
+python tools/build_wheel.py
+python -m pip install dist/cpu/*.whl
+python -m sionna_rs.doctor
+```
+
+The diagnostic runs native QPSK demapping and checks its gradients. See [CUDA builds and validation](docs/validation.md) for the GPU procedure.
+
+## Scope
 
 All three parts of Sionna:
 
@@ -14,7 +27,7 @@ All three parts of Sionna:
 
 ## How it differs from Sionna
 
-- A Python package for Python 3.12+ (`pip install sionna-rs`, `import sionna_rs`) that works on PyTorch tensors, with gradients that flow through PyTorch's autograd.
+- A Python package for Python 3.12+ (`import sionna_rs`) that works on PyTorch tensors, with gradients that flow through PyTorch's autograd.
 - The heavy work (decoders, detectors, channel generation, ray tracing, whole link simulations) runs in Rust on CPU and in fused CUDA kernels, written with [NVIDIA cuda-rust](https://github.com/NVIDIA/cuda-rust), on NVIDIA GPUs.
 - Each algorithm has a plain, readable reference version that follows the maths; the fast kernels are tested against it.
 - Its own API: **not** a drop-in replacement for Sionna. Results are checked against Sionna's numbers, not its function signatures.
