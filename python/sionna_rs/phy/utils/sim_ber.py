@@ -6,6 +6,7 @@ drives the blocks, which do the work).
 
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from enum import IntEnum
 
 import numpy as np
@@ -15,7 +16,7 @@ from torch import Tensor
 from sionna_rs.phy.utils.metrics import count_block_errors, count_errors
 from sionna_rs.phy.utils.misc import hard_decisions
 
-__all__ = ["sim_ber", "SimStatus"]
+__all__ = ["sim_ber", "SimStats", "SimStatus"]
 
 
 class SimStatus(IntEnum):
@@ -29,6 +30,61 @@ class SimStatus(IntEnum):
     REACHED_TARGET_BER = 5
     REACHED_TARGET_BLER = 6
     STOPPED_BY_CALLBACK = 7
+    INTERRUPTED = 8
+    NEXT_BY_CALLBACK = 9
+
+
+@dataclass(frozen=True)
+class SimStats:
+    """Per-point counts and stopping reasons from `sim_ber(return_stats=True)`.
+
+    Counts are CPU int64 vectors in sweep order, like the callback arguments.
+    `iterations` counts completed batches. A skipped point has zero counts and
+    status `SimStatus.NOT_RUN`. Use `nb_blocks > 0` to select measured rates.
+    """
+
+    bit_errors: Tensor
+    block_errors: Tensor
+    nb_bits: Tensor
+    nb_blocks: Tensor
+    iterations: Tensor
+    status: tuple[SimStatus, ...]
+    _fixed_sample: bool
+
+    def bler_interval(self, confidence_level: float = 0.95) -> tuple[Tensor, Tensor]:
+        """Two-sided, pointwise Clopper–Pearson intervals for BLER.
+
+        Returns lower and upper CPU float64 vectors with NaN for unmeasured
+        points. Assumes a predetermined block count per point and independent,
+        identically distributed block outcomes. Blocks sharing a fading draw
+        can violate independence. Coverage applies to each point separately.
+
+        Error-count targets, callbacks and interruptions can adapt the sample
+        size within a point, so these sweeps are rejected. Early stopping
+        between points is allowed when each point uses fresh independent draws.
+        """
+        if not 0 < confidence_level < 1:
+            raise ValueError("confidence_level must be between 0 and 1")
+        if not self._fixed_sample:
+            raise ValueError("BLER intervals require a fixed sample size per point. "
+                             "Run without error-count targets, callbacks or interruptions.")
+
+        from scipy.special import betainccinv, betaincinv
+
+        # Invert the two binomial tails. With zero errors the lower bound
+        # is exactly 0, and with zero successes the upper bound is exactly 1.
+        tail = (1 - confidence_level) / 2
+        errors = self.block_errors.numpy()
+        blocks = self.nb_blocks.numpy()
+        correct = blocks - errors
+        lower = np.zeros(errors.shape)
+        upper = np.ones(errors.shape)
+        mask = errors > 0
+        lower[mask] = betaincinv(errors[mask], correct[mask] + 1, tail)
+        mask = correct > 0
+        upper[mask] = betainccinv(errors[mask] + 1, correct[mask], tail)
+        lower[blocks == 0] = upper[blocks == 0] = np.nan
+        return torch.from_numpy(lower), torch.from_numpy(upper)
 
 
 _HEADER = (f"{'EbNo [dB]':>10}{'BER':>12}{'BLER':>12}{'bit errors':>13}{'bits':>13}"
@@ -59,7 +115,9 @@ def sim_ber(
     callback: Callable | None = None,
     dtype: torch.dtype = torch.float64,
     device: torch.device | str | None = None,
-) -> tuple[Tensor, Tensor]:
+    *,
+    return_stats: bool = False,
+) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, SimStats]:
     """Simulates `mc_fun` over `ebno_dbs` and returns the BER and BLER at each point.
 
     At every Eb/N0, batches of `batch_size` run until enough errors have been
@@ -77,8 +135,15 @@ def sim_ber(
     :param callback: called as `callback(mc_iter, snr_idx, ebno_dbs, bit_errors,
         block_errors, nb_bits, nb_blocks)`; returning `"next"` moves to the next
         point and `"stop"` ends the sweep.
-    :return: `(ber, bler)`, each `[len(ebno_dbs)]`. Points not reached hold zero.
+    :param device: device of the Eb/N0 points and rates. Uses the input tensor's
+        device by default.
+    :param return_stats: append a `SimStats` with counts, completed batches,
+        stopping reasons and optional fixed-sample BLER intervals.
+    :return: `(ber, bler)` or `(ber, bler, stats)`. Both rate vectors have
+        shape `[len(ebno_dbs)]`. Points not reached hold zero.
     """
+    if not isinstance(return_stats, bool):
+        raise TypeError("return_stats must be bool")
     if batch_size <= 0:
         raise ValueError(f"batch_size must be positive, got {batch_size}")
     if max_mc_iter <= 0:
@@ -86,10 +151,12 @@ def sim_ber(
     if not early_stop and (target_ber is not None or target_bler is not None):
         print("Warning: target_ber and target_bler are ignored without early_stop.")
 
-    ebno_dbs = torch.as_tensor(np.asarray(ebno_dbs, dtype=np.float64)).to(dtype=dtype, device=device)
+    ebno_dbs = torch.as_tensor(ebno_dbs, dtype=dtype, device=device).detach()
+    if ebno_dbs.ndim != 1:
+        raise ValueError("ebno_dbs must be one-dimensional")
     num_points = ebno_dbs.shape[0]
-    bit_errors, block_errors = np.zeros(num_points, np.int64), np.zeros(num_points, np.int64)
-    nb_bits, nb_blocks = np.zeros(num_points, np.int64), np.zeros(num_points, np.int64)
+    totals = np.zeros((num_points, 5), np.int64)
+    bit_errors, block_errors, nb_bits, nb_blocks, iterations = totals.T
     status = [SimStatus.NOT_RUN] * num_points
 
     def counts() -> tuple[Tensor, ...]:
@@ -110,16 +177,16 @@ def sim_ber(
                 if soft_estimates:
                     b_hat = hard_decisions(b_hat)
 
-                bit_errors[snr_idx] += int(count_errors(b, b_hat))
-                block_errors[snr_idx] += int(count_block_errors(b, b_hat))
-                nb_bits[snr_idx] += b.numel()
-                nb_blocks[snr_idx] += b[..., -1].numel()
+                # Finish both reductions before recording a batch. An interrupt
+                # during a device synchronisation must leave the counts aligned.
+                totals[snr_idx] += (int(count_errors(b, b_hat)), int(count_block_errors(b, b_hat)),
+                                    b.numel(), b.numel() // b.shape[-1], 1)
 
                 if callback is not None:
                     action = callback(mc_iter, snr_idx, ebno_dbs, *counts())
                     if action in ("next", "stop"):
-                        status[snr_idx] = SimStatus.STOPPED_BY_CALLBACK
                         stop_sweep = action == "stop"
+                        status[snr_idx] = SimStatus.STOPPED_BY_CALLBACK if stop_sweep else SimStatus.NEXT_BY_CALLBACK
                         break
 
                 if num_target_bit_errors is not None and bit_errors[snr_idx] >= num_target_bit_errors:
@@ -131,7 +198,9 @@ def sim_ber(
             else:
                 status[snr_idx] = SimStatus.REACHED_MAX_ITER
 
-            if early_stop and status[snr_idx] is SimStatus.REACHED_MAX_ITER:
+            # A count target ends the current point. Its measured rate can
+            # still end the entire sweep. Honour explicit callback actions.
+            if early_stop and status[snr_idx] not in (SimStatus.STOPPED_BY_CALLBACK, SimStatus.NEXT_BY_CALLBACK):
                 ber_i = bit_errors[snr_idx] / nb_bits[snr_idx]
                 bler_i = block_errors[snr_idx] / nb_blocks[snr_idx]
                 if bit_errors[snr_idx] == 0 and block_errors[snr_idx] == 0:
@@ -158,10 +227,17 @@ def sim_ber(
     except KeyboardInterrupt:
         if forward_keyboard_interrupt:
             raise
+        status[snr_idx] = SimStatus.INTERRUPTED
         print(f"\nSimulation stopped by the user at Eb/N0 = {float(ebno_dbs[snr_idx]):.1f} dB.")
 
     with np.errstate(invalid="ignore", divide="ignore"):
         ber = np.nan_to_num(bit_errors / nb_bits, nan=0.0, posinf=0.0)
         bler = np.nan_to_num(block_errors / nb_blocks, nan=0.0, posinf=0.0)
-    to_t = lambda a: torch.from_numpy(a).to(dtype=dtype, device=device)  # noqa: E731
-    return to_t(ber), to_t(bler)
+    rates = torch.from_numpy(ber).to(ebno_dbs), torch.from_numpy(bler).to(ebno_dbs)
+    if not return_stats:
+        return rates
+
+    fixed_sample = (num_target_bit_errors is None and num_target_block_errors is None
+                    and callback is None and SimStatus.INTERRUPTED not in status)
+    stats = SimStats(*counts(), torch.from_numpy(iterations.copy()), tuple(status), fixed_sample)
+    return *rates, stats

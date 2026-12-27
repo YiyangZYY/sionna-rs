@@ -29,7 +29,7 @@ from sionna_rs.phy.utils.misc import (
 )
 from sionna_rs.phy.utils.numerics import bisection_method, expand_bound
 from sionna_rs.phy.utils.plotting import PlotBER, plot_ber
-from sionna_rs.phy.utils.sim_ber import SimStatus, sim_ber
+from sionna_rs.phy.utils.sim_ber import SimStats, SimStatus, sim_ber
 from sionna_rs.phy.utils.tensors import (
     diag_part_axis,
     enumerate_indices,
@@ -56,6 +56,7 @@ __all__ = [
     "dict_keys_to_int",
     "scalar_to_shaped_tensor",
     "to_list",
+    "SimStats",
     "SimStatus",
     "bisection_method",
     "compute_ber",
