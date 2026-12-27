@@ -4,7 +4,7 @@ mod sb;
 
 use crate::cuda::BLOCK;
 use crate::cuda::borrow::context_and_stream;
-use crate::cuda::kernel_cache::Variant;
+use crate::cuda::kernel_cache::{Variant, dynamic_count};
 use crate::{Error, Result};
 use cutile::cuda_async::device_buffer::DevicePointer;
 use cutile::prelude::*;
@@ -74,9 +74,9 @@ pub unsafe fn trace_sb_chains(
             ptr::<f32>(tri_e1),
             ptr::<f32>(tri_e2),
             inv_num_rays,
-            num_rays_logical,
+            dynamic_count(num_rays_logical)?,
             num_rays_padded as i32,
-            max_depth,
+            dynamic_count(max_depth)?,
         )
         .grid((blocks, num_tx as u32, 1))
         .generics(vec![BLOCK.to_string()])
@@ -95,6 +95,7 @@ pub(crate) fn variants() -> Vec<Variant> {
         generics: vec![BLOCK.to_string()],
         params: Vec::new(),
         scalars: vec![
+            "num_rays_padded",
             "out_tris",
             "tx_positions",
             "node_bounds",

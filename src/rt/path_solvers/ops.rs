@@ -94,7 +94,12 @@ pub unsafe fn trace_sb_chains(
                     std::slice::from_raw_parts(tri_e2, num_tris * 3),
                 )
             };
-            let fake_ids = vec![0i32; num_tris * 2];
+            // The chain consumer indexes the BVH buffers directly. Ask the
+            // closest-hit routine to return the packed index as prim_id.
+            let mut packed_ids = vec![0i32; num_tris * 2];
+            for index in 0..num_tris {
+                packed_ids[2 * index + 1] = index as i32;
+            }
             let view = BvhView {
                 num_nodes,
                 num_tris,
@@ -103,7 +108,7 @@ pub unsafe fn trace_sb_chains(
                 tri_v0: v0,
                 tri_e1: e1,
                 tri_e2: e2,
-                tri_ids: &fake_ids,
+                tri_ids: &packed_ids,
             };
             let inv_n = 1.0f32 / (num_rays_logical as f32);
             let golden_angle: f32 = 2.399_963_1;

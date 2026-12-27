@@ -100,11 +100,14 @@ pub mod sb_kernel {
         tri_e1: *const f32,
         tri_e2: *const f32,
         inv_num_rays: f32,
-        num_rays: i32,
+        encoded_num_rays: i32,
         num_rays_padded: i32,
-        max_depth: i32,
+        encoded_max_depth: i32,
     ) {
         let shape: Shape<{ [BLOCK] }> = shape![BLOCK];
+        // Undo dynamic_count so all input sizes use one cached kernel.
+        let num_rays: i32 = encoded_num_rays / 2i32;
+        let max_depth: i32 = encoded_max_depth / 2i32;
         let pid: (i32, i32, i32) = get_tile_block_id();
         let r_base: i32 = pid.0 * BLOCK;
         let tx_idx: i32 = pid.1;

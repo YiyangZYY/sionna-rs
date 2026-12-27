@@ -4,7 +4,7 @@ mod planar;
 
 use crate::cuda::BLOCK;
 use crate::cuda::borrow::context_and_stream;
-use crate::cuda::kernel_cache::Variant;
+use crate::cuda::kernel_cache::{Variant, dynamic_count};
 use crate::{Error, Result};
 use cutile::cuda_async::device_buffer::DevicePointer;
 use cutile::prelude::*;
@@ -80,12 +80,12 @@ pub unsafe fn trace_radio_map_planar(
             ptr::<f32>(tri_e2),
             ptr::<i32>(tri_ids),
             ptr::<f32>(plane_params),
-            nx,
-            ny,
-            max_depth,
-            max_obj_id,
-            iso_power,
-            num_rays_logical,
+            dynamic_count(nx)?,
+            dynamic_count(ny)?,
+            dynamic_count(max_depth)?,
+            dynamic_count(max_obj_id)?,
+            dynamic_count(iso_power)?,
+            dynamic_count(num_rays_logical)?,
             num_rays_padded as i32,
             coeff,
         )
@@ -110,6 +110,7 @@ pub(crate) fn variants() -> Vec<Variant> {
         generics: vec![BLOCK.to_string()],
         params: Vec::new(),
         scalars: vec![
+            "num_rays_padded",
             "out_cells",
             "out_contribs",
             "tx_positions",

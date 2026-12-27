@@ -123,16 +123,23 @@ pub mod planar_radio_map_kernel {
         tri_e2: *const f32,
         tri_ids: *const i32,
         plane_params: *const f32,
-        nx: i32,
-        ny: i32,
-        max_depth: i32,
-        max_obj_id: i32,
-        iso_power: i32,
-        num_rays: i32,
+        encoded_nx: i32,
+        encoded_ny: i32,
+        encoded_max_depth: i32,
+        encoded_max_obj_id: i32,
+        encoded_iso_power: i32,
+        encoded_num_rays: i32,
         num_rays_padded: i32,
         coeff: f32,
     ) {
         let shape: Shape<{ [BLOCK] }> = shape![BLOCK];
+        // Undo dynamic_count so all input sizes use one cached kernel.
+        let nx: i32 = encoded_nx / 2i32;
+        let ny: i32 = encoded_ny / 2i32;
+        let max_depth: i32 = encoded_max_depth / 2i32;
+        let max_obj_id: i32 = encoded_max_obj_id / 2i32;
+        let iso_power: i32 = encoded_iso_power / 2i32;
+        let num_rays: i32 = encoded_num_rays / 2i32;
         let pid: (i32, i32, i32) = get_tile_block_id();
         let r_base: i32 = pid.0 * BLOCK;
         let tx_idx: i32 = pid.1;

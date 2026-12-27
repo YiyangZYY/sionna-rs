@@ -81,7 +81,7 @@ def trace_sb_chains(
 ) -> Tensor:
     """Trace `num_rays` specular bounce chains for all `tx_positions [T, 3]` in one launch.
 
-    Returns `out_tris [T, num_rays, max_depth]` int32 (`-1` on miss).
+    Returns packed BVH triangle indices `[T, num_rays, max_depth]` int32 (`-1` on miss).
     """
     dev = bvh["node_bounds"].device
     tx_f = tx_positions.reshape(-1, 3).to(dtype=torch.float32, device=dev).contiguous()
@@ -112,7 +112,7 @@ def trace_paths(
 ) -> dict[str, Tensor]:
     """Run Shoot-and-Bounce + Image Method path finding on `bvh`.
 
-    For large specular-only GPU ray budgets (`num_samples >= 32_768`), runs the
+    For specular-only GPU ray budgets of at least 1024 samples, runs the
     Shoot-and-Bounce stage in the fused `cutile-rs` GPU megakernel (`trace_sb_chains`)
     and refines only the deduplicated candidate chains with the Rust Image Method.
     """

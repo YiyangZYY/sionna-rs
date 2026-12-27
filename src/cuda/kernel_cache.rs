@@ -40,6 +40,20 @@ pub(crate) struct Variant {
 /// gives the same hints.
 const FILL_ROWS: usize = 16 * BLOCK;
 
+/// Encode a nonnegative launch argument with no divisibility hint.
+///
+/// cutile specializes i32 scalars on powers of two. An odd value always
+/// selects the unspecialized variant, independent of scene dimensions.
+/// The kernel divides by two before using the original count.
+pub(crate) fn dynamic_count(value: i32) -> Result<i32> {
+    if !(0..=i32::MAX / 2).contains(&value) {
+        return Err(Error::Unsupported(format!(
+            "CUDA count {value} is out of range"
+        )));
+    }
+    Ok(2 * value + 1)
+}
+
 /// The shape `[rows, rest...]` of a tensor with one row per symbol (codeword, ...).
 pub(crate) fn rows(rest: &[usize]) -> Vec<usize> {
     [&[FILL_ROWS], rest].concat()
@@ -119,8 +133,15 @@ pub fn fill(target: &str) -> Result<Vec<String>> {
         .map_err(|e| err(&e))?
         .with_default_tile_libraries();
 
-    let mut keys = Vec::new();
-    for v in variants() {
+    // Each specialization is independent. Limit concurrent compiles to keep
+    // memory bounded on build hosts with many logical cores.
+    use rayon::prelude::*;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(rayon::current_num_threads().min(4))
+        .stack_size(16 * 1024 * 1024)
+        .build()
+        .map_err(|e| err(&e))?;
+    let compile = |v: Variant| {
         // The exact (contiguous) strides go in the specialisation; the stride
         // hint is 1 where a stride is 1 and -1 (known only at launch) elsewhere.
         let shapes: Vec<(Vec<i32>, Vec<i32>)> = v
@@ -173,7 +194,23 @@ pub fn fill(target: &str) -> Result<Vec<String>> {
         let tileiras = rt::TileirasOptions::from_compile_options(&options).with_tilelibs(libs);
         let version = rt::selected_bytecode_version().map_err(|e| err(&e))?;
         rt::compile_bytecode_cached(&bytecode, version, target, &tileiras).map_err(|e| err(&e))?;
-        keys.push(key);
+        Ok(key)
+    };
+    pool.install(|| variants().into_par_iter().map(compile).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_counts_are_odd_and_reversible() {
+        for n in [0, 1, 2, 3, 64, 1025, 100_000, i32::MAX / 2] {
+            let encoded = dynamic_count(n).unwrap();
+            assert_eq!(encoded % 2, 1);
+            assert_eq!(encoded / 2, n);
+        }
+        assert!(dynamic_count(-1).is_err());
+        assert!(dynamic_count(i32::MAX / 2 + 1).is_err());
     }
-    Ok(keys)
 }
