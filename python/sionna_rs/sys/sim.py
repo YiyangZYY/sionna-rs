@@ -29,6 +29,9 @@ def simulate_slots(
 ) -> dict[str, Tensor]:
     """Run an entire multi-slot SYS loop inside Rust without per-slot Python overhead.
 
+    This fused loop runs on CPU. CUDA inputs are copied to host memory
+    and the results are returned on the pathloss tensor's device.
+
     Each slot executes:
     ``PFSchedulerSUMIMO -> downlink_fair_power_control -> OLLA/ILLA -> PHYAbstraction -> HARQ``.
 

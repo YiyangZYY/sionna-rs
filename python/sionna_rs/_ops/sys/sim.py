@@ -37,6 +37,12 @@ def _sys_simulate_slots(
     mcs_table_index: int,
     seed: int,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    # The native operation receives a single set of slot dimensions for all
+    # buffers. Check the sizes before passing it any data pointers.
+    if interference_plus_noise.shape != pathloss.shape:
+        raise ValueError("interference_plus_noise must have the same shape as pathloss")
+    if not pathloss.numel() or not rate_achievable.numel() or not bler_table_5d.numel():
+        raise ValueError("slot inputs and the BLER table must be non-empty")
     dev = pathloss.device
     pl_cpu = pathloss.detach().to(dtype=torch.float32, device="cpu").contiguous()
     if_cpu = interference_plus_noise.detach().to(dtype=torch.float32, device="cpu").contiguous()
