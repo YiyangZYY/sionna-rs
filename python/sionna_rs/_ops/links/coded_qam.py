@@ -80,6 +80,8 @@ def map_channel_demap(bits: Tensor, points: Tensor, no: float, seed: int = 0,
     its noise and gain from Philox at counter `offset + s`."""
     if channel not in CHANNELS:
         raise ValueError(f"channel must be one of {CHANNELS}, got {channel!r}")
+    if bits.device != points.device:
+        raise ValueError("bits and points must be on the same device.")
     if points.dim() != 2 or points.shape[1] != 2:
         raise ValueError("points must have shape [2^num_bits, 2]")
     num_bits = bits.shape[-1]

@@ -14,6 +14,21 @@ from sionna_rs.phy.channel import AWGN
 from sionna_rs.phy.mapping import Constellation
 
 
+@pytest.mark.parametrize("name", ["batch_size", "max_mc_iter", "num_target_block_errors"])
+@pytest.mark.parametrize("value", [0, -1])
+def test_simulate_ber_rejects_invalid_sample_limits(name, value):
+    link = CodedQAMLink(k=20, n=20, fec=None)
+    options = dict(batch_size=1, max_mc_iter=1)
+    options[name] = value
+    with pytest.raises(ValueError, match=name):
+        simulate_ber(link, [0.0], **options)
+
+
+def test_coded_qam_rejects_empty_codewords():
+    with pytest.raises(ValueError, match="positive"):
+        CodedQAMLink(k=0, n=0, fec=None)
+
+
 @gpu
 @pytest.mark.parametrize("num_bits", [2, 4, 6, 8])
 @pytest.mark.parametrize("method", ["app", "maxlog"])

@@ -14,6 +14,29 @@ from sionna_rs.phy.mapping import Constellation
 from sionna_rs.phy.ofdm import ResourceGrid
 
 
+@pytest.mark.parametrize("num_tx_ant,num_rx_ant", [(1, 2), (2, 1)])
+def test_coded_ofdm_rejects_multiple_antennas(num_tx_ant, num_rx_ant):
+    rg = ResourceGrid(3, 16, 15e3)
+    tdl = TDL("A", 300e-9, 3.5e9, num_tx_ant=num_tx_ant, num_rx_ant=num_rx_ant)
+    link = CodedOFDMLink(rg, tdl, fec=None)
+    with pytest.raises(ValueError, match="SISO"):
+        link(2, 0.0)
+
+
+def test_coded_ofdm_rejects_pilot_only_grid():
+    rg = ResourceGrid(1, 16, 15e3, pilot_pattern="kronecker", pilot_ofdm_symbol_indices=[0])
+    with pytest.raises(ValueError, match="data resource element"):
+        CodedOFDMLink(rg, TDL("A", 300e-9, 3.5e9), fec=None)
+
+
+@gpu
+def test_coded_ofdm_rejects_tdl_on_another_device():
+    rg = ResourceGrid(3, 16, 15e3, device="cuda")
+    link = CodedOFDMLink(rg, TDL("A", 300e-9, 3.5e9), fec=None, device="cuda")
+    with pytest.raises(ValueError, match="same device"):
+        link(2, 0.0)
+
+
 @gpu
 @pytest.mark.parametrize("num_bits", [2, 4, 6, 8])
 @pytest.mark.parametrize("method", ["app", "maxlog"])

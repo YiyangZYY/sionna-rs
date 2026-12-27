@@ -15,6 +15,7 @@ import torch
 from torch import Tensor, nn
 
 from sionna_rs._ops.links import coded_ofdm as fused_ofdm
+from sionna_rs.links._source import draw_bits
 from sionna_rs.phy.channel import cir_to_ofdm_channel, subcarrier_frequencies
 from sionna_rs.phy.channel.tr38901 import TDL
 from sionna_rs.phy.fec.ldpc import LDPC5GDecoder, LDPC5GEncoder
@@ -67,6 +68,8 @@ class CodedOFDMLink(nn.Module):
         self.tdl = tdl
         self.num_bits_per_symbol = int(num_bits_per_symbol)
         self.num_symbols = resource_grid.num_data_symbols
+        if self.num_symbols == 0:
+            raise ValueError("CodedOFDMLink requires at least one data resource element.")
         self.n = self.num_symbols * self.num_bits_per_symbol
         self.k = self.n if fec is None else (int(round(self.n * coderate)) if k is None else int(k))
         self.coderate = 1.0 if fec is None else self.k / self.n
@@ -112,15 +115,22 @@ class CodedOFDMLink(nn.Module):
             raise ValueError(f"fec must be 'ldpc', 'polar', or None, got {fec!r}")
 
     @torch.no_grad()
-    def forward(self, batch_size: int, ebno_db: float, seed: int = 0,
+    def forward(self, batch_size: int, ebno_db: float, seed: int | None = None,
                 offset: int = 0) -> tuple[Tensor, Tensor]:
-        """Simulates `batch_size` OFDM slots at `ebno_db` and returns `(u, u_hat)`."""
-        g = torch.Generator(device=self.device).manual_seed(int(seed) + int(offset))
-        u = torch.randint(0, 2, (batch_size, self.k), generator=g,
-                          dtype=torch.float32, device=self.device)
+        """Simulates `batch_size` OFDM slots at `ebno_db` and returns `(u, u_hat)`.
+
+        By default each call draws a fresh seed from PyTorch's CPU generator.
+        Explicit `seed` and `offset` select the source bits and AWGN. The TDL
+        draws fading from its own generator (or the device's default generator).
+        """
+        u, seed = draw_bits(batch_size, self.k, seed, offset, self._points.device)
         c = u if self.encoder is None else self.encoder(u)
 
         a, tau = self.tdl(batch_size, self.rg.num_ofdm_symbols, self._sampling_frequency)
+        if a.shape[1:5] != (1, 1, 1, 1):
+            raise ValueError("CodedOFDMLink requires a SISO channel with one TX and one RX antenna.")
+        if a.device != c.device:
+            raise ValueError("TDL and coded bits must be on the same device.")
         h_freq = cir_to_ofdm_channel(self._freqs, a, tau, normalize=self.normalize_channel)
         # [B, 1, 1, 1, 1, S, F_sel] -> [B, S * F_sel] -> select data REs -> [B * num_symbols]
         h_flat = h_freq.reshape(batch_size, -1)

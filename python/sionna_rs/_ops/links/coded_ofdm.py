@@ -62,6 +62,8 @@ def map_fading_awgn_demap(bits: Tensor, points: Tensor, h: Tensor, no: float,
     """Maps `[..., num_bits]` binary bits through QAM `points` (`[2^K, 2]`),
     multiplies by complex channel `h` (`[..., 2]` real pairs or complex), adds
     Philox AWGN of variance `no`, and returns `[..., num_bits]` coherent logits."""
+    if bits.device != points.device or bits.device != h.device:
+        raise ValueError("bits, points and h must be on the same device.")
     if points.dim() != 2 or points.shape[1] != 2:
         raise ValueError("points must have shape [2^num_bits, 2]")
     num_bits = bits.shape[-1]

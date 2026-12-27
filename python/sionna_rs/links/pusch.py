@@ -131,7 +131,8 @@ class PUSCHLink(nn.Module):
     def forward(self, batch_size: int, ebno_db: float) -> tuple[Tensor, Tensor, Tensor]:
         """Simulate `batch_size` 5G NR PUSCH slots at `ebno_db`.
 
-        Returns `(b, b_hat, tb_crc_status)`.
+        Returns `(b, b_hat, tb_crc_status)`. Later calls leave these tensors
+        unchanged, including when replaying the same CUDA graph.
         """
         no_val = ebno_db_to_no_ofdm(
             float(ebno_db),
@@ -143,7 +144,8 @@ class PUSCHLink(nn.Module):
             graph, no_buf, b_out, b_hat_out, crc_out = self._get_or_capture(batch_size, no_val)
             no_buf.fill_(no_val)
             graph.replay()
-            return b_out, b_hat_out, crc_out
+            # Every replay writes to the same three captured storage buffers.
+            return b_out.clone(), b_hat_out.clone(), crc_out.clone()
 
         no_t = torch.tensor(no_val, dtype=torch.float32, device=self.device)
         return self._run_eager(batch_size, no_t)

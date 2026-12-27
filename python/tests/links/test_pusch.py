@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from conftest import gpu
 
 from sionna_rs.links import PUSCHLink
 from sionna_rs.phy.channel.tr38901 import AntennaArray, CDL, PanelArray
@@ -12,7 +13,7 @@ from sionna_rs.phy.nr import CarrierConfig, PUSCHConfig, PUSCHDMRSConfig, TBConf
 
 ROOT = Path(__file__).resolve().parents[3]
 BLER_FIXTURE = ROOT / "fixtures/phy/nr/pusch_cdl_bler.npz"
-DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+DEVICES = ["cpu", pytest.param("cuda", marks=gpu)]
 
 
 def _make_pusch_link(device: str, *, use_cuda_graph: bool = True) -> PUSCHLink:
@@ -41,6 +42,18 @@ def _make_pusch_link(device: str, *, use_cuda_graph: bool = True) -> PUSCHLink:
         min_speed=10.0, device=device,
     )
     return PUSCHLink(pc, cdl, perfect_csi=False, use_cuda_graph=use_cuda_graph, device=device)
+
+
+@gpu
+def test_pusch_graph_replay_preserves_previous_slot_outputs():
+    link = _make_pusch_link("cuda")
+    first = link(4, -5.0)
+    saved = tuple(t.clone() for t in first)
+    second = link(4, 20.0)
+    assert not torch.equal(saved[0], second[0])  # fresh random payload
+    for old, snapshot, new in zip(first, saved, second):
+        assert old.data_ptr() != new.data_ptr()
+        assert torch.equal(old, snapshot)
 
 
 @pytest.mark.parametrize("device", DEVICES)

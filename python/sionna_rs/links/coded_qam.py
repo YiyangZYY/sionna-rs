@@ -13,6 +13,7 @@ import torch
 from torch import Tensor, nn
 
 from sionna_rs._ops.links import coded_qam as fused_channel
+from sionna_rs.links._source import draw_bits
 from sionna_rs.phy.fec.ldpc import LDPC5GDecoder, LDPC5GEncoder
 from sionna_rs.phy.fec.polar import Polar5GDecoder, Polar5GEncoder
 from sionna_rs.phy.mapping import Constellation
@@ -45,6 +46,8 @@ class CodedQAMLink(nn.Module):
                  cn_update: str = "boxplus-phi", channel: str = "awgn",
                  device: torch.device | str | None = None):
         super().__init__()
+        if k <= 0 or n <= 0 or num_bits_per_symbol <= 0:
+            raise ValueError("k, n and num_bits_per_symbol must be positive.")
         if n % num_bits_per_symbol != 0:
             raise ValueError(f"n={n} must be divisible by num_bits_per_symbol={num_bits_per_symbol}")
         self.k, self.n = int(k), int(n)
@@ -78,12 +81,15 @@ class CodedQAMLink(nn.Module):
             raise ValueError(f"fec must be 'ldpc', 'polar', or None, got {fec!r}")
 
     @torch.no_grad()
-    def forward(self, batch_size: int, ebno_db: float, seed: int = 0,
+    def forward(self, batch_size: int, ebno_db: float, seed: int | None = None,
                 offset: int = 0) -> tuple[Tensor, Tensor]:
-        """Simulates `batch_size` blocks at `ebno_db` and returns `(u, u_hat)`."""
-        g = torch.Generator(device=self.device).manual_seed(int(seed) + int(offset))
-        u = torch.randint(0, 2, (batch_size, self.k), generator=g,
-                          dtype=torch.float32, device=self.device)
+        """Simulates `batch_size` blocks at `ebno_db` and returns `(u, u_hat)`.
+
+        By default each call draws a fresh seed from PyTorch's CPU generator.
+        Use `torch.manual_seed` to reproduce a sweep, or supply `seed` and
+        `offset` to replay a particular batch of bits, noise and fading.
+        """
+        u, seed = draw_bits(batch_size, self.k, seed, offset, self._points.device)
         c = u if self.encoder is None else self.encoder(u)
         no = ebno_db_to_no(ebno_db, self.num_bits_per_symbol, self.coderate)
         c_syms = c.reshape(batch_size * self.num_symbols, self.num_bits_per_symbol)
@@ -100,6 +106,12 @@ def simulate_ber(link: CodedQAMLink, ebno_dbs: list[float], batch_size: int,
                  max_mc_iter: int, num_target_block_errors: int | None = None,
                  seed: int = 0) -> tuple[Tensor, Tensor]:
     """Monte Carlo BER and BLER sweep over `ebno_dbs`."""
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive.")
+    if max_mc_iter <= 0:
+        raise ValueError("max_mc_iter must be positive.")
+    if num_target_block_errors is not None and num_target_block_errors <= 0:
+        raise ValueError("num_target_block_errors must be positive or None.")
     bers, blers = [], []
     offset = 0
     for ebno_db in ebno_dbs:
@@ -114,6 +126,6 @@ def simulate_ber(link: CodedQAMLink, ebno_dbs: list[float], batch_size: int,
             total_blks += batch_size
             if num_target_block_errors is not None and blk_err >= num_target_block_errors:
                 break
-        bers.append(bit_err / max(total_bits, 1))
-        blers.append(blk_err / max(total_blks, 1))
+        bers.append(bit_err / total_bits)
+        blers.append(blk_err / total_blks)
     return torch.tensor(bers, dtype=torch.float64), torch.tensor(blers, dtype=torch.float64)
