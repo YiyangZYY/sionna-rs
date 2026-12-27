@@ -40,11 +40,12 @@ class PathSolver:
         max_depth : int, default 3
             Maximum number of surface interactions per path.
         max_num_paths_per_src : int, default 1_000_000
-            Upper bound on returned paths per `(rx, tx)` pair.
+            Upper bound on returned paths per `(rx, tx)` pair. The tracing
+            implementation also caps each pair at 4096 paths.
         samples_per_src : int, default 100_000
             Number of Fibonacci-sphere candidate rays shot per transmitter.
         synthetic_array : bool, default True
-            Use synthetic array phase shifts instead of tracing per-element rays.
+            Use synthetic array phase shifts. Per-element tracing is unavailable.
         los : bool, default True
             Include line-of-sight paths.
         specular_reflection : bool, default True
@@ -54,11 +55,14 @@ class PathSolver:
         refraction : bool, default True
             Include transmission/refraction paths through thin slabs.
         diffraction : bool, default False
-            Reserved for edge diffraction.
+            Edge diffraction is unavailable in the path solver.
         seed : int, default 42
-            Random seed (reserved for stochastic sampling).
+            Reserved for compatibility. The current solver is deterministic.
         """
-        _ = (diffraction, seed)
+        if diffraction:
+            raise NotImplementedError("PathSolver does not trace diffraction paths")
+        if not synthetic_array:
+            raise NotImplementedError("synthetic_array=False requires per-element ray tracing")
         if len(scene.transmitters) == 0 or len(scene.receivers) == 0:
             raise ValueError("Scene must contain at least one transmitter and one receiver")
         if scene.tx_array is None or scene.rx_array is None:

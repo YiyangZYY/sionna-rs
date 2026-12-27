@@ -48,6 +48,11 @@ def _devices():
     return devs
 
 
+def test_rcs_rejects_per_element_tracing():
+    with pytest.raises(NotImplementedError, match="synthetic_array=False"):
+        RCSSolver()(Scene(), synthetic_array=False)
+
+
 def test_constant_rcs_cpm_and_registries():
     k_i = normalize(torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, -1.0]], dtype=torch.float32))
     k_s = normalize(torch.tensor([[-1.0, 0.0, 0.0], [0.0, -1.0, 1.0]], dtype=torch.float32))

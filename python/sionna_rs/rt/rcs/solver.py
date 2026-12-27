@@ -93,6 +93,8 @@ class RCSSolver:
             raise ValueError("`samples_per_sp` must be greater than or equal to one")
         if not isinstance(synthetic_array, bool):
             raise TypeError("`synthetic_array` must be a bool")
+        if not synthetic_array:
+            raise NotImplementedError("synthetic_array=False requires per-element ray tracing")
         if not isinstance(los, bool):
             raise TypeError("`los` must be a bool")
         if not isinstance(specular_reflection, bool):
@@ -287,24 +289,19 @@ class RCSSolver:
 
         tx_ant_offsets = [
             tx_array.rotated_positions(
-                wavelength, tx.orientation.to(dtype=dtype, device=device)
-            )
-            .to(dtype=dtype, device=device)
-            .repeat_interleave(num_tx_pol, dim=0)
+                wavelength, tx.orientation.to(dtype=dtype, device=device), expand_patterns=True
+            ).to(dtype=dtype, device=device)
             for tx in tx_list
         ]
         rx_ant_offsets = [
             rx_array.rotated_positions(
-                wavelength, rx.orientation.to(dtype=dtype, device=device)
-            )
-            .to(dtype=dtype, device=device)
-            .repeat_interleave(num_rx_pol, dim=0)
+                wavelength, rx.orientation.to(dtype=dtype, device=device), expand_patterns=True
+            ).to(dtype=dtype, device=device)
             for rx in rx_list
         ]
-        tx_pol_idx = [i % num_tx_pol for i in range(num_tx_ant)]
-        rx_pol_idx = [i % num_rx_pol for i in range(num_rx_ant)]
-        rp_t = torch.tensor(rx_pol_idx, dtype=torch.long, device=device)
-        tp_t = torch.tensor(tx_pol_idx, dtype=torch.long, device=device)
+        # Match the [polarization, physical element] order of expand_patterns.
+        rp_t = torch.arange(num_rx_ant, device=device) // rx_array.array_size
+        tp_t = torch.arange(num_tx_ant, device=device) // tx_array.array_size
 
         rx_aperture = wavelength * _INV_SQRT_4PI
 
@@ -490,14 +487,11 @@ class RCSSolver:
                 e_rx_pols.append(torch.stack(e_list, dim=0))
 
         prop_phase = -k0 * total_dist  # [N]
-        if synthetic_array:
-            tx_off_t = torch.stack(tx_ant_offsets, dim=0)  # [T, Ta, 3]
-            rx_off_t = torch.stack(rx_ant_offsets, dim=0)  # [R, Ra, 3]
-            tx_phase = k0 * torch.matmul(tx_off_t[t_idx], k_t.unsqueeze(-1)).squeeze(-1)  # [N, Ta]
-            rx_phase = k0 * torch.matmul(rx_off_t[r_idx], k_r.unsqueeze(-1)).squeeze(-1)  # [N, Ra]
-            total_phase = prop_phase.unsqueeze(1).unsqueeze(2) + rx_phase.unsqueeze(2) + tx_phase.unsqueeze(1)
-        else:
-            total_phase = prop_phase.unsqueeze(1).unsqueeze(2).expand(n_valid, num_rx_ant, num_tx_ant)
+        tx_off_t = torch.stack(tx_ant_offsets, dim=0)  # [T, Ta, 3]
+        rx_off_t = torch.stack(rx_ant_offsets, dim=0)  # [R, Ra, 3]
+        tx_phase = k0 * torch.matmul(tx_off_t[t_idx], k_t.unsqueeze(-1)).squeeze(-1)  # [N, Ta]
+        rx_phase = k0 * torch.matmul(rx_off_t[r_idx], k_r.unsqueeze(-1)).squeeze(-1)  # [N, Ra]
+        total_phase = prop_phase.unsqueeze(1).unsqueeze(2) + rx_phase.unsqueeze(2) + tx_phase.unsqueeze(1)
 
         cos_p = torch.cos(total_phase)
         sin_p = torch.sin(total_phase)
@@ -520,6 +514,7 @@ class RCSSolver:
         if use_cpu_fast:
             return Paths(
                 a=(a_real.to(out_device), a_imag.to(out_device)),
+                propagation_phase=prop_phase.to(out_device),
                 tau=tau.to(out_device),
                 theta_t=theta_t.to(out_device),
                 phi_t=phi_t.to(out_device),
@@ -535,6 +530,7 @@ class RCSSolver:
 
         return Paths(
             a=(a_real, a_imag),
+            propagation_phase=prop_phase,
             tau=tau,
             theta_t=theta_t,
             phi_t=phi_t,

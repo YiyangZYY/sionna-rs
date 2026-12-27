@@ -19,6 +19,12 @@ from sionna_rs.rt.path_solvers import PathSolver
 DEVICES = ["cpu"] + (["cuda:0"] if torch.cuda.is_available() else [])
 
 
+@pytest.mark.parametrize("option", [{"diffraction": True}, {"synthetic_array": False}])
+def test_path_solver_rejects_unsupported_propagation(option):
+    with pytest.raises(NotImplementedError, match=next(iter(option))):
+        PathSolver()(load_scene(scenes.empty), **option)
+
+
 @pytest.mark.parametrize("device", DEVICES)
 def test_empty_scene_los_matches_friis_and_sionna(device):
     ref_rt = pytest.importorskip("sionna.rt")
@@ -149,6 +155,25 @@ def test_box_and_street_canyon_multibounce_and_taps():
     h_taps = paths.taps(bandwidth=20e6, l_min=-2, l_max=10, sampling_frequency=15e3, num_time_steps=4)
     assert h_taps.shape == (1, 1, 1, 4, 4, 13)
     assert torch.isfinite(h_taps.real).all() and torch.isfinite(h_taps.imag).all()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_moving_reflector_doppler_and_velocity_gradient(device):
+    # Sionna RT 2.2.1 simple_reflector, symmetric incidence at 45 degrees.
+    # A rising reflector shortens both legs and leaves the direct ray unchanged.
+    scene = load_scene(scenes.simple_reflector, device=device)
+    scene.frequency = 3.5e9
+    scene.tx_array = scene.rx_array = PlanarArray(num_rows=1, num_cols=1, pattern="iso", polarization="V")
+    scene.add(Transmitter("tx", position=[-1.0, 0.0, 1.0]))
+    scene.add(Receiver("rx", position=[1.0, 0.0, 1.0]))
+    velocity = torch.tensor([0., 0., 2.], device=device, requires_grad=True)
+    next(iter(scene.objects.values())).velocity = velocity
+    paths = PathSolver()(scene, max_depth=2, samples_per_src=2048, refraction=False)
+    shift = paths.doppler.flatten()[paths.tau.flatten().argsort()]
+    slope = math.sqrt(2) / scene.wavelength
+    torch.testing.assert_close(shift, velocity.new_tensor([0., 2 * slope]))
+    grad, = torch.autograd.grad(shift.sum(), velocity)
+    torch.testing.assert_close(grad, velocity.new_tensor([0., 0., slope]))
 
 
 def test_path_solver_differentiable_wrt_material():

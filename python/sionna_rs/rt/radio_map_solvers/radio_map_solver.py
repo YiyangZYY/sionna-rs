@@ -6,6 +6,8 @@ Follows `RadioMapSolver` in Sionna RT 2.2.1's
 
 from __future__ import annotations
 
+import warnings
+
 import torch
 from torch import Tensor
 
@@ -65,12 +67,28 @@ class RadioMapSolver:
         precoding_vec: Tensor | None = None,
         seed: int = 42,
     ) -> PlanarRadioMap | MeshRadioMap:
-        """Compute a `PlanarRadioMap` or `MeshRadioMap` for all transmitters in `scene`."""
-        _ = (diffuse_reflection, precoding_vec, seed)
+        """Compute a planar or mesh radio map for all transmitters in `scene`.
+
+        Planar maps support LoS, specular reflection and refraction. Mesh maps
+        support LoS only (`max_depth=0`). The deterministic Fibonacci lattice
+        is independent of `seed`, which is reserved for compatibility.
+        """
+        if diffuse_reflection:
+            raise NotImplementedError("RadioMapSolver does not support diffuse_reflection")
+        if precoding_vec is not None:
+            raise NotImplementedError("RadioMapSolver does not support precoding_vec")
+        if measurement_surface is not None and max_depth > 0 and (specular_reflection or refraction):
+            raise NotImplementedError("Mesh radio maps support LoS only. Set max_depth=0.")
         if len(scene.transmitters) == 0:
             raise ValueError("Scene must contain at least one transmitter")
         if scene.tx_array is None:
             raise ValueError("Scene `tx_array` must be set before calling RadioMapSolver")
+        if scene.tx_array.num_ant > 1:
+            warnings.warn(
+                "RadioMapSolver uses the element pattern only. The map omits coherent "
+                "transmit array gain and cannot predict beamforming coverage.",
+                UserWarning, stacklevel=2,
+            )
 
         dtype = scene.dtype
         device = scene.device
@@ -105,7 +123,6 @@ class RadioMapSolver:
         tx_list = list(scene.transmitters.values())
         tx_array = scene.tx_array
         rx_array = scene.rx_array
-        num_tx_pol = len(tx_array.antenna_pattern.patterns)
 
         centers_flat = rmap.cell_centers.reshape(-1, 3)  # [C, 3]
         num_cells = centers_flat.shape[0]

@@ -5,8 +5,6 @@ Follows `Paths` in Sionna RT 2.2.1's `sionna/rt/path_solvers/paths.py`.
 
 from __future__ import annotations
 
-import math
-
 import numpy as np
 import torch
 from torch import Tensor
@@ -53,6 +51,8 @@ class Paths:
         valid: Tensor,
         doppler: Tensor,
         synthetic_array: bool = True,
+        *,
+        propagation_phase: Tensor | None = None,
     ) -> None:
         self.a = a
         self.tau = tau
@@ -66,6 +66,10 @@ class Paths:
         self.valid = valid
         self.doppler = doppler
         self.synthetic_array = synthetic_array
+        # Solvers include -k0 * distance in a, in the order of valid paths.
+        # Keep the original phases to avoid reconstructing large angles from
+        # rounded delays. Manually constructed Paths may omit this information.
+        self._propagation_phase = propagation_phase
 
     @property
     def a_complex(self) -> Tensor:
@@ -117,9 +121,21 @@ class Paths:
 
         `a` has shape `[num_rx, num_rx_ant, num_tx, num_tx_ant, num_paths, num_time_steps]`
         complex; `tau` has shape `[num_rx, num_tx, num_paths]` (or non-synthetic).
+        For solver outputs, delay normalization references both delays and
+        carrier phase to the first arrival for each receiver-transmitter pair.
         """
         a_c = self.a_complex  # [R, Ra, T, Ta, P]
         tau = self._normalized_tau(normalize_delays)
+        if normalize_delays and self.num_paths and self._propagation_phase is not None:
+            # The first arrival has the largest (least negative) unwrapped
+            # propagation phase. Remove it from every path, preserving array
+            # offsets and relative phases, including those due to materials.
+            phases = torch.full_like(self.tau, -torch.inf)
+            phases.masked_scatter_(self.valid, self._propagation_phase)
+            first = phases.amax(dim=-1, keepdim=True)
+            first = torch.where(torch.isfinite(first), first, 0.0)
+            rotation = torch.complex(torch.cos(first), -torch.sin(first))
+            a_c = a_c * rotation[:, None, :, None, :]
 
         t_steps = torch.arange(num_time_steps, dtype=tau.dtype, device=tau.device) / float(
             sampling_frequency
@@ -142,7 +158,11 @@ class Paths:
         normalize: bool = False,
         out_type: str = "torch",
     ) -> Tensor | np.ndarray:
-        """Channel frequency response `[num_rx, num_rx_ant, num_tx, num_tx_ant, num_time_steps, num_subcarriers]`."""
+        """Channel frequency response `[num_rx, num_rx_ant, num_tx, num_tx_ant, num_time_steps, num_subcarriers]`.
+
+        Normalization sets the mean power of each nonzero link to one,
+        averaging over its antenna pairs, time steps and subcarriers.
+        """
         a_t, tau = self.cir(
             sampling_frequency=sampling_frequency,
             num_time_steps=num_time_steps,
@@ -165,8 +185,8 @@ class Paths:
         # Contract path axis P: a_t [R, Ra, T, Ta, P, S], exp_f [R, 1/Ra, T, 1/Ta, P, F] -> [R, Ra, T, Ta, S, F]
         h = torch.einsum("...ps,...pf->...sf", a_t, exp_f)
         if normalize:
-            energy = (h.abs() ** 2).mean(dim=(-2, -1), keepdim=True).clamp_min(1e-30)
-            h = h / torch.sqrt(energy)
+            energy = h.abs().square().mean(dim=(1, 3, 4, 5), keepdim=True)
+            h = h / energy.masked_fill(energy == 0, 1).sqrt()
         if out_type == "numpy":
             return h.detach().cpu().numpy()
         return h
@@ -182,7 +202,11 @@ class Paths:
         normalize: bool = False,
         out_type: str = "torch",
     ) -> Tensor | np.ndarray:
-        """Baseband equivalent channel taps `[num_rx, num_rx_ant, num_tx, num_tx_ant, num_time_steps, L]`."""
+        """Baseband equivalent channel taps `[num_rx, num_rx_ant, num_tx, num_tx_ant, num_time_steps, L]`.
+
+        Normalization sets the total tap energy of each nonzero link to
+        one on average over antenna pairs and time steps.
+        """
         a_t, tau = self.cir(
             sampling_frequency=sampling_frequency,
             num_time_steps=num_time_steps,
@@ -197,15 +221,12 @@ class Paths:
             tau_exp = tau
         # sinc(l - B * tau)
         x = lags.view(1, 1, 1, 1, 1, -1) - float(bandwidth) * tau_exp.unsqueeze(-1)
-        sinc_vals = torch.where(
-            x.abs() < 1e-7,
-            torch.ones_like(x),
-            torch.sin(math.pi * x) / (math.pi * x),
-        )
+        # Normalized delays often give x=0. torch.sinc has a finite derivative there.
+        sinc_vals = torch.sinc(x)
         h_t = torch.einsum("...ps,...pl->...sl", a_t, sinc_vals.to(a_t.dtype))
         if normalize:
-            energy = (h_t.abs() ** 2).sum(dim=-1, keepdim=True).mean(dim=-2, keepdim=True).clamp_min(1e-30)
-            h_t = h_t / torch.sqrt(energy)
+            energy = h_t.abs().square().sum(dim=-1, keepdim=True).mean(dim=(1, 3, 4), keepdim=True)
+            h_t = h_t / energy.masked_fill(energy == 0, 1).sqrt()
         if out_type == "numpy":
             return h_t.detach().cpu().numpy()
         return h_t

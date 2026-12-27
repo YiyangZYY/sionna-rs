@@ -6,6 +6,7 @@ Follows `FieldCalculator` in Sionna RT 2.2.1's
 
 from __future__ import annotations
 
+import numpy as np
 import torch
 from torch import Tensor
 
@@ -42,6 +43,24 @@ def _scene_requires_grad(scene) -> bool:
             if d.position.requires_grad or d.orientation.requires_grad or d.velocity.requires_grad:
                 return True
     return False
+
+
+def _interaction_speed(scene, objects, interactions, directions: Tensor) -> Tensor:
+    """Sum v · (k_out - k_in) over each path's moving surfaces, in m/s."""
+    # Reuse the CPU geometry indices collected for the material lookup.
+    # Object IDs need not be dense, and several objects can share a material.
+    active = interactions != int(InteractionType.NONE)
+    ids, inverse = np.unique(objects[active], return_inverse=True)
+    if not len(ids):
+        return directions.new_zeros(directions.shape[0])
+    names = scene.object_id_to_name
+    velocities = [scene.get(names[int(i)]).velocity.to(directions) for i in ids]
+    # Inactive segments use the last, stationary entry.
+    index = np.full(objects.shape, len(ids), dtype=np.int64)
+    index[active] = inverse
+    table = torch.stack([*velocities, directions.new_zeros(3)])
+    velocity = table[torch.as_tensor(index, device=directions.device)]
+    return (velocity * directions.diff(dim=1)).sum(dim=(1, 2))
 
 
 def compute_fields(
@@ -175,7 +194,6 @@ def compute_fields(
     theta_r[r_idx, t_idx, p_idx] = th_r
     phi_r[r_idx, t_idx, p_idx] = ph_r
     tau[r_idx, t_idx, p_idx] = total_dist / SPEED_OF_LIGHT
-    doppler[r_idx, t_idx, p_idx] = dop_act
 
     # Batched TX & RX antenna patterns in world implicit 4D real Jones basis:
     # c_t_pols: list of [N, 4], c_r_pols: list of [N, 4]
@@ -201,6 +219,7 @@ def compute_fields(
     if max_depth > 0:
         i_act_cpu = i_act.detach().cpu().numpy()
         o_act_cpu = o_act.detach().cpu().numpy()
+        dop_act = dop_act + _interaction_speed(scene, o_act_cpu, i_act_cpu, seg_dirs) / wavelength
 
         # Collect all standard RadioMaterial specular bounces across every depth.
         spec_n_idx: list[int] = []
@@ -303,6 +322,8 @@ def compute_fields(
                         ).to(dtype=dtype, device=device)
                         e_rx_pols[tp] = _scatter_matmul(e_rx_pols[tp], sub, j_mat)
 
+    doppler[r_idx, t_idx, p_idx] = dop_act
+
     # Spreading factor [N]
     is_diffuse = (i_act == int(InteractionType.DIFFUSE)).any(dim=1) if max_depth > 0 else torch.zeros(n_valid, dtype=torch.bool, device=device)
     first_len = seg_lens[:, 0]
@@ -317,10 +338,8 @@ def compute_fields(
         tx_ant_offsets = torch.stack(
             [
                 tx_array.rotated_positions(
-                    wavelength, tx.orientation.to(dtype=dtype, device=device)
-                )
-                .to(dtype=dtype, device=device)
-                .repeat_interleave(num_tx_pol, dim=0)
+                    wavelength, tx.orientation.to(dtype=dtype, device=device), expand_patterns=True
+                ).to(dtype=dtype, device=device)
                 for tx in tx_list
             ],
             dim=0,
@@ -328,10 +347,8 @@ def compute_fields(
         rx_ant_offsets = torch.stack(
             [
                 rx_array.rotated_positions(
-                    wavelength, rx.orientation.to(dtype=dtype, device=device)
-                )
-                .to(dtype=dtype, device=device)
-                .repeat_interleave(num_rx_pol, dim=0)
+                    wavelength, rx.orientation.to(dtype=dtype, device=device), expand_patterns=True
+                ).to(dtype=dtype, device=device)
                 for rx in rx_list
             ],
             dim=0,
@@ -358,8 +375,9 @@ def compute_fields(
             pol_re[:, rp, tp] = dot_c.real
             pol_im[:, rp, tp] = dot_c.imag
 
-    rp_t = torch.tensor([i % num_rx_pol for i in range(num_rx_ant)], dtype=torch.long, device=device)
-    tp_t = torch.tensor([i % num_tx_pol for i in range(num_tx_ant)], dtype=torch.long, device=device)
+    # Sionna flattens [polarization, physical element] in that order.
+    rp_t = torch.arange(num_rx_ant, device=device) // rx_array.array_size
+    tp_t = torch.arange(num_tx_ant, device=device) // tx_array.array_size
     dot_re = pol_re[:, rp_t.unsqueeze(1), tp_t.unsqueeze(0)]  # [N, Ra, Ta]
     dot_im = pol_im[:, rp_t.unsqueeze(1), tp_t.unsqueeze(0)]  # [N, Ra, Ta]
 
@@ -373,6 +391,7 @@ def compute_fields(
     if use_cpu_fast:
         return Paths(
             a=(a_real.to(out_device), a_imag.to(out_device)),
+            propagation_phase=prop_phase.to(out_device),
             tau=tau.to(out_device),
             theta_t=theta_t.to(out_device),
             phi_t=phi_t.to(out_device),
@@ -388,6 +407,7 @@ def compute_fields(
 
     return Paths(
         a=(a_real, a_imag),
+        propagation_phase=prop_phase,
         tau=tau,
         theta_t=theta_t,
         phi_t=phi_t,

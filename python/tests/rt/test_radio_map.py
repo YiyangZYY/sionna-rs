@@ -16,6 +16,12 @@ from sionna_rs.rt.radio_map_solvers import MeshRadioMap, PlanarRadioMap, RadioMa
 DEVICES = ["cpu"] + (["cuda:0"] if torch.cuda.is_available() else [])
 
 
+@pytest.mark.parametrize("option", [{"diffuse_reflection": True}, {"precoding_vec": torch.ones(1)}])
+def test_radio_map_rejects_unsupported_propagation(option):
+    with pytest.raises(NotImplementedError, match=next(iter(option))):
+        RadioMapSolver()(load_scene(scenes.empty), **option)
+
+
 @pytest.mark.parametrize("device", DEVICES)
 def test_planar_radio_map_los_matches_friis_and_sionna(device):
     ref_rt = pytest.importorskip("sionna.rt")
@@ -79,6 +85,14 @@ def test_planar_radio_map_los_matches_friis_and_sionna(device):
     plt.close(fig)
 
 
+def test_multiple_tx_elements_warn_about_missing_array_gain():
+    scene = load_scene(scenes.empty)
+    scene.tx_array = PlanarArray(num_rows=1, num_cols=2, pattern="iso", polarization="V")
+    scene.add(Transmitter("tx", position=[0., 0., 5.]))
+    with pytest.warns(UserWarning, match="beamforming"):
+        RadioMapSolver()(scene, max_depth=0)
+
+
 @pytest.mark.parametrize("device", DEVICES)
 def test_planar_radio_map_with_reflector_and_mesh_map(device):
     scene = load_scene(scenes.simple_reflector, device=device)
@@ -104,6 +118,8 @@ def test_planar_radio_map_with_reflector_and_mesh_map(device):
 
     # MeshRadioMap on the reflector object itself
     obj = next(iter(scene.objects.values()))
+    with pytest.raises(NotImplementedError, match="max_depth=0"):
+        RadioMapSolver()(scene, measurement_surface=obj, max_depth=1)
     mrm = RadioMapSolver()(scene, measurement_surface=obj, max_depth=0, los=True)
     assert isinstance(mrm, MeshRadioMap)
     assert mrm.path_gain.shape == (1, obj.faces.shape[0])
