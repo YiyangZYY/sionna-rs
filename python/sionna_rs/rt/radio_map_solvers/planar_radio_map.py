@@ -81,7 +81,7 @@ class PlanarRadioMap(RadioMap):
     def show(
         self,
         metric: str = "path_gain",
-        tx: int | None = None,
+        tx: int | str | None = None,
         vmin: float | None = None,
         vmax: float | None = None,
         show_tx: bool = True,
@@ -90,24 +90,23 @@ class PlanarRadioMap(RadioMap):
         import matplotlib.pyplot as plt
         import numpy as np
 
-        vals = self._select_metric(metric, tx).detach().cpu().numpy()
+        vals = self.transmitter_radio_map(metric, tx).detach().cpu().numpy()
         vals_db = 10.0 * np.log10(np.maximum(vals, 1e-30))
         if metric == "rss":
             vals_db = vals_db + 30.0  # dBm
 
         fig, ax = plt.subplots()
         im = ax.imshow(vals_db, origin="lower", vmin=vmin, vmax=vmax)
-        fig.colorbar(im, ax=ax, label=f"{metric} [dB]")
+        fig.colorbar(im, ax=ax, label="RSS [dBm]" if metric == "rss" else f"{metric} [dB]")
         ax.set_xlabel("Cell X")
         ax.set_ylabel("Cell Y")
         ax.set_title(f"Radio Map ({metric})")
-        if show_tx and len(self._scene.transmitters) > 0:
-            tx_pos = self.tx_positions.detach().cpu().numpy()
-            c = self._center.detach().cpu().numpy()
-            cs = self._cell_size.detach().cpu().numpy()
-            ny, nx = self._cells_per_dim
-            sx, sy = nx * cs[0], ny * cs[1]
-            tx_x = (tx_pos[:, 0] - c[0] + 0.5 * sx) / cs[0] - 0.5
-            tx_y = (tx_pos[:, 1] - c[1] + 0.5 * sy) / cs[1] - 0.5
-            ax.scatter(tx_x, tx_y, c="red", marker="+", s=60, label="TX")
+        if show_tx and self.num_tx > 0:
+            local = (self.tx_positions - self.center) @ self.to_world
+            ny, nx = self.cells_per_dim
+            xy = local[:, :2] / self.cell_size + local.new_tensor([(nx - 1) / 2, (ny - 1) / 2])
+            xy = xy.detach().cpu().numpy()
+            ax.scatter(*xy.T, c="red", marker="+", s=60, label="TX")
+            for name, point in zip(self.tx_names, xy, strict=True):
+                ax.annotate(name, point, xytext=(4, 4), textcoords="offset points")
         return fig

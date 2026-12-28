@@ -16,10 +16,9 @@ from sionna_rs.rt.radio_map_solvers import MeshRadioMap, PlanarRadioMap, RadioMa
 DEVICES = ["cpu"] + (["cuda:0"] if torch.cuda.is_available() else [])
 
 
-@pytest.mark.parametrize("option", [{"diffuse_reflection": True}, {"precoding_vec": torch.ones(1)}])
-def test_radio_map_rejects_unsupported_propagation(option):
-    with pytest.raises(NotImplementedError, match=next(iter(option))):
-        RadioMapSolver()(load_scene(scenes.empty), **option)
+def test_radio_map_rejects_diffuse_reflection():
+    with pytest.raises(NotImplementedError, match="diffuse_reflection"):
+        RadioMapSolver()(load_scene(scenes.empty), diffuse_reflection=True)
 
 
 @pytest.mark.parametrize("device", DEVICES)

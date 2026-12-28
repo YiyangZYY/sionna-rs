@@ -16,6 +16,7 @@ from sionna_rs.rt.antenna_pattern import IsoPattern
 from sionna_rs.rt.constants import PI
 from sionna_rs.rt.radio_map_solvers.mesh_radio_map import MeshRadioMap
 from sionna_rs.rt.radio_map_solvers.planar_radio_map import PlanarRadioMap
+from sionna_rs.rt.radio_map_solvers.precoding import precoded_gain, precoding_weights
 from sionna_rs.rt.radio_materials.radio_material import (
     RadioMaterial,
     complex_relative_permittivity,
@@ -64,26 +65,51 @@ class RadioMapSolver:
         specular_reflection: bool = True,
         diffuse_reflection: bool = False,
         refraction: bool = True,
-        precoding_vec: Tensor | None = None,
+        precoding_vec: Tensor | tuple[Tensor, Tensor] | list[Tensor] | None = None,
         seed: int = 42,
+        *,
+        tx_batch_size: int | None = None,
     ) -> PlanarRadioMap | MeshRadioMap:
         """Compute a planar or mesh radio map for all transmitters in `scene`.
 
-        Planar maps support LoS, specular reflection and refraction. Mesh maps
+        Planar maps support LoS and specular reflection. Mesh maps
         support LoS only (`max_depth=0`). The deterministic Fibonacci lattice
         is independent of `seed`, which is reserved for compatibility.
+
+        `tx_batch_size` limits the transmitters in each ray and cell query.
+        The returned map keeps all transmitters in scene order. Compute SINR
+        and association on the complete map so other batches still interfere.
+
+        For LoS maps, `precoding_vec` accepts real or complex floating-point
+        weights, or a pair of real and imaginary tensors. Use shape
+        `[num_tx_ant]` for a shared beam or `[num_tx, num_tx_ant]` for one
+        beam per transmitter in scene order. Ports are grouped by polarization.
+        Weights are used as supplied, without normalization or conjugation.
+        With `None`, only the element pattern contributes to the TX gain.
         """
+        if tx_batch_size is not None and (type(tx_batch_size) is not int or tx_batch_size <= 0):
+            raise ValueError("tx_batch_size must be a positive integer")
         if diffuse_reflection:
             raise NotImplementedError("RadioMapSolver does not support diffuse_reflection")
-        if precoding_vec is not None:
-            raise NotImplementedError("RadioMapSolver does not support precoding_vec")
+        if precoding_vec is not None and (not los or (max_depth > 0 and (specular_reflection or refraction))):
+            raise NotImplementedError("precoding_vec requires LoS only. Set los=True and max_depth=0.")
         if measurement_surface is not None and max_depth > 0 and (specular_reflection or refraction):
             raise NotImplementedError("Mesh radio maps support LoS only. Set max_depth=0.")
         if len(scene.transmitters) == 0:
             raise ValueError("Scene must contain at least one transmitter")
         if scene.tx_array is None:
             raise ValueError("Scene `tx_array` must be set before calling RadioMapSolver")
-        if scene.tx_array.num_ant > 1:
+        if refraction and max_depth > 0 and samples_per_tx > 0 and scene.objects:
+            if not specular_reflection:
+                raise NotImplementedError("RadioMapSolver cannot accumulate refracted paths")
+            warnings.warn(
+                "RadioMapSolver omits refracted paths. Only the requested LoS and "
+                "specular contributions are included.", UserWarning, stacklevel=2,
+            )
+        weights = None
+        if precoding_vec is not None:
+            weights = precoding_weights(scene, precoding_vec)
+        elif scene.tx_array.num_ant > 1:
             warnings.warn(
                 "RadioMapSolver uses the element pattern only. The map omits coherent "
                 "transmit array gain and cannot predict beamforming coverage.",
@@ -92,7 +118,6 @@ class RadioMapSolver:
 
         dtype = scene.dtype
         device = scene.device
-        wavelength = scene.wavelength
 
         if measurement_surface is not None:
             rmap: PlanarRadioMap | MeshRadioMap = MeshRadioMap(scene, measurement_surface)
@@ -120,13 +145,29 @@ class RadioMapSolver:
             cs_t = torch.as_tensor(cell_size, dtype=dtype, device=device)
             rmap = PlanarRadioMap(scene, center_t, ori_t, size_t, cs_t)
 
-        tx_list = list(scene.transmitters.values())
-        tx_array = scene.tx_array
-        rx_array = scene.rx_array
+        transmitters = list(scene.transmitters.values())
+        step = tx_batch_size or len(transmitters)
+        output = rmap.path_gain.flatten(1)
+        for start in range(0, len(transmitters), step):
+            rows = slice(start, start + step)
+            self._solve_batch(
+                scene, rmap, transmitters[rows], output[rows],
+                weights=None if weights is None else weights[rows],
+                los=los, samples_per_tx=samples_per_tx, max_depth=max_depth,
+                specular_reflection=specular_reflection, refraction=refraction,
+            )
+        return rmap
 
-        centers_flat = rmap.cell_centers.reshape(-1, 3)  # [C, 3]
+    def _solve_batch(
+        self, scene, rmap, tx_list, pg_flat: Tensor, *,
+        weights: Tensor | None, los: bool, samples_per_tx: int, max_depth: int,
+        specular_reflection: bool, refraction: bool,
+    ) -> None:
+        dtype, device = scene.dtype, scene.device
+        tx_array, rx_array = scene.tx_array, scene.rx_array
+        wavelength = scene.wavelength
+        centers_flat = rmap.cell_centers.reshape(-1, 3)
         num_cells = centers_flat.shape[0]
-        pg_flat = torch.zeros((len(tx_list), num_cells), dtype=dtype, device=device)
 
         # 1. Exact LoS contribution via single batched Rust+CUDA BVH any-hit query.
         if los:
@@ -150,7 +191,9 @@ class RadioMapSolver:
                 blocked = torch.zeros((num_tx, num_cells), dtype=torch.bool, device=device)
 
             # Batched TX & RX scalar power gains (skip rotation_matrix for IsoPattern)
-            if isinstance(tx_array.antenna_pattern, IsoPattern):
+            if weights is not None:
+                tx_gain = precoded_gain(tx_array, tx_list, dirs, weights)
+            elif isinstance(tx_array.antenna_pattern, IsoPattern):
                 tx_gain = torch.ones((num_tx, num_cells), dtype=dtype, device=device)
             else:
                 tx_rot_all = torch.stack(
@@ -165,7 +208,7 @@ class RadioMapSolver:
                 rx_gain = torch.ones((num_tx, num_cells), dtype=dtype, device=device)
 
             friis = (wavelength / (4.0 * PI * dist)) ** 2 * tx_gain * rx_gain
-            pg_flat = torch.where(blocked, torch.zeros_like(friis), friis)
+            pg_flat.copy_(friis.masked_fill(blocked, 0.0))
 
         # 2. Multi-bounce specular reflection / refraction contributions on PlanarRadioMap via BVH.
         if (
@@ -179,20 +222,19 @@ class RadioMapSolver:
                 scene,
                 rmap,
                 pg_flat,
+                tx_list,
                 samples_per_tx=samples_per_tx,
                 max_depth=max_depth,
                 specular_reflection=specular_reflection,
                 refraction=refraction,
             )
 
-        rmap._path_gain = pg_flat.reshape(len(tx_list), *rmap.cell_centers.shape[:-1])
-        return rmap
-
     def _shoot_and_accumulate_planar(
         self,
         scene,
         rmap: PlanarRadioMap,
         pg_flat: Tensor,
+        tx_list,
         *,
         samples_per_tx: int,
         max_depth: int,
@@ -308,7 +350,6 @@ class RadioMapSolver:
             )
             coeff = float((wavelength ** 2) * solid_angle / (16.0 * PI * PI * cell_area))
             is_iso = isinstance(tx_array.antenna_pattern, IsoPattern)
-            tx_list = list(scene.transmitters.values())
             num_tx = len(tx_list)
             tx_pos_all = torch.stack(
                 [tx.position.to(dtype=torch.float32, device=device) for tx in tx_list], dim=0
@@ -349,7 +390,7 @@ class RadioMapSolver:
             return
 
         dirs0 = fibonacci_lattice(samples_per_tx, dtype=dtype, device=device)  # [N, 3]
-        for t_idx, tx in enumerate(scene.transmitters.values()):
+        for t_idx, tx in enumerate(tx_list):
             orig = tx.position.to(dtype=dtype, device=device).unsqueeze(0).expand(samples_per_tx, 3)
             dirs = dirs0.clone()
             tx_rot = rotation_matrix(tx.orientation.to(dtype=dtype, device=device))
