@@ -355,11 +355,15 @@ pub mod osd_kernel {
         work_i: *mut i32,
         work_f: *mut f32,
         rows: i32,
-        k: i32,
-        n: i32,
-        words: i32,
-        t_order: i32,
+        encoded_k: i32,
+        encoded_n: i32,
+        encoded_words: i32,
+        encoded_t_order: i32,
     ) {
+        let k: i32 = encoded_k / 2i32;
+        let n: i32 = encoded_n / 2i32;
+        let words: i32 = encoded_words / 2i32;
+        let t_order: i32 = encoded_t_order / 2i32;
         let block_id: (i32, i32, i32) = get_tile_block_id();
         let b0: i32 = block_id.0 * BLOCK;
         let shape: Shape<{ [BLOCK] }> = shape![BLOCK];

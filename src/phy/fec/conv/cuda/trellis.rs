@@ -97,11 +97,15 @@ pub mod encode_kernel {
         to_nodes: *const i32,
         op_by_fromnode: *const i32,
         rows: i32,
-        k: i32,
-        num_syms: i32,
-        ns: i32,
-        conv_n: i32,
+        encoded_k: i32,
+        encoded_num_syms: i32,
+        encoded_ns: i32,
+        encoded_conv_n: i32,
     ) {
+        let k: i32 = encoded_k / 2i32;
+        let num_syms: i32 = encoded_num_syms / 2i32;
+        let ns: i32 = encoded_ns / 2i32;
+        let conv_n: i32 = encoded_conv_n / 2i32;
         let _ = rows;
         let block_id: (i32, i32, i32) = get_tile_block_id();
         let b0: i32 = block_id.0 * BLOCK;

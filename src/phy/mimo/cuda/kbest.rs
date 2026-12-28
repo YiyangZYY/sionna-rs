@@ -255,10 +255,13 @@ pub mod kbest_kernel {
         work_f: *mut f32,
         work_i: *mut i32,
         rows: i32,
-        s: i32,
-        k: i32,
-        p: i32,
+        encoded_s: i32,
+        encoded_k: i32,
+        encoded_p: i32,
     ) {
+        let s: i32 = encoded_s / 2i32;
+        let k: i32 = encoded_k / 2i32;
+        let p: i32 = encoded_p / 2i32;
         let b0: i32 = get_tile_block_id().0 * BLOCK;
         let shape: Shape<{ [BLOCK] }> = shape![BLOCK];
         let zero: Tile<f32, { [BLOCK] }> = constant(0.0f32, shape);

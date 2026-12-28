@@ -158,12 +158,16 @@ pub mod mmse_pic_kernel {
         points: *mut f32,
         work: *mut f32,
         rows: i32,
-        s: i32,
-        num_bits: i32,
-        p: i32,
-        num_iter: i32,
+        encoded_s: i32,
+        encoded_num_bits: i32,
+        encoded_p: i32,
+        encoded_num_iter: i32,
         epsilon: f32,
     ) {
+        let s: i32 = encoded_s / 2i32;
+        let num_bits: i32 = encoded_num_bits / 2i32;
+        let p: i32 = encoded_p / 2i32;
+        let num_iter: i32 = encoded_num_iter / 2i32;
         let b0: i32 = get_tile_block_id().0 * BLOCK;
         let shape: Shape<{ [BLOCK] }> = shape![BLOCK];
         let zero: Tile<f32, { [BLOCK] }> = constant(0.0f32, shape);

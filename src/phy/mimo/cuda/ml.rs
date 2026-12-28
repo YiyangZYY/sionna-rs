@@ -172,11 +172,15 @@ pub mod ml_kernel {
         prior: *mut f32,
         work: *mut f32,
         rows: i32,
-        m: i32,
-        s: i32,
-        p: i32,
-        total_vecs: i32,
+        encoded_m: i32,
+        encoded_s: i32,
+        encoded_p: i32,
+        encoded_total_vecs: i32,
     ) {
+        let m: i32 = encoded_m / 2i32;
+        let s: i32 = encoded_s / 2i32;
+        let p: i32 = encoded_p / 2i32;
+        let total_vecs: i32 = encoded_total_vecs / 2i32;
         let b0: i32 = get_tile_block_id().0 * BLOCK;
         let shape: Shape<{ [BLOCK] }> = shape![BLOCK];
         let zero: Tile<f32, { [BLOCK] }> = constant(0.0f32, shape);

@@ -11,7 +11,7 @@ use cutile::prelude::*;
 
 use crate::cuda::BLOCK;
 use crate::cuda::borrow::context_and_stream;
-use crate::cuda::kernel_cache::Variant;
+use crate::cuda::kernel_cache::{Variant, dynamic_count};
 use ep::ep_kernel;
 use kbest::kbest_kernel;
 use ml::ml_kernel;
@@ -75,10 +75,10 @@ pub unsafe fn ml_logits(
             ptr::<f32>(prior),
             ptr::<f32>(work),
             rows as i32,
-            m as i32,
-            s as i32,
-            p as i32,
-            total_vecs as i32,
+            dynamic_count(m)?,
+            dynamic_count(s)?,
+            dynamic_count(p)?,
+            dynamic_count(total_vecs)?,
         )
         .grid((row_blocks, 1, 1))
         .generics(gens(&[BLOCK, maxlog_i, prior_i]))
@@ -123,9 +123,9 @@ pub unsafe fn kbest_search(
             ptr::<f32>(work_f),
             ptr::<i32>(work_i),
             rows as i32,
-            s as i32,
-            k as i32,
-            p as i32,
+            dynamic_count(s)?,
+            dynamic_count(k)?,
+            dynamic_count(p)?,
         )
         .grid((row_blocks, 1, 1))
         .generics(gens(&[BLOCK, cplx_i]))
@@ -167,9 +167,9 @@ pub unsafe fn ep_loop(
             ptr::<f32>(points),
             ptr::<f32>(work),
             rows as i32,
-            n as i32,
-            p as i32,
-            num_iter as i32,
+            dynamic_count(n)?,
+            dynamic_count(p)?,
+            dynamic_count(num_iter)?,
             beta,
             inv_es,
             prec,
@@ -219,10 +219,10 @@ pub unsafe fn mmse_pic_loop(
             ptr::<f32>(points),
             ptr::<f32>(work),
             rows as i32,
-            s as i32,
-            num_bits as i32,
-            p as i32,
-            num_iter as i32,
+            dynamic_count(s)?,
+            dynamic_count(num_bits)?,
+            dynamic_count(p)?,
+            dynamic_count(num_iter)?,
             epsilon,
         )
         .grid((row_blocks, 1, 1))

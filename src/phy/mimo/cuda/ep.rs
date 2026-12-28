@@ -147,13 +147,16 @@ pub mod ep_kernel {
         points: *mut f32,
         work: *mut f32,
         rows: i32,
-        n: i32,
-        p: i32,
-        num_iter: i32,
+        encoded_n: i32,
+        encoded_p: i32,
+        encoded_num_iter: i32,
         beta: f32,
         inv_es: f32,
         prec: f32,
     ) {
+        let n: i32 = encoded_n / 2i32;
+        let p: i32 = encoded_p / 2i32;
+        let num_iter: i32 = encoded_num_iter / 2i32;
         let b0: i32 = get_tile_block_id().0 * BLOCK;
         let shape: Shape<{ [BLOCK] }> = shape![BLOCK];
         let zero: Tile<f32, { [BLOCK] }> = constant(0.0f32, shape);

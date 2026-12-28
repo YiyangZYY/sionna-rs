@@ -229,11 +229,15 @@ pub mod viterbi_kernel {
         work_f: *mut f32,
         survivor: *mut u8,
         rows: i32,
-        ns: i32,
-        conv_n: i32,
-        num_syms: i32,
-        terminate: i32,
+        encoded_ns: i32,
+        encoded_conv_n: i32,
+        encoded_num_syms: i32,
+        encoded_terminate: i32,
     ) {
+        let ns: i32 = encoded_ns / 2i32;
+        let conv_n: i32 = encoded_conv_n / 2i32;
+        let num_syms: i32 = encoded_num_syms / 2i32;
+        let terminate: i32 = encoded_terminate / 2i32;
         let block_id: (i32, i32, i32) = get_tile_block_id();
         let b0: i32 = block_id.0 * BLOCK;
         let shape: Shape<{ [BLOCK] }> = shape![BLOCK];

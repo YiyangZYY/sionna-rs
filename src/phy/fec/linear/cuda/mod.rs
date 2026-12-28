@@ -8,7 +8,7 @@ use cutile::prelude::*;
 
 use crate::cuda::BLOCK;
 use crate::cuda::borrow::context_and_stream;
-use crate::cuda::kernel_cache::Variant;
+use crate::cuda::kernel_cache::{Variant, dynamic_count};
 use osd::osd_kernel;
 
 /// Maximum OSD order handled by the GPU kernel.
@@ -111,10 +111,10 @@ pub unsafe fn decode_osd(
             ptr::<i32>(work_i),
             ptr::<f32>(work_f),
             launch.rows as i32,
-            launch.k as i32,
-            launch.n as i32,
-            words as i32,
-            t as i32,
+            dynamic_count(launch.k)?,
+            dynamic_count(launch.n)?,
+            dynamic_count(words)?,
+            dynamic_count(t)?,
         )
         .grid((row_blocks, 1, 1))
         .generics(gens(&[BLOCK]))

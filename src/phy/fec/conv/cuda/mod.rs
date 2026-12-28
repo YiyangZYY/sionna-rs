@@ -14,7 +14,7 @@ use cutile::prelude::*;
 use super::bcjr::Algorithm;
 use crate::cuda::BLOCK;
 use crate::cuda::borrow::context_and_stream;
-use crate::cuda::kernel_cache::Variant;
+use crate::cuda::kernel_cache::{Variant, dynamic_count};
 use bcjr::bcjr_kernel;
 use trellis::encode_kernel;
 use viterbi::viterbi_kernel;
@@ -118,10 +118,10 @@ pub unsafe fn encode(
             ptr::<i32>(to_nodes),
             ptr::<i32>(op_by_fromnode),
             launch.rows as i32,
-            k as i32,
-            launch.num_syms as i32,
-            launch.ns as i32,
-            launch.conv_n as i32,
+            dynamic_count(k)?,
+            dynamic_count(launch.num_syms)?,
+            dynamic_count(launch.ns)?,
+            dynamic_count(launch.conv_n)?,
         )
         .grid((row_blocks, 1, 1))
         .generics(gens(&[BLOCK]))
@@ -170,10 +170,10 @@ pub unsafe fn decode_viterbi(
             ptr::<f32>(work_f),
             ptr::<u8>(survivor),
             launch.rows as i32,
-            launch.ns as i32,
-            launch.conv_n as i32,
-            launch.num_syms as i32,
-            i32::from(terminate),
+            dynamic_count(launch.ns)?,
+            dynamic_count(launch.conv_n)?,
+            dynamic_count(launch.num_syms)?,
+            dynamic_count(i32::from(terminate))?,
         )
         .grid((row_blocks, 1, 1))
         .generics(gens(&[BLOCK, hard_i]))
@@ -237,10 +237,10 @@ pub unsafe fn decode_bcjr(
             ptr::<f32>(alpha),
             ptr::<f32>(work_f),
             launch.rows as i32,
-            launch.ns as i32,
-            launch.conv_n as i32,
-            launch.num_syms as i32,
-            i32::from(terminate),
+            dynamic_count(launch.ns)?,
+            dynamic_count(launch.conv_n)?,
+            dynamic_count(launch.num_syms)?,
+            dynamic_count(i32::from(terminate))?,
             uniform_init,
         )
         .grid((row_blocks, 1, 1))
