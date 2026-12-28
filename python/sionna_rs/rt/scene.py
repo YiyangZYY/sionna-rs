@@ -12,7 +12,8 @@ Dr.Jit dependencies.
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, Iterable, List, Tuple
+from contextlib import contextmanager
+from typing import Any, Dict, Iterable, Iterator, List, Sequence, Tuple
 
 from scipy.constants import Boltzmann
 import torch
@@ -28,6 +29,7 @@ from .constants import (
     SPEED_OF_LIGHT,
 )
 from .radio_devices import RadioDevice, Receiver, Transmitter
+from .radio_devices import transmitter_config
 from .radio_materials import RadioMaterialBase
 from .scene_object import SceneObject
 from .scene_utils import parse_mitsuba_xml, parse_mitsuba_xml_string
@@ -184,7 +186,7 @@ class Scene:
 
     @property
     def tx_array(self) -> AntennaArray | None:
-        """Antenna array shared by all transmitters."""
+        """Default transmit array. Radio maps can override it per transmitter."""
         return self._tx_array
 
     @tx_array.setter
@@ -231,6 +233,63 @@ class Scene:
     def transmitters(self) -> Dict[str, Transmitter]:
         """Shallow copy of transmitters keyed by name."""
         return dict(self._transmitters)
+
+    def set_transmitters(
+        self, positions, *, names: Sequence[str] | str | None = None,
+        powers_dbm=None, orientations=None, velocities=None,
+        arrays: AntennaArray | Sequence[AntennaArray | None] | None = None,
+    ) -> None:
+        """Replace all transmitters with the rows of `positions` [T, 3] in metres.
+
+        Names default to tx0, tx1, ... in row order. Matching names keep their
+        transmitter instances. Omitted fields reset to the transmitter defaults.
+        Pass `torch.empty(0, 3)` to remove every transmitter.
+        """
+        transmitter_config.configure(
+            self, names, positions, powers_dbm, orientations, velocities, arrays, replace=True
+        )
+
+    def update_transmitters(
+        self, names: Sequence[str] | str | None = None, *, positions=None,
+        powers_dbm=None, orientations=None, velocities=None,
+        arrays: AntennaArray | Sequence[AntennaArray | None] | None = None,
+    ) -> None:
+        """Update named sites, or all sites in scene order. Omitted fields stay unchanged.
+
+        Positions [m], orientations [rad] and velocities [m/s] accept [T, 3]
+        or a shared [3] vector. Powers accept [T] or a scalar. Supply a shared
+        array or one entry per site, using None entries for the scene default.
+        """
+        transmitter_config.configure(
+            self, names, positions, powers_dbm, orientations, velocities, arrays, replace=False
+        )
+
+    @contextmanager
+    def temporary_transmitters(
+        self, names: Sequence[str] | str | None = None, *, positions=None,
+        powers_dbm=None, orientations=None, velocities=None,
+        arrays: AntennaArray | Sequence[AntennaArray | None] | None = None,
+        replace: bool = False,
+    ) -> Iterator[Scene]:
+        """Temporarily update sites, or apply `set_transmitters` with `replace=True`.
+
+        Restores membership, order and the original tensor and array references
+        on exit. Assign values through the API instead of mutating saved tensors
+        or antenna arrays in place.
+        """
+        if not isinstance(replace, bool):
+            raise TypeError("replace must be a bool")
+        original = self.transmitters
+        states = [(tx, transmitter_config.snapshot(tx)) for tx in original.values()]
+        transmitter_config.configure(
+            self, names, positions, powers_dbm, orientations, velocities, arrays, replace=replace
+        )
+        try:
+            yield self
+        finally:
+            self._transmitters = original
+            for tx, state in states:
+                transmitter_config.restore(tx, state)
 
     @property
     def receivers(self) -> Dict[str, Receiver]:

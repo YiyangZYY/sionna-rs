@@ -13,6 +13,7 @@ from typing import Tuple
 
 import torch
 
+from ..antenna_array import AntennaArray
 from ..constants import DEFAULT_TRANSMITTER_COLOR, DEFAULT_TRANSMIT_POWER_DBM
 from ..utils.misc import _as_float_tensor, dbm_to_watt
 from .radio_device import RadioDevice
@@ -33,6 +34,7 @@ class Transmitter(RadioDevice):
         display_radius: float | None = None,
         dtype: torch.dtype = torch.float32,
         device: torch.device | str | None = None,
+        array: AntennaArray | None = None,
     ):
         super().__init__(
             name=name,
@@ -47,6 +49,18 @@ class Transmitter(RadioDevice):
             device=device,
         )
         self.power_dbm = power_dbm
+        self.array = array
+
+    @property
+    def array(self) -> AntennaArray | None:
+        """Per-site radio map array, or `None` to use the scene's default."""
+        return self._array
+
+    @array.setter
+    def array(self, value: AntennaArray | None) -> None:
+        if value is not None and not isinstance(value, AntennaArray):
+            raise TypeError("array must be an AntennaArray or None")
+        self._array = value
 
     @property
     def power_dbm(self) -> torch.Tensor:

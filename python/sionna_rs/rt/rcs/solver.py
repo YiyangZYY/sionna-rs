@@ -112,6 +112,9 @@ class RCSSolver:
             raise ValueError("Scene has no transmitters")
         if len(scene.receivers) == 0:
             raise ValueError("Scene has no receivers")
+        if any(tx.array is not None and tx.array is not scene.tx_array
+               for tx in scene.transmitters.values()):
+            raise NotImplementedError("Per-site arrays are currently supported only by RadioMapSolver")
         if scene.tx_array is None or scene.rx_array is None:
             raise ValueError("`scene.tx_array` and `scene.rx_array` must be configured")
 

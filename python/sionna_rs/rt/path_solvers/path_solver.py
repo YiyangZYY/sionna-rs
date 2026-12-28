@@ -65,6 +65,9 @@ class PathSolver:
             raise NotImplementedError("synthetic_array=False requires per-element ray tracing")
         if len(scene.transmitters) == 0 or len(scene.receivers) == 0:
             raise ValueError("Scene must contain at least one transmitter and one receiver")
+        if any(tx.array is not None and tx.array is not scene.tx_array
+               for tx in scene.transmitters.values()):
+            raise NotImplementedError("Per-site arrays are currently supported only by RadioMapSolver")
         if scene.tx_array is None or scene.rx_array is None:
             raise ValueError("Scene `tx_array` and `rx_array` must be set before calling PathSolver")
 
