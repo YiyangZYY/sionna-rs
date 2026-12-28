@@ -51,8 +51,8 @@ fn submodule<'py>(
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    // The version of the Rust engine, checked against the Python package's.
-    m.add("VERSION", env!("CARGO_PKG_VERSION"))?;
+    // Match maturin's PEP 440 spelling for Cargo release candidates.
+    m.add("VERSION", env!("CARGO_PKG_VERSION").replace("-rc.", "rc"))?;
     // Whether this build carries the CUDA kernels, and their rows per block.
     m.add("HAS_CUDA", cfg!(feature = "cuda"))?;
     #[cfg(feature = "cuda")]

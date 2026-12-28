@@ -4,14 +4,23 @@ A fast rewrite of [Sionna](https://github.com/NVlabs/sionna), NVIDIA's library f
 
 > PHY, SYS and RT have CPU and CUDA implementations. Tests use Sionna 2.2.1 as a reference. Coverage varies by operation and configuration. See [validation and limitations](docs/validation.md) before comparing experiments.
 
+## Testing 0.2.0rc1
+
+See the [release notes](CHANGELOG.md) and [roadmap](docs/roadmap.md). The candidate targets Python 3.12+ on Linux x86-64. Pick **one** wheel for each environment. The CPU and experimental CUDA builds share a Python distribution name and version.
+
+- CPU uses the `manylinux_2_34_x86_64` wheel.
+- CUDA uses the `manylinux_2_39_x86_64` wheel built specifically for `sm_86` (RTX 3080). Install a CUDA-enabled PyTorch and a matching driver first. Use the source build for other targets.
+
+Install the selected file with `python -m pip install /path/to/file.whl`. Run `python -m sionna_rs.doctor` for CPU or `python -m sionna_rs.doctor --device cuda` to require a native GPU operation. Use a fresh environment when switching builds.
+
 ## Build and check a CPU wheel
 
 From the repository root with Python 3.12+, stable Rust and PyTorch installed, run
 
 ```bash
 python -m pip install "maturin>=1.16,<2"
-python tools/build_wheel.py
-python -m pip install dist/cpu/*.whl
+python tools/build_wheel.py --out dist/0.2.0rc1/cpu
+python -m pip install dist/0.2.0rc1/cpu/sionna_rs-0.2.0rc1-*.whl
 python -m sionna_rs.doctor
 ```
 

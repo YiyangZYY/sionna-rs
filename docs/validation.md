@@ -88,16 +88,27 @@ python -m sionna_rs.doctor --device cuda
 
 A nonzero diagnostic exit means the requested native path failed. The JSON identifies the loaded extension and package versions. This checks one forward and backward operation. Run `pytest python/tests` with the test dependencies for broader coverage. Tests needing unavailable GPU hardware or optional reference libraries skip.
 
-On a CUDA build host you can force the bundled compiler stand-in for the RT tests. This makes missing cache entries visible even when a full toolkit is installed.
+On a CUDA build host, force the bundled compiler stand-in to expose missing cache entries even when a full toolkit is installed. Run from the checkout with the installed wheel and the test dependencies.
 
 ```bash
-CUTILE_TILEIRAS_PATH="$(python -c 'from sionna_rs._kernel_cache import KERNELS; print(KERNELS / "tileiras")')" \
-  pytest -q python/tests/_ops/rt python/tests/rt/test_path_solver.py::test_moving_reflector_doppler_and_velocity_gradient
+export CUTILE_TILEIRAS_PATH="$(python -c 'from sionna_rs._kernel_cache import KERNELS; print(KERNELS / "tileiras")')"
+python -m sionna_rs.doctor --device cuda
+pytest -q python/tests
 ```
 
-Check that the CUDA cases actually ran. The comparison covers two transmitters, three ray counts (1025, 2048 and 1032) and one to three bounces. Repeat on each target architecture before claiming support.
+Check the GPU cases actually ran. The suite exercises RT ray and bounce counts, SYS dimensions and signed ILLA fill values, convolutional and OSD codes and MIMO detection. A fixed random stream checks HARQ outcomes against the transport block error probability, including a high-SINR case where a code block can still fail. Repeat on each target architecture before claiming support.
 
-On an RTX 3080 with PyTorch 2.15.0+cu132, the four preview, polarized reflection, trajectory and mobility test files passed with the bundled stand-in. Broader SYS tests encountered cache misses for EESM, link adaptation, BLER, downlink power control and scheduling. Use a real CUDA toolkit for those blocks and leave `CUTILE_TILEIRAS_PATH` unset for automatic detection. The SYS suite passed with CUDA 13.3. A CPU HARQ assertion also failed once during the combined run and passed on retest. Its cause is unconfirmed.
+### 0.2.0rc1 installed-wheel results
+
+Local Linux x86-64 checks used CPython 3.12.16 and PyTorch 2.15.0+cu132. Both CPU runs hid CUDA devices. The GPU run used an RTX 3080 with the bundled stand-in and 129 kernels built with CUDA 13.3. Each row is a separate run of `pytest -q python/tests`. Device availability and optional reference packages affect collection.
+
+| Wheel and environment | Passed | Skipped | Failed |
+|---|---:|---:|---:|
+| CPU with reference packages | 1,035 | 300 | 0 |
+| CPU without Sionna, Mitsuba, Dr.Jit or Rerun | 778 | 304 | 0 |
+| CUDA `sm_86` with reference packages, CPU and GPU tests | 1,513 | 0 | 0 |
+
+The [network benchmark](multi-tx.md#choosing-a-batch-size) checked 1,024 transmitters against full maps on two CPU processes with Gloo (64 × 64 grid) and on one RTX 3080 (128 × 128 grid). Serving indices matched exactly. RSS, interference and SINR matched within `rtol=2e-5, atol=1e-14`. At 128 sites per batch on the GPU, incremental peak PyTorch allocation was 352.4 MiB for full maps and 75.0 MiB for streaming coverage. These checks do not cover NCCL or other GPU architectures.
 
 ## Timing a PUSCH slot
 
