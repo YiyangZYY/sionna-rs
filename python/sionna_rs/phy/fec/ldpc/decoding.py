@@ -231,7 +231,9 @@ class LDPC5GDecoder(LDPCBPDecoder):
     :param cn_schedule: as for `LDPCBPDecoder`, or "layered": the check nodes
         in blocks of Z, one block after another.
     :param harq_mode: the input holds several redundancy versions of each
-        codeword, `[..., len(rv), n]`, whose LLRs are added up.
+        codeword, `[..., len(rv), n]`, whose LLRs are added up. With this
+        disabled, only RV 0 is supported (`rv=None` or `rv=[0]`), and all
+        dimensions preceding `n` are batch dimensions.
 
     The other parameters are those of `LDPCBPDecoder`.
 
@@ -287,22 +289,24 @@ class LDPC5GDecoder(LDPCBPDecoder):
         length = enc.n_cb_comp - self.num_pruned
         shape = list(llr_ch.shape)
         if not self.harq_mode:
+            if rv is not None and list(rv) != [0]:
+                raise ValueError("only rv=[0] is supported without harq_mode=True")
             llr = llr_ch.reshape(-1, n)
             if enc.num_bits_per_symbol is not None:
                 llr = llr[:, enc.out_int_inv]
             return F.pad(llr, (0, length - n)), shape[:-1]
 
         rv = [0] if rv is None else list(rv)
+        starts = enc.get_start_positions_comp(rv)
         if len(rv) > 1:
-            if shape[-2] != len(rv):
-                raise ValueError(f"the second-to-last dimension ({shape[-2]}) must be "
-                                 f"len(rv) ({len(rv)})")
+            if len(shape) < 2 or shape[-2] != len(rv):
+                raise ValueError(f"expected [..., len(rv), n] with len(rv)={len(rv)}, got {shape}")
             leading = shape[:-2]
         else:
             leading = shape[:-2] if len(shape) >= 3 and shape[-2] == 1 else shape[:-1]
         versions = llr_ch.reshape(-1, len(rv), n)
         buffer = llr_ch.new_zeros(versions.shape[0], length)
-        for i, start in enumerate(enc.get_start_positions_comp(rv)):
+        for i, start in enumerate(starts):
             llr = versions[:, i]
             if enc.num_bits_per_symbol is not None:
                 llr = llr[:, enc.out_int_inv]
