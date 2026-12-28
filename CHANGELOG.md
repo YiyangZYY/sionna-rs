@@ -24,7 +24,7 @@ Python package version `0.2.0rc1`. This is a release candidate for evaluation.
 
 ### Installation and scope
 
-Choose one Linux x86-64 wheel for Python 3.12+. CPU requires glibc 2.34 or newer. The experimental CUDA wheel requires glibc 2.39 or newer, a CUDA-enabled PyTorch and an `sm_86` GPU. The two wheels have the same distribution name and version. Install them in separate environments.
+Choose one Linux x86-64 wheel for Python 3.12+. This candidate pins `torch==2.15.0`. Install PyTorch from the [CPU index](https://download.pytorch.org/whl/cpu) or the [CUDA 13.2 index](https://download.pytorch.org/whl/cu132) before installing the wheel. CPU requires glibc 2.34 or newer. The experimental CUDA wheel requires glibc 2.39 or newer, a CUDA-enabled PyTorch and an `sm_86` GPU. The two wheels have the same distribution name and version. Install them in separate environments.
 
 Download `SHA256SUMS` alongside your chosen wheel and verify it with `sha256sum -c --ignore-missing SHA256SUMS` from the download directory. Install the chosen file with `python -m pip install /path/to/file.whl`, then run `python -m sionna_rs.doctor` or `python -m sionna_rs.doctor --device cuda`.
 

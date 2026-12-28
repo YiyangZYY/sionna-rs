@@ -35,7 +35,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install PyTorch (CPU build) and the package
         run: |
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          torch_pin=$(python -c '
+          import tomllib
+          from pathlib import Path
+          deps = tomllib.loads(Path("python/pyproject.toml").read_text())["project"]["dependencies"]
+          print(next(dep for dep in deps if dep.startswith("torch==")))
+          ')
+          pip install "$torch_pin" --index-url https://download.pytorch.org/whl/cpu
           pip install maturin
           python tools/build_wheel.py --out wheels
           pip install wheels/*.whl pytest numpy "scipy>=1.11" "matplotlib>=3.8" --extra-index-url https://download.pytorch.org/whl/cpu
