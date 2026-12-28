@@ -15,6 +15,8 @@ dependencies = ["torch>=2.6", "scipy>=1.11"]
 [project.optional-dependencies]
 # The plotting helpers (`*/plotting.py`) import matplotlib when they draw.
 plot = ["matplotlib>=3.8"]
+# Local 3D scene recordings. Imported only by save_rrd.
+viz = ["rerun-sdk==0.47.0"]
 # BLER table interpolation (`SplineGriddataInterpolation`) imports SciPy when it runs.
 sys = ["scipy>=1.11"]
 test = ["pytest", "numpy", "matplotlib>=3.8", "scipy>=1.11"]
