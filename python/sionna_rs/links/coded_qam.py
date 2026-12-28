@@ -60,6 +60,7 @@ class CodedQAMLink(nn.Module):
             raise ValueError(f"channel must be one of {fused_channel.CHANNELS}, got {channel!r}")
         self.channel = channel
         self.device = torch.device("cpu" if device is None else device)
+        self._decoder_config = (num_iter, polar_dec_type, list_size, cn_update)
 
         const = Constellation("qam", self.num_bits_per_symbol, device=self.device)
         self.register_buffer("_points", torch.view_as_real(const.points).contiguous())
@@ -79,6 +80,12 @@ class CodedQAMLink(nn.Module):
             self.encoder, self.decoder = None, None
         else:
             raise ValueError(f"fec must be 'ldpc', 'polar', or None, got {fec!r}")
+
+    def _sweep_config(self) -> dict:
+        """Parameters that must agree to resume a standard coded-QAM sweep."""
+        return dict(link="CodedQAMLink", k=self.k, n=self.n, bits=self.num_bits_per_symbol,
+                    fec=self.fec, channel=self.channel, demapper=self.demapping_method,
+                    decoder=self._decoder_config, device=str(self._points.device))
 
     @torch.no_grad()
     def forward(self, batch_size: int, ebno_db: float, seed: int | None = None,

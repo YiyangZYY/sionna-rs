@@ -1,6 +1,7 @@
 """Metrics, unit conversions, linear algebra, tensor helpers and the BER sweep, mirroring
 `sionna.phy.utils`."""
 
+from sionna_rs.phy.utils.checkpoint import SimCheckpoint
 from sionna_rs.phy.utils.linalg import inv_cholesky, matrix_pinv
 from sionna_rs.phy.utils.metrics import (
     compute_ber,
@@ -56,6 +57,7 @@ __all__ = [
     "dict_keys_to_int",
     "scalar_to_shaped_tensor",
     "to_list",
+    "SimCheckpoint",
     "SimStats",
     "SimStatus",
     "bisection_method",

@@ -13,6 +13,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from sionna_rs.phy.utils.checkpoint import SimCheckpoint, SweepFile
 from sionna_rs.phy.utils.metrics import count_block_errors, count_errors
 from sionna_rs.phy.utils.misc import hard_decisions
 
@@ -117,6 +118,7 @@ def sim_ber(
     device: torch.device | str | None = None,
     *,
     return_stats: bool = False,
+    checkpoint: SimCheckpoint | None = None,
 ) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, SimStats]:
     """Simulates `mc_fun` over `ebno_dbs` and returns the BER and BLER at each point.
 
@@ -139,6 +141,9 @@ def sim_ber(
         device by default.
     :param return_stats: append a `SimStats` with counts, completed batches,
         stopping reasons and optional fixed-sample BLER intervals.
+    :param checkpoint: optional local progress file for stateless simulations
+        using PyTorch generators. Resuming restores their states. Callbacks
+        are unsupported because their internal state cannot be replayed.
     :return: `(ber, bler)` or `(ber, bler, stats)`. Both rate vectors have
         shape `[len(ebno_dbs)]`. Points not reached hold zero.
     """
@@ -162,12 +167,29 @@ def sim_ber(
     def counts() -> tuple[Tensor, ...]:
         return tuple(torch.from_numpy(a.copy()) for a in (bit_errors, block_errors, nb_bits, nb_blocks))
 
-    snr_idx = 0
+    progress = None
+    first = 0
+    if checkpoint is not None:
+        if not isinstance(checkpoint, SimCheckpoint):
+            raise TypeError("checkpoint must be a SimCheckpoint")
+        if callback is not None:
+            raise ValueError("checkpointing does not support a callback")
+        config = getattr(mc_fun, "_sweep_config", None)
+        progress = SweepFile(
+            checkpoint, ebno_dbs, link=config() if config else None,
+            batch_size=batch_size, max_mc_iter=max_mc_iter,
+            soft_estimates=soft_estimates, early_stop=early_stop, target_ber=target_ber,
+            target_bler=target_bler, num_target_bit_errors=num_target_bit_errors,
+            num_target_block_errors=num_target_block_errors,
+        )
+        first = progress.start(totals, status)
+
+    snr_idx = first
     try:
-        for snr_idx in range(num_points):
+        for snr_idx in range(first, num_points):
             start = time.perf_counter()
             stop_sweep = False
-            for mc_iter in range(max_mc_iter):
+            for mc_iter in range(int(iterations[snr_idx]), max_mc_iter):
                 with torch.no_grad():
                     b, b_hat = mc_fun(batch_size=batch_size, ebno_db=ebno_dbs[snr_idx])
                 if not (isinstance(b, Tensor) and isinstance(b_hat, Tensor)):
@@ -195,6 +217,8 @@ def sim_ber(
                 if num_target_block_errors is not None and block_errors[snr_idx] >= num_target_block_errors:
                     status[snr_idx] = SimStatus.REACHED_TARGET_BLOCK_ERRORS
                     break
+                if progress is not None and mc_iter + 1 < max_mc_iter and (mc_iter + 1) % progress.every == 0:
+                    progress.save(snr_idx, totals, status)
             else:
                 status[snr_idx] = SimStatus.REACHED_MAX_ITER
 
@@ -210,8 +234,11 @@ def sim_ber(
                 elif target_bler is not None and bler_i < target_bler:
                     status[snr_idx], stop_sweep = SimStatus.REACHED_TARGET_BLER, True
 
+            if progress is not None:
+                progress.save(num_points if stop_sweep else snr_idx + 1, totals, status)
+
             if verbose:
-                if snr_idx == 0:
+                if snr_idx == first:
                     print(_HEADER)
                     print("-" * len(_HEADER))
                 print(_row(float(ebno_dbs[snr_idx]), int(bit_errors[snr_idx]), int(block_errors[snr_idx]),

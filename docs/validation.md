@@ -27,6 +27,33 @@ print(bler, low, high)
 - QAM and OFDM links draw a fresh seed for each call by default. Seed the sweep once with `torch.manual_seed`. To reproduce the old fixed input explicitly, pass `seed=0, offset=0` to a single link call. The OFDM TDL channel uses its own generator or the device default.
 - The fused OFDM link requires SISO. For multi-antenna links, use the separate MIMO and OFDM blocks. PUSCH CUDA Graph calls now return independent tensors. Remeasure latency if comparing to versions that returned the same buffers on successive calls.
 
+## Resume a Monte Carlo sweep
+
+For long runs, give each experiment a private file and an ID that identifies the full model configuration. Run this example once in a fresh directory. Run it again with `resume=True` to continue from the last saved batch. A finished file returns its recorded totals without running more batches.
+
+```python
+import torch
+from sionna_rs.links import CodedQAMLink
+from sionna_rs.phy.utils import SimCheckpoint, sim_ber
+
+torch.manual_seed(77)
+link = CodedQAMLink(96, 96, num_bits_per_symbol=4, fec=None, channel="rayleigh")
+checkpoint = SimCheckpoint("rayleigh.npz", run_id="16qam-rayleigh-96-v1",
+                           every=2, resume=False)
+ber, bler, stats = sim_ber(
+    link, [0., 4., 8.], batch_size=32, max_mc_iter=5,
+    early_stop=False, verbose=False, return_stats=True, checkpoint=checkpoint,
+)
+print(stats.bit_errors, stats.nb_bits)
+```
+
+The first save precedes the first batch. A save occurs every `every` batches within a point (default 100), at each point boundary and on normal completion. Each update replaces the previous NPZ file atomically. An interrupt may require replaying unsaved work. Resume uses the stored counters and random states from the same boundary. If the interruption happens inside a batch, that batch is retried. The partial results from `forward_keyboard_interrupt=False` may include work newer than the file.
+
+- Use one writer per path on a local filesystem that supports hard links and atomic replacement. A fresh job refuses to overwrite an existing file. Load only trusted experiment files.
+- Resume restores process-wide PyTorch CPU and initialized CUDA generators. Initialize CUDA before starting a GPU experiment and keep the same visible devices. Pass private generators in the same order on both runs, for example `generators=(tdl_rng,)` if you constructed a TDL with `generator=tdl_rng`.
+- The file checks the sweep parameters, PyTorch version, generator devices, run ID and standard `CodedQAMLink` settings when the link is passed directly. Use a different ID after changing custom code, weights or channel parameters. Recreate the model outside the checkpoint. The file omits model state, Python and NumPy RNGs, and callback state. Stateful models and callbacks are unsupported.
+- Repeatability assumes deterministic operations on the same hardware and software. Avoid other consumers of the saved random streams. The checkpoint retains the original stopping rules and confidence interval restrictions.
+
 ## Ray tracing
 
 | Operation | Validated behavior and limits |
