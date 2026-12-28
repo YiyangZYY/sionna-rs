@@ -57,6 +57,7 @@ from sionna_rs.rt.radio_map_solvers import (
     PlanarRadioMap,
     RadioMap,
     RadioMapSolver,
+    trajectory_rss,
 )
 from sionna_rs.rt.scene import Scene, load_scene, load_scene_from_string
 from sionna_rs.rt.scene_object import SceneObject
@@ -124,6 +125,7 @@ __all__ = [
     "Paths",
     # radio map solvers
     "RadioMapSolver",
+    "trajectory_rss",
     "RadioMap",
     "PlanarRadioMap",
     "CoverageMap",

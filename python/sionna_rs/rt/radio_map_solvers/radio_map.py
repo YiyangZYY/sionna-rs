@@ -72,6 +72,11 @@ class RadioMap(ABC):
         """Transmitter powers `[num_tx]` [W]."""
         return self._tx_powers
 
+    @property
+    def thermal_noise_power(self) -> float:
+        """Noise [W] at solve time, independent of subsequent scene changes."""
+        return self._noise
+
     def with_tx_powers_dbm(self, powers: Mapping[str, float | Tensor]) -> Self:
         """Recompute coverage with selected powers in dBm, sharing the path gains.
 

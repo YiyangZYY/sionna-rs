@@ -13,6 +13,7 @@ from sionna_rs.sys.metrics import (
     serving_indices,
     wideband_sir_db,
 )
+from sionna_rs.sys.mobility import MobilityResult, simulate_mobility
 from sionna_rs.sys.phy_abstraction import PHYAbstraction
 from sionna_rs.sys.power_control import (
     downlink_fair_power_control,
@@ -51,6 +52,9 @@ __all__ = [
     "geometry_sir_db",
     "geometry_sinr_db",
     "wideband_sir_db",
+    # mobility
+    "MobilityResult",
+    "simulate_mobility",
     # phy_abstraction
     "PHYAbstraction",
     # power_control
