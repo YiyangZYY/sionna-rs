@@ -27,10 +27,6 @@ class MeshRadioMap(RadioMap):
         cross = torch.cross(e1, e2, dim=-1)
         self._cell_areas = 0.5 * torch.linalg.norm(cross, dim=-1)
         self._cell_normals = cross / torch.linalg.norm(cross, dim=-1, keepdim=True).clamp_min(1e-9)
-        num_tx = len(scene.transmitters)
-        self._path_gain = torch.zeros(
-            (num_tx, faces.shape[0]), dtype=self._dtype, device=self._device
-        )
 
     @property
     def measurement_surface(self):

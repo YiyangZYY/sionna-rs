@@ -52,6 +52,7 @@ from sionna_rs.rt.radio_materials import (
 )
 from sionna_rs.rt.path_solvers import Paths, PathSolver
 from sionna_rs.rt.radio_map_solvers import (
+    CoverageMap,
     MeshRadioMap,
     PlanarRadioMap,
     RadioMap,
@@ -125,6 +126,7 @@ __all__ = [
     "RadioMapSolver",
     "RadioMap",
     "PlanarRadioMap",
+    "CoverageMap",
     "MeshRadioMap",
     # submodules
     "rcs",

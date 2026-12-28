@@ -1,4 +1,4 @@
-"""Synthetic transmit-array weighting for LoS radio maps.
+"""Synthetic transmit-array weighting for ray-traced radio maps.
 
 Follows RadioMapSolver._synthetic_array_weighting in Sionna RT 2.2.1's
 `sionna/rt/radio_map_solvers/radio_map_solver.py`. Positions are expressed
@@ -14,8 +14,7 @@ from sionna_rs.rt.utils.geometry import rotation_matrix, theta_phi_from_unit_vec
 from sionna_rs.rt.utils.misc import _complex_dtype_for
 
 
-def precoding_weights(scene, precoding_vec) -> Tensor:
-    """Return co-located complex weights with shape [num_tx, num_tx_ant]."""
+def _complex_weights(scene, precoding_vec) -> Tensor:
     if isinstance(precoding_vec, (tuple, list)):
         if len(precoding_vec) != 2:
             raise ValueError("precoding_vec must contain a real and an imaginary component")
@@ -33,13 +32,36 @@ def precoding_weights(scene, precoding_vec) -> Tensor:
     else:
         raise TypeError("precoding_vec must be a floating-point or complex tensor or a (real, imag) pair")
 
-    num_tx = len(scene.transmitters)
-    num_ant = scene.tx_array.num_ant
+    return weights
+
+
+def precoding_weights(scene, precoding_vec, arrays) -> Tensor:
+    """One shared beam or one rectangular tensor in original scene order."""
+    counts = {array.num_ant for array in arrays}
+    if len(counts) != 1:
+        raise ValueError("For different port counts, pass precoding_vec as a mapping by TX name")
+    num_ant, = counts
+    num_tx = len(arrays)
+    weights = _complex_weights(scene, precoding_vec)
     if weights.shape not in ((num_ant,), (num_tx, num_ant)):
         raise ValueError(f"precoding_vec must have shape [{num_ant}] or [{num_tx}, {num_ant}]")
     if not torch.isfinite(weights).all():
         raise ValueError("precoding_vec must be finite")
     return weights.expand(num_tx, num_ant)
+
+
+def named_weights(scene, precoding_vec, transmitters, array) -> Tensor:
+    """Stack the port vectors for one array group in its local order."""
+    rows = []
+    for tx in transmitters:
+        row = _complex_weights(scene, precoding_vec[tx.name])
+        if row.shape != (array.num_ant,):
+            raise ValueError(f"precoding_vec for {tx.name!r} must have shape [{array.num_ant}]")
+        rows.append(row)
+    weights = torch.stack(rows)
+    if not torch.isfinite(weights).all():
+        raise ValueError("precoding_vec must be finite")
+    return weights
 
 
 def precoded_gain(tx_array, tx_list, dirs: Tensor, weights: Tensor) -> Tensor:
@@ -67,3 +89,25 @@ def precoded_gain(tx_array, tx_list, dirs: Tensor, weights: Tensor) -> Tensor:
         e_theta = e_theta + c_theta * fields[..., i]
         e_phi = e_phi + c_phi * fields[..., i]
     return e_theta.abs().square() + e_phi.abs().square()
+
+
+def element_gain(
+    antenna_pattern,
+    to_world: Tensor | None,
+    k_world: Tensor,
+) -> Tensor:
+    """Evaluate polarization-averaged scalar antenna power gain `mean(|c_theta|^2 + |c_phi|^2)`."""
+    if isinstance(antenna_pattern, IsoPattern):
+        return torch.ones(k_world.shape[:-1], dtype=k_world.dtype, device=k_world.device)
+    k_local = (
+        k_world
+        if to_world is None
+        else torch.matmul(to_world.transpose(-1, -2), k_world.unsqueeze(-1)).squeeze(-1)
+    )
+    theta, phi = theta_phi_from_unit_vec(k_local)
+    patterns = antenna_pattern.patterns
+    gain = torch.zeros(k_world.shape[:-1], dtype=k_world.dtype, device=k_world.device)
+    for pat in patterns:
+        c_th, c_ph = pat(theta, phi)
+        gain = gain + (c_th.real ** 2 + c_th.imag ** 2 + c_ph.real ** 2 + c_ph.imag ** 2)
+    return gain / float(len(patterns))

@@ -30,9 +30,10 @@ class RadioMap(ABC):
         self._tx_positions = torch.stack([
             tx.position.to(dtype=self.dtype, device=self.device) for tx in txs.values()
         ]) if txs else torch.empty((0, 3), dtype=self.dtype, device=self.device)
-        self._tx_powers = torch.stack([
-            tx.power.to(dtype=self.dtype, device=self.device).reshape(()) for tx in txs.values()
+        powers_dbm = torch.stack([
+            tx.power_dbm.to(dtype=self.dtype, device=self.device).reshape(()) for tx in txs.values()
         ]) if txs else torch.empty(0, dtype=self.dtype, device=self.device)
+        self._tx_powers = dbm_to_watt(powers_dbm)
         self._noise = scene.thermal_noise_power
 
     @property
@@ -46,7 +47,10 @@ class RadioMap(ABC):
     @property
     def path_gain(self) -> Tensor:
         """Linear path gain `[num_tx, ...]`."""
-        assert self._path_gain is not None
+        # Coverage-only solves need the grid, never the [TX, cells] tensor.
+        if self._path_gain is None:
+            shape = (self.num_tx, *self.cell_centers.shape[:-1])
+            self._path_gain = torch.zeros(shape, dtype=self.dtype, device=self.device)
         return self._path_gain
 
     @property

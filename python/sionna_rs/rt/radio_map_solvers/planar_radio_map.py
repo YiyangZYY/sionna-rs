@@ -47,8 +47,6 @@ class PlanarRadioMap(RadioMap):
         self._cell_centers = (
             torch.einsum("ij,...j->...i", self._rot, local_pts) + self._center.view(1, 1, 3)
         )
-        num_tx = len(scene.transmitters)
-        self._path_gain = torch.zeros((num_tx, ny, nx), dtype=self._dtype, device=self._device)
 
     @property
     def center(self) -> Tensor:
