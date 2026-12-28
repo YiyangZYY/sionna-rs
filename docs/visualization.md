@@ -36,9 +36,31 @@ Run `rerun coverage.rrd` and toggle the layers under `world`.
 | `paths` | One line per valid path through its actual interaction vertices. Select a transmitter by name. |
 | `voxels` | Optional occupied cubes supplied by the caller. |
 
-The example displays a direct-path map and direct plus reflected paths. To compare power settings, export another recording with `radio_map=coverage.with_tx_powers_dbm({"west": 15.0})`. Positions and transmitter names must match the map. Use the same scene and device order that produced the paths. Path counts are checked, but paths alone cannot identify moved devices or changed geometry.
+The example displays a direct-path map and direct plus reflected paths. To compare power settings, export another recording with `radio_map=coverage.with_tx_powers_dbm({"west": 15.0})`. Transmitter positions, names and order must match the map. The exporter checks the TX and RX counts in `paths`. Paths store interaction vertices without the original device coordinates. Recompute paths after moving a TX or RX, reordering devices or changing scene geometry, even if the device counts stay the same.
 
 Export copies tensors to CPU and includes the supplied geometry. Large path sets can dominate host memory. Reduce the number of paths at solve time if needed. The destination directory must exist. A successful export replaces any previous file at that path.
+
+## Compare coverage by transmitter
+
+For quantitative colors, also install the `plot` extra (`matplotlib>=3.8`). Use the same scale across views so the same color means the same received power.
+
+```python
+for tx in coverage.tx_names:
+    save_rrd(scene, f"{tx}.rrd", radio_map=coverage, metric="rss", tx=tx,
+             value_range=(-60, -10))
+save_rrd(scene, "first-sinr.rrd", radio_map=coverage, metric="sinr", tx=0)
+save_rrd(scene, "best-gain.rrd", radio_map=coverage, metric="path_gain")
+```
+
+Choose `tx` by name or zero-based map row. Selecting a transmitter shows its values even in cells served by another station. Leave `tx` out for the maximum of the chosen metric in each cell. Supplying only `tx` or `value_range` selects RSS. Omit all three options for the original serving-station colors. These options affect the map layer only.
+
+| Metric | Value stored with each point | Conversion |
+|---|---|---|
+| `path_gain` | `path_gain_dB` | 10 log₁₀ of linear gain |
+| `rss` | `rss_dBm` | 10 log₁₀ of power in watts + 30 |
+| `sinr` | `sinr_dB` | 10 log₁₀ of the linear signal-to-interference-plus-noise ratio |
+
+Open `world/coverage` to inspect the samples and `legend` for the corresponding color scale. The two limits in `value_range` clip the colors while preserving the original numeric values. By default the scale spans all positive finite samples converted to the displayed units. A constant map gets a scale of ±0.5 dB around its value. Zero and nonfinite samples are omitted. A fully muted RSS map produces a “No covered cells” notice.
 
 ## Voxels and engine selection
 

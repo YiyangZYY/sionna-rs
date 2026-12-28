@@ -7,6 +7,7 @@ import numpy as np
 import torch
 
 from sionna_rs.rt import Paths, PlanarRadioMap, RadioMap, Scene
+from sionna_rs.rt.visualization.coverage import color_scale, select_coverage
 from sionna_rs.rt.visualization.geometry import check_scene, path_strips, tx_colors, voxel_boxes
 
 
@@ -16,9 +17,9 @@ def _positions(devices) -> np.ndarray:
     return torch.stack([d.position for d in devices.values()]).float().cpu().numpy()
 
 
-def _record(rr, rec, scene, radio_map, paths, voxels):
-    def log(entity, data):
-        rec.log(entity, data, static=True, strict=True)
+def _record(rr, rec, scene, radio_map, paths, voxels, coverage):
+    def log(entity, *data):
+        rec.log(entity, *data, static=True, strict=True)
 
     log("world", rr.ViewCoordinates.RIGHT_HAND_Z_UP)
     for name, obj in scene.objects.items():
@@ -43,14 +44,26 @@ def _record(rr, rec, scene, radio_map, paths, voxels):
 
     if radio_map is not None:
         centers = radio_map.cell_centers.reshape(-1, 3).float().cpu().numpy()
-        serving = radio_map.cell_ind.reshape(-1).cpu().numpy()
-        covered = serving >= 0
-        if covered.any():
-            radius = (0.49 * float(radio_map.cell_size.min()) if isinstance(radio_map, PlanarRadioMap)
-                      else rr.Radius.ui_points(3))
-            log("world/serving_tx", rr.Points3D(
-                centers[covered], colors=colors[serving[covered]], radii=radius, point_shading="Flat",
-            ))
+        radius = (0.49 * float(radio_map.cell_size.min()) if isinstance(radio_map, PlanarRadioMap)
+                  else rr.Radius.ui_points(3))
+        if coverage is None:
+            serving = radio_map.cell_ind.reshape(-1).cpu().numpy()
+            covered = serving >= 0
+            if covered.any():
+                log("world/serving_tx", rr.Points3D(
+                    centers[covered], colors=colors[serving[covered]], radii=radius, point_shading="Flat",
+                ))
+        else:
+            name = ["best"] if coverage.transmitter is None else ["tx", coverage.transmitter]
+            if coverage.values.size:
+                rgb, legend = color_scale(coverage)
+                key = f"{coverage.metric}_{coverage.unit}"
+                log(["world", "coverage", *name, coverage.metric], rr.Points3D(
+                    centers[coverage.mask], colors=rgb, radii=radius, point_shading="Flat",
+                ), rr.AnyValues(**{key: coverage.values}))
+                log(["legend", *name, coverage.metric], rr.Image(legend))
+            else:
+                log(["legend", *name, coverage.metric], rr.TextDocument("No covered cells"))
 
     if paths is not None:
         names = tuple(scene.transmitters)
@@ -72,6 +85,9 @@ def save_rrd(
     filename: str | Path,
     *,
     radio_map: RadioMap | None = None,
+    metric: str | None = None,
+    tx: int | str | None = None,
+    value_range: tuple[float, float] | None = None,
     paths: Paths | None = None,
     voxel_centers: torch.Tensor | np.ndarray | None = None,
     voxel_size: float | None = None,
@@ -79,13 +95,19 @@ def save_rrd(
     """Save a static 3D scene in metres to a local .rrd file, replacing any previous file.
 
     Install the optional `viz` extra. Use an unchanged scene from the same solve.
-    Map samples show the strongest transmitter by RSS. Uncovered cells are omitted.
+    By default samples identify the strongest transmitter by RSS. Set metric to
+    "path_gain" (dB), "rss" (dBm) or "sinr" (dB) for numeric coloring with the
+    optional plot extra. Select a transmitter by name or row, or omit tx to
+    show the per-cell maximum. Passing tx or value_range alone selects RSS.
+    The optional value_range limits the colors in display units. Uncovered
+    cells are omitted. Device movements after path solving cannot be detected.
     Optional voxel centers [N, 3] and cube size are a display overlay only.
     """
     path = Path(filename)
     if path.suffix != ".rrd":
         raise ValueError("filename must end with .rrd")
     check_scene(scene, radio_map, paths)
+    coverage = select_coverage(radio_map, metric, tx, value_range)
     voxels = voxel_boxes(voxel_centers, voxel_size)
     try:
         import rerun as rr
@@ -103,7 +125,7 @@ def save_rrd(
             raise RuntimeError("Rerun recording is disabled")
         try:
             rec.save(output)
-            _record(rr, rec, scene, radio_map, paths, voxels)
+            _record(rr, rec, scene, radio_map, paths, voxels, coverage)
             rec.flush()
         finally:
             rec.disconnect()

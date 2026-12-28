@@ -8,6 +8,7 @@ import torch
 
 import sionna_rs.rt as rt
 from sionna_rs.rt.visualization import save_rrd
+from sionna_rs.rt.visualization.coverage import color_scale, select_coverage
 from sionna_rs.rt.visualization.geometry import path_strips
 
 
@@ -62,6 +63,86 @@ def test_missing_viewer_dependency(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "rerun", None)
     with pytest.raises(ImportError, match="viz extra"):
         save_rrd(_scene(), tmp_path / "scene.rrd")
+
+
+@pytest.mark.parametrize("options", [
+    {"tx": "absent"}, {"tx": -1}, {"metric": "invalid"}, {"value_range": (-20, -80)},
+    {"value_range": (0, np.inf)}, {"value_range": (2, 2)},
+])
+def test_bad_numeric_options_preserve_recording(tmp_path, options):
+    path = tmp_path / "scene.rrd"
+    path.write_bytes(b"previous")
+    scene = _scene()
+    with pytest.raises(ValueError):
+        save_rrd(scene, path, radio_map=_map(scene), **options)
+    assert path.read_bytes() == b"previous"
+
+
+def test_coverage_needs_map(tmp_path):
+    with pytest.raises(ValueError, match="radio_map"):
+        save_rrd(_scene(), tmp_path / "scene.rrd", metric="sinr")
+
+
+def test_coverage_db_units_zero_mask_and_constant_color():
+    rm = _map(_scene()).with_tx_powers_dbm({"west/1": 20.0, "east": -np.inf})
+    rm.path_gain[0].fill_(1e-4)
+    rm.path_gain[0, 0, 0] = 0.0
+    power = select_coverage(rm, None, "west/1", None)
+    assert power.metric == "rss" and power.unit == "dBm"
+    assert power.mask.tolist() == [False] + [True] * 7
+    np.testing.assert_allclose(power.values, -20)
+    assert power.limits == pytest.approx((-20.5, -19.5))
+    rgb, legend = color_scale(power)
+    assert np.unique(rgb, axis=0).shape == (1, 3)
+    assert legend.ndim == 3
+    assert not select_coverage(rm, "rss", 1, None).mask.any()
+    np.testing.assert_allclose(select_coverage(rm, "path_gain", 0, None).values, -40)
+    np.testing.assert_allclose(select_coverage(rm, "rss", None, None).values, -20)
+
+
+def test_color_limits_clip_only_colors():
+    rm = _map(_scene())
+    rm.path_gain[0, 0] = torch.tensor([1e-8, 1e-7, 1e-4, 1e-3])
+    coverage = select_coverage(rm, "path_gain", 0, (-60, -50))
+    colors, _ = color_scale(coverage)
+    np.testing.assert_allclose(coverage.values[:4], [-80, -70, -40, -30])
+    np.testing.assert_array_equal(colors[0], colors[1])
+    np.testing.assert_array_equal(colors[2], colors[3])
+    assert not np.array_equal(colors[0], colors[2])
+
+
+def test_muted_rrd_identifies_empty_layer(tmp_path):
+    pytest.importorskip("rerun")
+    from rerun.chunk import RrdReader
+
+    scene = _scene()
+    rm = _map(scene).with_tx_powers_dbm({"east": -np.inf})
+    path = save_rrd(scene, tmp_path / "muted.rrd", radio_map=rm, tx=1)
+    data = {c.entity_path: c.to_record_batch().to_pydict() for c in RrdReader(path).stream()}
+    assert "/world/coverage/tx/east/rss" not in data
+    assert data["/legend/tx/east/rss"]["TextDocument:text"][0] == ["No covered cells"]
+
+
+@pytest.mark.parametrize("metric,tx,key", [
+    ("path_gain", 0, "path_gain_dB"), ("rss", "west/1", "rss_dBm"), ("sinr", "west/1", "sinr_dB"),
+])
+def test_numeric_rrd_roundtrip(tmp_path, metric, tx, key):
+    pytest.importorskip("rerun")
+    from rerun.chunk import RrdReader
+
+    scene = _scene()
+    rm = _map(scene)
+    path = save_rrd(scene, tmp_path / "coverage.rrd", radio_map=rm, metric=metric, tx=tx,
+                    value_range=(-200, 50))
+    data = {c.entity_path: c.to_record_batch().to_pydict() for c in RrdReader(path).stream()}
+    row = data[rf"/world/coverage/tx/west\/1/{metric}"]
+    linear = getattr(rm, metric)[0].flatten().double().numpy()
+    expected = 10 * np.log10(linear) + (30 if metric == "rss" else 0)
+    np.testing.assert_allclose(row[key][0], expected)
+    np.testing.assert_allclose(row["Points3D:positions"][0], rm.cell_centers.reshape(-1, 3))
+    assert len(set(row["Points3D:colors"][0])) > 1
+    assert "Image:buffer" in data[rf"/legend/tx/west\/1/{metric}"]
+    assert "/world/serving_tx" not in data
 
 
 def test_rrd_roundtrip(tmp_path):

@@ -76,6 +76,10 @@ def main():
     paths = rt.PathSolver()(scene, max_depth=1, samples_per_src=4096, refraction=False)
     save_rrd(scene, out / "street.rrd", radio_map=coverage, paths=paths,
              voxel_centers=centers, voxel_size=2.)
+    save_rrd(scene, out / "east-rss.rrd", radio_map=coverage, metric="rss",
+             tx="East", value_range=(-60., -25.))
+    save_rrd(scene, out / "best-sinr.rrd", radio_map=coverage, metric="sinr",
+             value_range=(0., 30.))
     plot_coverage(coverage, out / "street.png")
     print(f"{len(centers)} voxels, {paths.valid.sum().item()} paths, files in {out}")
 
