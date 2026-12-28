@@ -19,10 +19,9 @@ from sionna_rs.rt.radio_map_solvers.mesh_radio_map import MeshRadioMap
 from sionna_rs.rt.radio_map_solvers.planar_radio_map import PlanarRadioMap
 from sionna_rs.rt.radio_map_solvers.coverage import CoverageAccumulator
 from sionna_rs.rt.radio_map_solvers.coverage_map import CoverageMap
-from sionna_rs.rt.radio_map_solvers.precoding import element_gain, precoded_gain
+from sionna_rs.rt.radio_map_solvers.precoding import element_gain, precoded_gain, tx_rotations
 from sionna_rs.rt.radio_map_solvers.specular import shoot_and_accumulate_planar
 from sionna_rs.rt.radio_map_solvers.transmitter_batches import transmitter_batches
-from sionna_rs.rt.utils.geometry import rotation_matrix
 
 
 def _measurement_grid(scene, measurement_surface, center, orientation, size, cell_size):
@@ -55,9 +54,19 @@ def _measurement_grid(scene, measurement_surface, center, orientation, size, cel
     return PlanarRadioMap(scene, center_t, ori_t, size_t, cs_t)
 
 
-def _los_gain(scene, tx_array, tx_list, tx_pos_all, centers_flat, weights):
+def _los_tiles(scene, array, sites, positions, centers, weights, step):
+    """Compute geometry per batch and trace bounded groups of cell centers."""
+    rotations = None
+    if weights is not None or not isinstance(array.antenna_pattern, IsoPattern):
+        rotations = tx_rotations(sites, positions)
+    for start in range(0, len(centers), step):
+        tile = slice(start, start + step)
+        yield tile, _los_gain(scene, array, rotations, positions, centers[tile], weights)
+
+
+def _los_gain(scene, tx_array, rotations, tx_pos_all, centers_flat, weights):
     """Friis at cell centers, with exact segment occlusion from the shared BVH."""
-    num_tx, num_cells = len(tx_list), len(centers_flat)
+    num_tx, num_cells = len(tx_pos_all), len(centers_flat)
     dtype, device = scene.dtype, scene.device
     wavelength, rx_array = scene.wavelength, scene.rx_array
     diff = centers_flat.unsqueeze(0) - tx_pos_all.unsqueeze(1)  # [T, C, 3]
@@ -76,15 +85,11 @@ def _los_gain(scene, tx_array, tx_list, tx_pos_all, centers_flat, weights):
 
     # Batched TX & RX scalar power gains (skip rotation_matrix for IsoPattern)
     if weights is not None:
-        tx_gain = precoded_gain(tx_array, tx_list, dirs, weights)
+        tx_gain = precoded_gain(tx_array, rotations, dirs, weights)
     elif isinstance(tx_array.antenna_pattern, IsoPattern):
         tx_gain = torch.ones((num_tx, num_cells), dtype=dtype, device=device)
     else:
-        tx_rot_all = torch.stack(
-            [rotation_matrix(tx.orientation.to(dtype=dtype, device=device)) for tx in tx_list],
-            dim=0,
-        )  # [T, 3, 3]
-        tx_rot_exp = tx_rot_all.unsqueeze(1).expand(num_tx, num_cells, 3, 3)
+        tx_rot_exp = rotations.unsqueeze(1).expand(num_tx, num_cells, 3, 3)
         tx_gain = element_gain(tx_array.antenna_pattern, tx_rot_exp, dirs)
     if rx_array is not None and not isinstance(rx_array.antenna_pattern, IsoPattern):
         rx_gain = element_gain(rx_array.antenna_pattern, None, -dirs)
@@ -134,6 +139,8 @@ class RadioMapSolver:
 
         `tx_batch_size` limits concurrent sites (default all for full maps,
         16 for coverage). `cell_batch_size` bounds LoS queries per site.
+        Direct coverage reduces each tile immediately (default 4096 cells).
+        Reflections accumulate hits across a whole grid for the active sites.
         The final output retains the original scene order.
 
         Beams may be a shared vector, a matrix of rows in scene order, a
@@ -202,19 +209,33 @@ class RadioMapSolver:
                 layers = rmap.path_gain.flatten(1)
             else:
                 summary = CoverageAccumulator(num_cells, dtype=scene.dtype, device=scene.device)
+            centers = rmap.cell_centers.reshape(-1, 3)
+            stream_tiles = not full and not reflections
+            cells = cell_batch_size or (4096 if stream_tiles else max(1, num_cells))
             for array, txs, indices, beams in transmitter_batches(scene, arrays, precoding_vec, step, distributed):
-                gain = rmap.cell_centers.new_zeros((len(txs), num_cells))
-                self._solve_batch(
-                    scene, rmap, txs, gain, tx_array=array, weights=beams,
-                    cell_batch_size=cell_batch_size, los=los, samples_per_tx=samples_per_tx,
-                    max_depth=max_depth, specular_reflection=specular_reflection, refraction=refraction,
-                    reflection_model=reflection_model,
-                )
+                if not full:
+                    powers = rmap.tx_powers.index_select(0, indices)[:, None]
+                if not stream_tiles:
+                    gain = centers.new_zeros((len(txs), num_cells))
+                if los:
+                    positions = rmap.tx_positions.index_select(0, indices)
+                    for tile, value in _los_tiles(scene, array, txs, positions, centers, beams, cells):
+                        if stream_tiles:
+                            summary.add_ordered_tile(value * powers, indices, tile)
+                        else:
+                            gain[:, tile] = value
+                if stream_tiles:
+                    continue
+                if reflections and isinstance(rmap, PlanarRadioMap) and scene.bvh["tri_v0"].shape[0] > 0:
+                    shoot_and_accumulate_planar(
+                        scene, rmap, gain, txs, tx_array=array, weights=beams,
+                        samples_per_tx=samples_per_tx, max_depth=max_depth,
+                        refraction=refraction, reflection_model=reflection_model,
+                    )
                 if full:
                     layers.index_copy_(0, indices, gain)
                 else:
-                    powers = rmap.tx_powers.index_select(0, indices)
-                    summary.add(gain * powers[:, None], indices)
+                    summary.add(gain * powers, indices)
             if full:
                 return rmap
             metrics = summary.finish(scene.thermal_noise_power, distributed=distributed)
@@ -224,39 +245,4 @@ class RadioMapSolver:
             return CoverageMap(
                 rmap.tx_names, rmap.tx_positions, rmap.cell_centers,
                 *(value.reshape(shape) for value in metrics), cell_vectors=cell_vectors,
-            )
-
-    def _solve_batch(
-        self, scene, rmap, tx_list, pg_flat: Tensor, *,
-        tx_array, weights: Tensor | None, cell_batch_size: int | None,
-        los: bool, samples_per_tx: int, max_depth: int,
-        specular_reflection: bool, refraction: bool, reflection_model: str,
-    ) -> None:
-        if los:
-            centers = rmap.cell_centers.reshape(-1, 3)
-            step = cell_batch_size or max(1, len(centers))
-            positions = torch.stack([tx.position.to(centers) for tx in tx_list])
-            for start in range(0, len(centers), step):
-                tile = slice(start, start + step)
-                pg_flat[:, tile] = _los_gain(scene, tx_array, tx_list, positions, centers[tile], weights)
-
-        # Reflections use the complete grid for ray hit accumulation.
-        if (
-            isinstance(rmap, PlanarRadioMap)
-            and max_depth > 0
-            and (specular_reflection or refraction)
-            and scene.bvh["tri_v0"].shape[0] > 0
-            and samples_per_tx > 0
-        ):
-            shoot_and_accumulate_planar(
-                scene,
-                rmap,
-                pg_flat,
-                tx_list,
-                tx_array=tx_array,
-                weights=weights,
-                samples_per_tx=samples_per_tx,
-                max_depth=max_depth,
-                refraction=refraction,
-                reflection_model=reflection_model,
             )

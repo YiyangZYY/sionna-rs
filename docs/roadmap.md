@@ -10,7 +10,7 @@ Focus on reproducible CPU and single-GPU installs, correct power and interferenc
 
 - Start with inference across transmitter shards on one host. Explicitly assign one GPU per process and check scene consistency before collective operations.
 - Compare NCCL results against the full single-device reference on uneven shards, ties, uncovered cells and weak interference. Record latency and peak memory per device.
-- Validate 10,000-site workloads with a reference that fits the device budget. Publish the conditions and limitations alongside the [scaling tests](network-scaling.md).
+- Use the [10,000-site single-GPU baseline](network-scaling.md) to validate multi-GPU coverage and measure scaling at fixed work.
 
 ## 0.4 · Wireless digital twins
 

@@ -74,10 +74,14 @@ def array_weights(tx_array, local: Tensor, weights: Tensor) -> Tensor:
     return torch.bmm(steering, ports.transpose(1, 2))
 
 
-def precoded_gain(tx_array, tx_list, dirs: Tensor, weights: Tensor) -> Tensor:
+def tx_rotations(tx_list, like: Tensor) -> Tensor:
+    """One rotation per site, reused across all direction tiles in a batch."""
+    return rotation_matrix(torch.stack([tx.orientation.to(like) for tx in tx_list]))
+
+
+def precoded_gain(tx_array, rotations: Tensor, dirs: Tensor, weights: Tensor) -> Tensor:
     """Power gain per TX and cell for world-frame unit directions [T, C, 3]."""
-    angles = torch.stack([tx.orientation.to(dirs) for tx in tx_list])
-    local = torch.bmm(dirs, rotation_matrix(angles))
+    local = torch.bmm(dirs, rotations)
     patterns = tx_array.antenna_pattern.patterns
     fields = array_weights(tx_array, local, weights)
     if isinstance(tx_array.antenna_pattern, IsoPattern) and len(patterns) == 1:

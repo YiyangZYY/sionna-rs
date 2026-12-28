@@ -31,22 +31,33 @@ class CoverageAccumulator:
         if rss.shape[0] == 0:
             return
 
-        # max returns the first row for ties, so put the lowest TX index first.
-        if rss.shape[0] == 1:
-            best, index = rss[0], indices.expand_as(self._index)
+        ordered, order = indices.sort()
+        self._index, self._best, self._other = self._merge(
+            rss.index_select(0, order), ordered, slice(None),
+        )
+
+    @torch.no_grad()
+    def add_ordered_tile(self, powers: Tensor, indices: Tensor, tile: slice) -> None:
+        """Consume a temporary RSS tile whose TX rows are in increasing scene order."""
+        self._index[tile], self._best[tile], self._other[tile] = self._merge(powers, indices, tile)
+
+    def _merge(self, powers: Tensor, indices: Tensor, tile: slice) -> tuple[Tensor, Tensor, Tensor]:
+        previous = self._best[tile]
+        winner = self._index[tile]
+        other = self._other[tile]
+        # max returns the first row for ties. Remove that power before summing.
+        if powers.shape[0] == 1:
+            best, index = powers[0], indices.expand_as(winner)
         else:
-            ordered, order = indices.sort()
-            powers = rss.index_select(0, order)
             best, row = powers.max(dim=0)
-            index = ordered[row]
+            index = indices[row]
             powers.scatter_(0, row[None, :], 0.)
-            self._other = self._other + powers.sum(dim=0)
+            other = other + powers.sum(dim=0)
 
         # The weaker of the two winners becomes an interferer.
-        wins = (best > self._best) | ((best == self._best) & (index < self._index))
-        self._other = self._other + torch.where(wins, self._best, best)
-        self._best = torch.where(wins, best, self._best)
-        self._index = torch.where(wins, index, self._index)
+        wins = (best > previous) | ((best == previous) & (index < winner))
+        other = other + torch.where(wins, previous, best)
+        return torch.where(wins, index, winner), torch.where(wins, best, previous), other
 
     @torch.no_grad()
     def _reduce(self) -> tuple[Tensor, Tensor, Tensor]:

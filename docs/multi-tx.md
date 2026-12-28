@@ -53,7 +53,7 @@ print("Cells served by east", int((trial.cell_ind == trial.tx_names.index("east"
 | `output="full"` (default) | Per-TX path gains in scene order, with gradients | Optimize beams, inspect individual sites or sweep powers |
 | `output="coverage"` | `CoverageMap` with serving `cell_ind`, `rss` and `interference` in watts, linear `sinr` | Run inference without storing all TX layers or an autograd graph |
 
-`tx_batch_size` bounds concurrent sites. The default is all sites in each array group for full maps and 16 for coverage. Streaming holds a gain layer per active site and a few cell-sized accumulators. `cell_batch_size` bounds the number of LoS cell queries per site at once. Reflections still need the whole grid and the sampled rays for the current batch. Full maps retain all layers and gradients can retain intermediates.
+`tx_batch_size` bounds concurrent sites. The default is all sites in each array group for full maps and 16 for coverage. For direct coverage (`max_depth=0`), `cell_batch_size` limits both the LoS queries and the power tile per active site to 4,096 cells by default. The solver merges the tile into per-cell accumulators before tracing the next tile. Reflections still need the whole grid and the sampled rays for the current batch. Full maps retain all layers and gradients can retain intermediates.
 
 ### Beams, interference and limits
 
@@ -103,7 +103,7 @@ The first command compares 1,024 four-element sites over 128 × 128 cells on one
 
 ## Choosing a batch size
 
-One RTX 3080 run used PyTorch 2.15.0+cu132, seed 42, 1,024 four-element sites at 3.5 GHz, 128 × 128 cells and LoS only. Each tile had 4,096 cells. The table gives incremental peak MiB and median milliseconds over five warm solves per mode. Both modes include computing serving metrics. Run `python bench/rt/network.py --device cuda --batch-size 128 --repeats 5` and vary the batch size to reproduce the sweep.
+An earlier 0.2.0rc1 RTX 3080 run used PyTorch 2.15.0+cu132, seed 42, 1,024 four-element sites at 3.5 GHz, 128 × 128 cells and LoS only. Each tile had 4,096 cells. The table gives incremental peak MiB and median milliseconds over five warm solves per mode. Both modes include computing serving metrics. Run `python bench/rt/network.py --device cuda --batch-size 128 --repeats 5` and vary the batch size to reproduce the sweep.
 
 | Sites per batch | Full MiB | Coverage MiB | Full ms | Coverage ms |
 | ---: | ---: | ---: | ---: | ---: |
@@ -112,7 +112,7 @@ One RTX 3080 run used PyTorch 2.15.0+cu132, seed 42, 1,024 four-element sites at
 | 128 | 352.4 | 75.0 | 61.7 | 55.9 |
 | 256 | 352.4 | 149.5 | 57.3 | 50.1 |
 
-All serving indices matched, including uncovered cells. RSS, interference and SINR matched within `rtol=2e-5, atol=1e-14`. Smaller batches saved memory and incurred more launches. For this grid, 128 sites per batch used about half the memory of 256 with similar latency. Timings vary across runs. The two-process check used CPU Gloo. Multi-GPU NCCL remains unverified. See the [validation plan for 10,000 sites and multiple GPUs](network-scaling.md).
+All serving indices matched, including uncovered cells. RSS, interference and SINR matched within `rtol=2e-5, atol=1e-14`. Smaller batches saved memory and incurred more launches. For this grid, 128 sites per batch used about half the memory of 256 with similar latency. Timings vary across runs. The two-process check used CPU Gloo. Multi-GPU NCCL remains unverified. See the [10,000-site measurements and multi-GPU plan](network-scaling.md).
 
 ## Reproduce the checks
 

@@ -12,13 +12,12 @@ from sionna_rs.rt.antenna_pattern import IsoPattern
 from sionna_rs.rt.constants import PI
 from sionna_rs.rt.radio_map_solvers.angular_specular import accumulate_angular_specular
 from sionna_rs.rt.radio_map_solvers.planar_radio_map import PlanarRadioMap
-from sionna_rs.rt.radio_map_solvers.precoding import element_gain, precoded_gain
+from sionna_rs.rt.radio_map_solvers.precoding import element_gain, precoded_gain, tx_rotations
 from sionna_rs.rt.radio_materials.radio_material import (
     RadioMaterial,
     complex_relative_permittivity,
     itu_coefficients_single_layer_slab,
 )
-from sionna_rs.rt.utils.geometry import rotation_matrix
 
 
 def shoot_and_accumulate_planar(
@@ -158,14 +157,12 @@ def shoot_and_accumulate_planar(
     tx_pos_all = torch.stack(
         [tx.position.to(dtype=torch.float32, device=device) for tx in tx_list], dim=0
     )
+    if weights is not None or not is_iso:
+        tx_rots = tx_rotations(tx_list, rmap.cell_centers)
     if is_iso or weights is not None:
         power = None
     else:
         dirs0 = _planar_departures(0, samples_per_tx, samples_per_tx, device).to(dtype)
-        tx_rots = torch.stack(
-            [rotation_matrix(tx.orientation.to(dtype=dtype, device=device)) for tx in tx_list],
-            dim=0,
-        )  # [T, 3, 3]
         power = element_gain(
             tx_array.antenna_pattern,
             tx_rots.unsqueeze(1).expand(num_tx, samples_per_tx, 3, 3),
@@ -195,7 +192,7 @@ def shoot_and_accumulate_planar(
         values = contribs[:, start:end].to(dtype=dtype)
         if weights is not None:
             directions = _planar_departures(start, end, samples_per_tx, device).to(dtype)
-            gain = precoded_gain(tx_array, tx_list, directions.expand(num_tx, -1, -1), weights)
+            gain = precoded_gain(tx_array, tx_rots, directions.expand(num_tx, -1, -1), weights)
             # Every bounce of a ray shares its original departure.
             values = values * gain.unsqueeze(-1)
         pg_pad.scatter_add_(1, cells[:, start:end].flatten(1).long(), values.flatten(1))

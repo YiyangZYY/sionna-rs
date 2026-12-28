@@ -1,25 +1,72 @@
-# Validation plan for 10,000 transmitters and multi-GPU coverage
+# 10,000 transmitters on one GPU
 
-The [existing measurements](multi-tx.md#choosing-a-batch-size) cover 1,024 transmitters on one RTX 3080. Two CPU processes have exercised the distributed solver with Gloo. **Both the 10,000-site case and multi-GPU NCCL validation are pending.** The plan below covers static line-of-sight (LoS) inference. Reflections, gradients and mobility need separate measurements.
+On one RTX 3080, the [street benchmark](../bench/rt/network.py) evaluated 10,000 four-element transmitters over 512 × 512 cells in **5.06 s** with **76.7 MiB** of incremental peak PyTorch allocation. The solver tested 2,621,440,000 transmitter–cell pairs per solve. Every serving index agreed with a reference that retained all transmitters over one strip at a time.
 
-## 1. Capacity on one GPU
+These are synthetic line-of-sight (LoS) inference measurements. All sites transmit on the same channel. They measure computational capacity only. The street is 128 m across, so this placement is far denser than a real deployment. Reflections, mobility, gradients and multi-GPU performance require separate measurements.
 
-Keep the [street benchmark](../bench/rt/network.py) fixed at 3.5 GHz, four elements per transmitter, 30 dBm, seed 42 and 128 × 128 cells. Increase the site count from 1,024 through 4,096 to 10,000. This synthetic placement stresses the solver. It provides no evidence about the quality of a real deployment.
+## Run a large coverage map
 
-For float32, each full gain map costs `4 × sites × cells` bytes. The streaming solver keeps one gain batch of `4 × tx_batch_size × cells` bytes. Its persistent accumulator uses two float32 powers and one int64 index per cell.
+Build from this checkout in a fresh environment. The published 0.2.0rc1 wheels predate the cell-wise reduction. Start with 128 sites per batch and 4,096 cells per tile on a 10 GiB GPU. For example, with four ports per site and one shared beam, run
 
-| Grid | One full layer stack for 10,000 sites | One 128-site batch | Accumulator |
-| --- | ---: | ---: | ---: |
-| 128 × 128 | 625 MiB | 8 MiB | 0.25 MiB |
-| 512 × 512 | 9.77 GiB | 128 MiB | 4 MiB |
+```python
+import torch
+import sionna_rs.rt as rt
 
-These figures describe individual buffers. Budget separately for the scene and BVH, site metadata, beam weights, grid, RSS, steering tensors, reduction temporaries and runtime allocations. `cell_batch_size` limits LoS queries while the gain batch still spans every cell.
+scene = rt.load_scene(rt.scenes.simple_street_canyon, device="cuda")
+scene.frequency = 3.5e9
+scene.tx_array = rt.PlanarArray(1, 4, device=scene.device)
+points = torch.rand(10_000, 3, generator=torch.Generator().manual_seed(42))
+positions = points * torch.tensor([116., 14., 8.]) + torch.tensor([-58., -7., 6.])
+scene.set_transmitters(positions, powers_dbm=30.)
+solver = rt.RadioMapSolver()
+options = dict(center=[0., 0., 1.5], size=[128., 128.], cell_size=[0.25, 0.25],
+               max_depth=0, precoding_vec=torch.full((4,), 0.5, device=scene.device),
+               output="coverage", tx_batch_size=128, cell_batch_size=4096)
+coverage = solver(scene, **options)
+print(coverage.cell_ind.shape, (coverage.cell_ind >= 0).sum().item())
+```
 
-1. Start at 128 sites per batch and 4,096 cells per tile. Sweep 16, 64, 128 and 256 sites per batch. Record time spent configuring sites separately from solving. Reuse the same BVH and check its identity after moving or muting sites.
-2. Compare every cell to the full result where it fits. The current benchmark builds a full reference on **each device**, even in distributed mode. For a larger grid, first design a separate reference pass that evaluates disjoint strips at the original cell centers, with all sites per strip. Assemble only the serving indices and metrics. Check strip boundaries against a small full grid before relying on this method.
-3. Profile the streaming pass alone. Check allocation shapes for any `[sites, cells]` tensor. Investigate repeated per-site setup, small array groups and launch overhead before changing the scheduling policy.
+To run another deployment on the same geometry, call `scene.update_transmitters("tx0", powers_dbm=-torch.inf)` and repeat `solver(scene, **options)`. Use [temporary changes](multi-tx.md#change-the-network-on-the-same-scene) for automatic rollback.
 
-## 2. NCCL on multiple GPUs
+The solver keeps the best global row, its power and the sum of other powers for each cell. It reuses rotations across tiles and discards per-site gain and RSS values after merging each tile. Equal powers favor the lowest scene row. Total interference excludes the winner before summation, preserving very weak interferers. The default direct coverage tile has at most 16 sites and 4,096 cells.
+
+For float32, a single 10,000 × 512 × 512 gain tensor would take 9.77 GiB. One 128 × 4,096 gain tile takes 2 MiB and the three persistent accumulators take 4 MiB. Directions, steering, other temporaries and outputs account for additional memory. Full maps retain every layer. Reflected rays can hit any cell and still require a complete grid per active transmitter.
+
+## Measurements
+
+One shared NVIDIA GeForce RTX 3080 (10 GiB), driver 617.24, CPython 3.12, PyTorch 2.15.0+cu132, float32, four CPU threads, seed 42, 3.5 GHz, 30 dBm per transmitter. These runs used this revision's Python implementation with the 0.2.0rc1 `sm_86` native extension and packaged kernels. Each time is a median of five synchronized warm solves including serving metrics. Setup measures one call to `set_transmitters`. Peak memory is the increase in allocated PyTorch bytes over the loaded scene, excluding driver memory and cached reservations. The GPU was shared, so timing varies.
+
+| Sites | Grid | TX batch | Setup ms | Reference ms | Coverage ms | Reference MiB | Coverage MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 128² | 128 | 91.8 | 103.6 | 108.3 | 352.4 | 69.0 |
+| 4,096 | 128² | 128 | 104.4 | 153.4 | 182.2 | 736.4 | 69.0 |
+| 10,000 | 128² | 16 | 148.3 | 2,172.7 | 2,911.1 | 1,572.5 | 15.8 |
+| 10,000 | 128² | 64 | 155.5 | 568.0 | 684.7 | 1,572.5 | 37.0 |
+| 10,000 | 128² | 128 | 156.6 | 411.1 | 480.4 | 1,572.5 | 69.1 |
+| 10,000 | 128² | 256 | 154.2 | 366.7 | 383.6 | 1,572.5 | 137.6 |
+| 10,000 | 512² | 128 | 617.1 | 5,816.3 | 5,061.4 | 1,576.3 | 76.7 |
+
+At 128² the full map was faster in these runs. Pick smaller batches if memory is tight. With 128 sites per batch, moving to 16 times as many cells added 7.6 MiB to streaming peak usage. A separate PyTorch dispatch trace of the 512² example inspected 392,365 CUDA tensor outputs. The largest contained 2,097,152 elements (524,288 directions × four ports). A single batch spanning the entire grid would require 33,554,432 elements. This trace covers operator outputs and cannot see scratch space inside native kernels.
+
+The device-wide memory snapshots after the 512² reference and streaming runs were 2,902.5 and 1,326.5 MiB respectively. Those readings include other processes and reserved memory.
+
+## Reproduce and check every cell
+
+```bash
+for sites in 1024 4096 10000; do
+    python bench/rt/network.py --device cuda --num-tx "$sites" --batch-size 128 --repeats 5
+done
+for batch in 16 64 256; do
+    python bench/rt/network.py --device cuda --num-tx 10000 --batch-size "$batch" --repeats 5
+done
+python bench/rt/network.py --device cuda --num-tx 10000 --side 512 --reference-rows 32 --batch-size 128 --repeats 5
+```
+
+The 128² reference uses a full map. At 512², pass `--reference-rows 32` to avoid allocating a full 10,000-site stack. The benchmark solves 16 disjoint strips at the original cell centers and concatenates just four metrics. Both references use the same propagation model and an independent dense reduction. The strip option requires a power-of-two grid side on a single device. [Boundary tests](../python/tests/bench/test_network.py) compare even and uneven strips to a small full grid.
+
+All seven configurations passed. At 512², 120,338 cells had coverage. All 262,144 serving rows matched exactly, including `-1` for uncovered cells. Maximum absolute differences were 0 W for best RSS, 1.86 × 10⁻⁹ W for interference and 5.96 × 10⁻⁸ for linear SINR. Each element passed `rtol=2e-5, atol=1e-14`. [CPU checks](../python/tests/rt/test_network_scale.py) exercise 10,000 co-located sites, a weak-interference sum in float64, ties, muting, BVH reuse and an allocation-size limit on a smaller grid.
+
+## Deferred multi-GPU validation
 
 Use one process per GPU on one host. Bind the device by local rank before scene creation. Check that all ranks agree on ordered TX names, positions, powers, arrays, beams, geometry, grid and thermal noise. Each device must fit the replicated scene. Set a finite process-group timeout and retain the failing rank's logs if a collective stalls.
 

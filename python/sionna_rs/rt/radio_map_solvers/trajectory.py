@@ -13,7 +13,7 @@ import torch
 from torch import Tensor
 
 from sionna_rs.rt.radio_map_solvers.planar_radio_map import PlanarRadioMap
-from sionna_rs.rt.radio_map_solvers.radio_map_solver import _los_gain
+from sionna_rs.rt.radio_map_solvers.radio_map_solver import _los_tiles
 from sionna_rs.rt.radio_map_solvers.transmitter_batches import transmitter_batches
 from sionna_rs.rt.scene import Scene
 from sionna_rs.rt.utils.misc import dbm_to_watt
@@ -54,9 +54,7 @@ def _direct(scene, points, gains, precoding_vec, tx_batch, point_batch):
                       UserWarning, stacklevel=3)
     for array, sites, indices, beams in transmitter_batches(scene, arrays, precoding_vec, tx_batch, False):
         origins = torch.stack([tx.position.to(points) for tx in sites])
-        for start in range(0, len(points), point_batch):
-            tile = slice(start, start + point_batch)
-            values = _los_gain(scene, array, sites, origins, points[tile], beams)
+        for tile, values in _los_tiles(scene, array, sites, origins, points, beams, point_batch):
             gains[tile].index_copy_(1, indices, values.T)
 
 
