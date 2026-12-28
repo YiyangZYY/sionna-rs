@@ -97,6 +97,8 @@ def _gloo_worker(rank, url, rt_path):
         actual = (summary.cell_ind, summary.rss, summary.interference, summary.sinr)
         for value, reference in zip(actual, expected, strict=True):
             torch.testing.assert_close(value.flatten(), reference, rtol=1e-5, atol=1e-14)
+        # Finish the checks on both ranks before either tears down Gloo.
+        dist.barrier()
     finally:
         dist.destroy_process_group()
 
@@ -111,6 +113,9 @@ def test_distributed_coverage(tmp_path, monkeypatch):
         pytest.skip("Gloo needs permission to open a loopback socket")
     if sys.platform in ("linux", "darwin"):
         monkeypatch.setenv("GLOO_SOCKET_IFNAME", "lo" if sys.platform == "linux" else "lo0")
+    # Limit the worker thread pools before torch is imported in each child.
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    monkeypatch.setenv("MKL_NUM_THREADS", "1")
     # Make the test importable under pytest's importlib mode. Keep the
     # installed wheel ahead of the source tree, which may lack _native.
     monkeypatch.setattr(sys, "path", [*sys.path, str(Path(__file__).resolve().parents[2])])
