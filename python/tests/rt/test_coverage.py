@@ -65,7 +65,8 @@ def test_empty_coverage():
     assert all(torch.equal(x, torch.zeros_like(x)) for x in powers)
 
 
-def _gloo_worker(rank, url):
+def _gloo_worker(rank, url, rt_path):
+    assert rt.__file__ == rt_path
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=url, rank=rank, world_size=2, timeout=timedelta(seconds=30))
     try:
@@ -110,7 +111,8 @@ def test_distributed_coverage(tmp_path, monkeypatch):
         pytest.skip("Gloo needs permission to open a loopback socket")
     if sys.platform in ("linux", "darwin"):
         monkeypatch.setenv("GLOO_SOCKET_IFNAME", "lo" if sys.platform == "linux" else "lo0")
-    # Let spawned workers import this test under pytest's importlib mode.
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2]))
+    # Make the test importable under pytest's importlib mode. Keep the
+    # installed wheel ahead of the source tree, which may lack _native.
+    monkeypatch.setattr(sys, "path", [*sys.path, str(Path(__file__).resolve().parents[2])])
     url = (tmp_path / "gloo").as_uri()
-    torch.multiprocessing.spawn(_gloo_worker, args=(url,), nprocs=2)
+    torch.multiprocessing.spawn(_gloo_worker, args=(url, rt.__file__), nprocs=2)
