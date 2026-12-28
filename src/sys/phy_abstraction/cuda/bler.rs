@@ -115,16 +115,22 @@ pub mod bler_kernel {
         num_cb: *const i32,
         sinr_eff: *const f32,
         bler_table: *const f32,
-        num_cat: i32,
-        num_tables: i32,
-        num_mcs: i32,
-        num_cbs: i32,
-        num_snr: i32,
+        encoded_num_cat: i32,
+        encoded_num_tables: i32,
+        encoded_num_mcs: i32,
+        encoded_num_cbs: i32,
+        encoded_num_snr: i32,
         snr_min: f32,
         inv_snr_delta: f32,
         cbs_min: f32,
         inv_cbs_delta: f32,
     ) {
+        // Odd launch scalars keep the same cache key for every input size.
+        let num_cat: i32 = encoded_num_cat / 2i32;
+        let num_tables: i32 = encoded_num_tables / 2i32;
+        let num_mcs: i32 = encoded_num_mcs / 2i32;
+        let num_cbs: i32 = encoded_num_cbs / 2i32;
+        let num_snr: i32 = encoded_num_snr / 2i32;
         let block_id: (i32, i32, i32) = get_tile_block_id();
         let b0: i32 = block_id.0 * BLOCK;
         let shape: Shape<{ [BLOCK] }> = shape![BLOCK];

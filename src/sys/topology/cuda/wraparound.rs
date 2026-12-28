@@ -71,8 +71,9 @@ pub mod wraparound_kernel {
         ut_xy: *const f32,
         bs_xy: *const f32,
         mirror_offsets: *const f32,
-        num_bs: i32,
+        encoded_num_bs: i32,
     ) {
+        let num_bs: i32 = encoded_num_bs / 2i32;
         let block_id: (i32, i32, i32) = get_tile_block_id();
         let b0: i32 = block_id.0 * BLOCK;
         let shape: Shape<{ [BLOCK] }> = shape![BLOCK];

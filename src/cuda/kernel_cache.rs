@@ -32,7 +32,8 @@ pub(crate) struct Variant {
     pub params: Vec<(&'static str, Vec<usize>)>,
     /// The raw-pointer and integer parameters. Their launch hint is how they
     /// divide by powers of two (up to 16), so the callers keep every pointer
-    /// 16-byte aligned and every integer a multiple of 16.
+    /// 16-byte aligned and every listed integer a multiple of 16. Pass
+    /// variable dimensions through dynamic_count and omit them here.
     pub scalars: Vec<&'static str>,
 }
 
@@ -45,7 +46,10 @@ const FILL_ROWS: usize = 16 * BLOCK;
 /// cutile specializes i32 scalars on powers of two. An odd value always
 /// selects the unspecialized variant, independent of scene dimensions.
 /// The kernel divides by two before using the original count.
-pub(crate) fn dynamic_count(value: i32) -> Result<i32> {
+pub(crate) fn dynamic_count(value: impl TryInto<i32>) -> Result<i32> {
+    let value = value
+        .try_into()
+        .map_err(|_| Error::Unsupported("CUDA count exceeds i32".into()))?;
     if !(0..=i32::MAX / 2).contains(&value) {
         return Err(Error::Unsupported(format!(
             "CUDA count {value} is out of range"
@@ -210,6 +214,7 @@ mod tests {
             assert_eq!(encoded % 2, 1);
             assert_eq!(encoded / 2, n);
         }
+        assert!(dynamic_count(usize::MAX).is_err());
         assert!(dynamic_count(-1).is_err());
         assert!(dynamic_count(i32::MAX / 2 + 1).is_err());
     }

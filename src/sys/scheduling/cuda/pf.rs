@@ -103,11 +103,15 @@ pub mod pf_kernel {
         rate_last_slot: *const f32,
         rate_achievable_curr_slot: *const f32,
         rate_achieved_past_in: *const f32,
-        num_re: i32,
-        num_ut: i32,
-        num_streams: i32,
+        encoded_num_re: i32,
+        encoded_num_ut: i32,
+        encoded_num_streams: i32,
         beta: f32,
     ) {
+        // Odd launch scalars keep the same cache key for every input size.
+        let num_re: i32 = encoded_num_re / 2i32;
+        let num_ut: i32 = encoded_num_ut / 2i32;
+        let num_streams: i32 = encoded_num_streams / 2i32;
         let block_id: (i32, i32, i32) = get_tile_block_id();
         let b0: i32 = block_id.0 * BLOCK;
         let re: i32 = block_id.1;

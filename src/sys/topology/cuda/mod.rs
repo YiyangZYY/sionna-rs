@@ -4,7 +4,7 @@ mod wraparound;
 
 use crate::cuda::BLOCK;
 use crate::cuda::borrow::context_and_stream;
-use crate::cuda::kernel_cache::Variant;
+use crate::cuda::kernel_cache::{Variant, dynamic_count};
 use crate::{Error, Result};
 use cutile::cuda_async::device_buffer::DevicePointer;
 use cutile::prelude::*;
@@ -55,7 +55,7 @@ pub unsafe fn hex_wraparound(
             ptr::<f32>(ut_xy),
             ptr::<f32>(bs_xy),
             ptr::<f32>(mirror_offsets),
-            num_bs as i32,
+            dynamic_count(num_bs)?,
         )
         .grid((blocks, 1, 1))
         .generics(vec![BLOCK.to_string()])

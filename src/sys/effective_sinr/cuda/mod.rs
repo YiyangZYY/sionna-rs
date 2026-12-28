@@ -11,7 +11,7 @@ use cutile::prelude::*;
 
 use crate::cuda::BLOCK;
 use crate::cuda::borrow::context_and_stream;
-use crate::cuda::kernel_cache::Variant;
+use crate::cuda::kernel_cache::{Variant, dynamic_count};
 use eesm::eesm_kernel;
 
 fn ptr<T>(p: u64) -> DevicePointer<T> {
@@ -66,7 +66,7 @@ pub unsafe fn eesm(
             ptr::<f32>(sinr_eff),
             ptr::<f32>(sinr),
             ptr::<f32>(beta),
-            num_re as i32,
+            dynamic_count(num_re)?,
             sinr_eff_min,
             sinr_eff_max,
         )

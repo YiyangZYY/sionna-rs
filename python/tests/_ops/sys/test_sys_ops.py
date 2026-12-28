@@ -173,6 +173,16 @@ def test_link_adaptation_cpu_cuda_parity():
 
 
 @gpu_only
+@pytest.mark.parametrize("fill", [-2**31, -1, 0, 16, 2**31 - 1])
+def test_illa_unscheduled_sentinel_survives_cache_encoding(fill):
+    tbler = torch.zeros((2, 16, 2), device="cuda")
+    nre = torch.tensor([[0, 4], [4, 0]], device="cuda", dtype=torch.int32)
+    chosen, lowest = link_adaptation.illa_select(tbler, nre, fill_mcs_value=fill)
+    assert chosen.tolist() == [[fill, 15], [15, fill]]
+    assert lowest.tolist() == [[-1, 0], [0, -1]]
+
+
+@gpu_only
 def test_phy_abstraction_cpu_cuda_parity():
     g = torch.Generator().manual_seed(5)
     tbl = torch.linspace(1.0, 0.0, 20).view(1, 1, 1, 1, 20).expand(2, 2, 29, 5, 20).contiguous()
@@ -191,9 +201,10 @@ def test_phy_abstraction_cpu_cuda_parity():
 
 
 @gpu_only
-def test_metrics_and_topology_cpu_cuda_parity():
+@pytest.mark.parametrize("num_bs", [16, 18, 19])
+def test_metrics_and_topology_cpu_cuda_parity(num_bs):
     g = torch.Generator().manual_seed(6)
-    rxp = torch.randn(37, 19, generator=g) * 10.0 - 80.0
+    rxp = torch.randn(37, num_bs, generator=g) * 10.0 - 80.0
     noise = torch.full((37,), -105.0)
     c_srv, c_sinr = metrics.geometry_sinr(rxp, noise)
     g_srv, g_sinr = metrics.geometry_sinr(rxp.cuda(), noise.cuda())
@@ -201,7 +212,7 @@ def test_metrics_and_topology_cpu_cuda_parity():
     torch.testing.assert_close(c_sinr, g_sinr.cpu(), rtol=1e-5, atol=1e-5)
 
     ut = torch.randn(23, 2, generator=g) * 300.0
-    bs = torch.randn(19, 2, generator=g) * 500.0
+    bs = torch.randn(num_bs, 2, generator=g) * 500.0
     mir = torch.randn(7, 2, generator=g) * 1000.0
     mir[0] = 0.0
     c_d, c_p = topology.hex_wraparound(ut, bs, mir)

@@ -53,10 +53,11 @@ pub mod eesm_kernel {
         sinr_eff: *mut f32,
         sinr: *const f32,
         beta: *const f32,
-        num_re: i32,
+        encoded_num_re: i32,
         sinr_eff_min: f32,
         sinr_eff_max: f32,
     ) {
+        let num_re: i32 = encoded_num_re / 2i32;
         let b: i32 = get_tile_block_id().0;
         let s1: Shape<{ [1] }> = shape![1];
         let s2: Shape<{ [1, TILE] }> = shape![1, TILE];

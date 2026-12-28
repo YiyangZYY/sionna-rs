@@ -8,7 +8,7 @@ use cutile::prelude::*;
 
 use crate::cuda::BLOCK;
 use crate::cuda::borrow::context_and_stream;
-use crate::cuda::kernel_cache::Variant;
+use crate::cuda::kernel_cache::{Variant, dynamic_count};
 use la::la_kernel;
 
 fn ptr<T>(p: u64) -> DevicePointer<T> {
@@ -76,6 +76,14 @@ pub unsafe fn olla_update(
     Ok(())
 }
 
+// The unscheduled-user sentinel may be any signed i32. Bias its high
+// half into 0..=65535 so both halves fit the nonnegative count encoding.
+fn encode_fill(value: i32) -> Result<(i32, i32)> {
+    let hi = (value >> 16) + 32768;
+    let lo = value & 0xffff;
+    Ok((dynamic_count(hi)?, dynamic_count(lo)?))
+}
+
 /// Queues the fused ILLA MCS selection kernel on `stream`.
 ///
 /// # Safety
@@ -95,6 +103,7 @@ pub unsafe fn illa_select(
     stream: u64,
 ) -> Result<()> {
     let row_blocks = check_rows(rows)?;
+    let (fill_hi, fill_lo) = encode_fill(fill_mcs_value)?;
     let (_ctx, stream) = context_and_stream(device, stream)?;
     // SAFETY: forwarded from caller; stream orders execution.
     let _ = unsafe {
@@ -103,9 +112,10 @@ pub unsafe fn illa_select(
             ptr::<i32>(out_lowest_mcs),
             ptr::<f32>(tbler_per_mcs),
             ptr::<i32>(num_allocated_re),
-            num_mcs as i32,
+            dynamic_count(num_mcs)?,
             bler_target,
-            fill_mcs_value,
+            fill_hi,
+            fill_lo,
         )
         .grid((row_blocks, 1, 1))
         .generics(gens(&[BLOCK]))
@@ -159,6 +169,15 @@ mod tests {
         assert!(check_rows(BLOCK).is_ok());
         assert!(matches!(check_rows(0), Err(Error::Invalid(_))));
         assert!(matches!(check_rows(BLOCK + 1), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn fill_values_round_trip_without_alignment_hints() {
+        for fill in [i32::MIN, -65537, -1, 0, 1, 16, 65536, i32::MAX] {
+            let (hi, lo) = encode_fill(fill).unwrap();
+            assert_eq!((hi % 2, lo % 2), (1, 1));
+            assert_eq!((hi / 2 - 32768) * 65536 + lo / 2, fill);
+        }
     }
 
     #[test]

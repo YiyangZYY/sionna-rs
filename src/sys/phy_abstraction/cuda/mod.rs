@@ -4,7 +4,7 @@ mod bler;
 
 use crate::cuda::BLOCK;
 use crate::cuda::borrow::context_and_stream;
-use crate::cuda::kernel_cache::Variant;
+use crate::cuda::kernel_cache::{Variant, dynamic_count};
 use crate::sys::phy_abstraction::{BlerGrid, BlerTableShape};
 use crate::{Error, Result};
 use bler::bler_kernel;
@@ -62,11 +62,11 @@ pub unsafe fn phy_get_bler(
             ptr::<i32>(num_cb),
             ptr::<f32>(sinr_eff),
             ptr::<f32>(bler_table),
-            table_shape.num_cat as i32,
-            table_shape.num_tables as i32,
-            table_shape.num_mcs as i32,
-            table_shape.num_cbs as i32,
-            table_shape.num_snr as i32,
+            dynamic_count(table_shape.num_cat)?,
+            dynamic_count(table_shape.num_tables)?,
+            dynamic_count(table_shape.num_mcs)?,
+            dynamic_count(table_shape.num_cbs)?,
+            dynamic_count(table_shape.num_snr)?,
             grid.snr_min as f32,
             (1.0 / grid.snr_delta) as f32,
             grid.cbs_min as f32,

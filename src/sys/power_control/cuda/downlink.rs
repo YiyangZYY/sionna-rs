@@ -219,9 +219,11 @@ pub mod downlink_kernel {
         num_re: *const f32,
         bs_max_power_dbm: *const f32,
         guar_ratio: *const f32,
-        num_ut: i32,
+        encoded_num_ut: i32,
         fairness: f32,
     ) {
+        // Odd launch scalars keep the same cache key for every input size.
+        let num_ut: i32 = encoded_num_ut / 2i32;
         let b0: i32 = get_tile_block_id().0 * BLOCK;
         let shape: Shape<{ [BLOCK] }> = shape![BLOCK];
 

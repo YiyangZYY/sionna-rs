@@ -115,8 +115,9 @@ pub mod metrics_kernel {
         out_sinr_db: *mut f32,
         rx_power_dbm: *const f32,
         noise_power_dbm: *const f32,
-        num_bs: i32,
+        encoded_num_bs: i32,
     ) {
+        let num_bs: i32 = encoded_num_bs / 2i32;
         let block_id: (i32, i32, i32) = get_tile_block_id();
         let b0: i32 = block_id.0 * BLOCK;
         let shape: Shape<{ [BLOCK] }> = shape![BLOCK];

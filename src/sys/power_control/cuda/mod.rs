@@ -9,7 +9,7 @@ use cutile::prelude::*;
 
 use crate::cuda::BLOCK;
 use crate::cuda::borrow::context_and_stream;
-use crate::cuda::kernel_cache::Variant;
+use crate::cuda::kernel_cache::{Variant, dynamic_count};
 use downlink::downlink_kernel;
 use uplink::uplink_kernel;
 
@@ -102,7 +102,7 @@ pub unsafe fn dl_fair_pc(
             ptr::<f32>(num_re),
             ptr::<f32>(bs_max_power_dbm),
             ptr::<f32>(guar_ratio),
-            num_ut as i32,
+            dynamic_count(num_ut)?,
             fairness,
         )
         .grid((row_blocks, 1, 1))

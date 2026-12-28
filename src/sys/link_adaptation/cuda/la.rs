@@ -184,10 +184,15 @@ pub mod la_kernel {
         out_lowest_mcs: *mut i32,
         tbler_per_mcs: *const f32,
         num_allocated_re: *const i32,
-        num_mcs: i32,
+        encoded_num_mcs: i32,
         bler_target: f32,
-        fill_mcs_value: i32,
+        encoded_fill_hi: i32,
+        encoded_fill_lo: i32,
     ) {
+        // Odd launch scalars keep the same cache key for every input size.
+        let num_mcs: i32 = encoded_num_mcs / 2i32;
+        let fill_hi: i32 = encoded_fill_hi / 2i32 - 32768i32;
+        let fill_mcs_value: i32 = fill_hi * 65536i32 + encoded_fill_lo / 2i32;
         let b0: i32 = get_tile_block_id().0 * BLOCK;
         let shape: Shape<{ [BLOCK] }> = shape![BLOCK];
 

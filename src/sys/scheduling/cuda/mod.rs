@@ -11,7 +11,7 @@ use cutile::prelude::*;
 
 use crate::cuda::BLOCK;
 use crate::cuda::borrow::context_and_stream;
-use crate::cuda::kernel_cache::Variant;
+use crate::cuda::kernel_cache::{Variant, dynamic_count};
 use pf::pf_kernel;
 
 fn ptr<T>(p: u64) -> DevicePointer<T> {
@@ -74,9 +74,9 @@ pub unsafe fn pf_schedule_sumimo(
             ptr::<f32>(rate_last_slot),
             ptr::<f32>(rate_achievable_curr_slot),
             ptr::<f32>(rate_achieved_past_in),
-            num_re as i32,
-            num_ut as i32,
-            num_streams as i32,
+            dynamic_count(num_re)?,
+            dynamic_count(num_ut)?,
+            dynamic_count(num_streams)?,
             beta,
         )
         .grid((row_blocks, num_re.max(1) as u32, 1))

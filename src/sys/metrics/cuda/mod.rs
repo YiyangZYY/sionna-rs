@@ -4,7 +4,7 @@ mod metrics;
 
 use crate::cuda::BLOCK;
 use crate::cuda::borrow::context_and_stream;
-use crate::cuda::kernel_cache::Variant;
+use crate::cuda::kernel_cache::{Variant, dynamic_count};
 use crate::{Error, Result};
 use cutile::cuda_async::device_buffer::DevicePointer;
 use cutile::prelude::*;
@@ -62,7 +62,7 @@ pub unsafe fn geometry_sinr(
             ptr::<f32>(out_sinr_db),
             ptr::<f32>(rx_power_dbm),
             ptr::<f32>(noise_ptr),
-            num_bs as i32,
+            dynamic_count(num_bs)?,
         )
         .grid((blocks, 1, 1))
         .generics(vec![BLOCK.to_string(), has_noise.to_string()])
