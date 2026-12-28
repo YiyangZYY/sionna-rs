@@ -17,6 +17,12 @@ python -m sionna_rs.doctor
 
 The diagnostic runs native QPSK demapping and checks its gradients. See [CUDA builds and validation](docs/validation.md) for the GPU procedure.
 
+## Experiments
+
+- [Compare multi-transmitter coverage](docs/multi-tx.md) with per-site beams, bounded transmitter batches and power changes.
+- [Inspect propagation in 3D](docs/visualization.md) with the optional Rerun viewer.
+- [Decode official Sionna LDPC transmissions](docs/ldpc-interop.md) through a PyTorch tensor boundary.
+
 ## Scope
 
 All three parts of Sionna:

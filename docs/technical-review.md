@@ -4,6 +4,23 @@
 
 Keep the next milestone focused on reliable research results. Track configuration coverage, installed-wheel tests and independent comparisons. A completed source-file port does not establish parity for every option. The [validation guide](validation.md) records the supported cases and runnable examples.
 
+## Follow-up measurements
+
+The first [multi-transmitter implementation](multi-tx.md) adds LoS beam weights, batches transmitter queries over one shared scene and reuses gains across power settings. Three-site serving indices matched Sionna RT 2.2.1 in all 24 cells of the committed example. This is a small reference case. It does not establish equality for arbitrary environments.
+
+On an RTX 3080 with PyTorch 2.15.0+cu132, the installed sm_86 wheel ran with the bundled compiler stand-in. The following measurements use four elements per site and a 128 × 128 street grid. Each pair passed the path gain comparison in `bench/rt/multi_tx.py`. The times are medians of five synchronized runs after warmup. The GPU was shared.
+
+| TX count | Batch | Incremental peak PyTorch allocation | Median time |
+|---:|---:|---:|---:|
+| 32 | 32 | 68.7 MiB | 5.68 ms |
+| 32 | 4 | 17.1 MiB | 11.14 ms |
+| 128 | 128 | 274.2 MiB | 15.63 ms |
+| 128 | 8 | 29.9 MiB | 23.97 ms |
+
+These figures cover inference for the path gain map. Computing SINR, retaining gradients and exporting scene geometry need additional memory. Keep the full batch when it fits and latency matters. Reduce the batch size when working memory limits the scene.
+
+The [3D recording](visualization.md) and [LDPC interoperability](ldpc-interop.md) examples also ran locally. The former was checked by reading the file back without a GUI. The latter compares tensor outputs using identical code parameters in the two libraries.
+
 ## Experiments to repeat
 
 | Previous experiment | What could change | How to rerun |
@@ -17,7 +34,7 @@ Keep the next milestone focused on reliable research results. Track configuratio
 | Low-level `trace_sb_chains` on CPU | All triangle hits were reported as index zero. The full CPU path solver uses a separate routine. | Check the packed BVH triangle indices against CUDA for both faces of the test reflector. |
 | Radio maps relying on a precoder, diffuse reflection or mesh bounces | Some requested effects were silently omitted. | Restrict experiments to supported models or use the reference solver. Multi-element TX maps here still omit coherent array gain. |
 
-## Proposed next experiments
+## Original experiments and remaining checks
 
 | Priority | Scope | Acceptance evidence |
 |---|---|---|
