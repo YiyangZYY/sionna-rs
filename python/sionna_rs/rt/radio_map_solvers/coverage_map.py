@@ -21,6 +21,7 @@ class CoverageMap:
     rss: Tensor
     interference: Tensor
     sinr: Tensor
+    cell_vectors: Tensor | None = None  # World-frame steps [2, 3] on a planar map.
 
     def transmitter_radio_map(self, metric: str = "rss", tx: int | str | None = None) -> Tensor:
         """Return the best RSS or SINR, including for numeric Rerun export."""

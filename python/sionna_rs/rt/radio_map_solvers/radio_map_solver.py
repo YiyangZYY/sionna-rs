@@ -204,8 +204,13 @@ class RadioMapSolver:
             if full:
                 return rmap
             metrics = summary.finish(scene.thermal_noise_power, distributed=distributed)
-            return CoverageMap(rmap.tx_names, rmap.tx_positions, rmap.cell_centers,
-                               *(value.reshape(shape) for value in metrics))
+            cell_vectors = None
+            if isinstance(rmap, PlanarRadioMap):
+                cell_vectors = rmap.to_world[:, :2].T * rmap.cell_size[:, None]
+            return CoverageMap(
+                rmap.tx_names, rmap.tx_positions, rmap.cell_centers,
+                *(value.reshape(shape) for value in metrics), cell_vectors=cell_vectors,
+            )
 
     def _solve_batch(
         self, scene, rmap, tx_list, pg_flat: Tensor, *,

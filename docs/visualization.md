@@ -1,5 +1,34 @@
 # Inspect a multi-transmitter scene
 
+## Plot on Matplotlib axes
+
+Install the `plot` extra or `matplotlib>=3.8`. The following example uses two axes, adds a route in world coordinates and saves a figure without opening a window.
+
+```python
+import matplotlib.pyplot as plt
+import sionna_rs.rt as rt
+
+scene = rt.load_scene(rt.scenes.simple_street_canyon)
+scene.tx_array = rt.PlanarArray(1, 1)
+scene.set_transmitters([[-40., 0., 12.], [40., 0., 8.]], names=["west", "east"])
+grid = rt.RadioMapSolver()(
+    scene, center=[0., 0., 1.5], size=[140., 96.], cell_size=[1., 1.], max_depth=0,
+)
+fig, (left, right) = plt.subplots(1, 2, figsize=(12, 4), layout="constrained")
+scene.preview(ax=left, radio_map=grid, metric="association", show_labels=True)
+scene.preview(ax=right, radio_map=grid, metric="rss", cmap="viridis", vmin=-55, vmax=-15)
+left.set_title("Serving transmitter")
+right.set_title("Strongest received power")
+right.plot([-65, 65], [4, 4], "--", color="white", linewidth=1.5)
+fig.savefig("street.png", dpi=160)
+```
+
+`scene.preview()` creates and returns a Matplotlib Axes. Supply `ax` to draw on that axis and get it back. The caller owns `show()`, `savefig()` and `close()`. The default view projects world coordinates onto XY in metres. Set `projection="3d"` or pass a 3D axis to draw the scene in XYZ. Use `paths=paths` for propagation lines. Set `show_geometry=False`, `show_devices=False` or `colorbar=False` to hide those layers. To share a colorbar across panels, pass the same limits, hide individual colorbars and use the underlying Matplotlib map artist with `fig.colorbar`.
+
+The default map metric is RSS in dBm. Choose `metric="sinr"` for dB or `metric="association"` for serving-site colors. Full maps also support `metric="path_gain"` in dB and `tx="west"` or a row index for numeric metrics. Zero and nonfinite values are masked. Planar cells follow the actual rotation and size. Full mesh maps use projected triangles. Streaming mesh maps and all 3D map views use cell centers. Each preview copies the selected data to CPU. Recompute paths after moving devices or changing geometry.
+
+## Inspect a recording with Rerun
+
 `save_rrd` writes a static snapshot in metres. Run the simulation on a headless host and open the resulting file with the [Rerun viewer](https://github.com/rerun-io/rerun) on a workstation. The optional SDK handles recording, mesh display, camera controls, visibility and object inspection. The simulation package can run without it.
 
 Install a wheel from this checkout using the [build instructions](../README.md). Install its `viz` extra or add the matching SDK to the same environment.

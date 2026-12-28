@@ -618,6 +618,25 @@ class Scene:
             return torch.zeros(batch_shape, dtype=torch.bool, device=self._device)
         return _bvh_ops.trace_occluded(bvh, o, d, t_min=t_min, t_max=t_max)
 
+    def preview(
+        self, ax=None, *, projection=None, radio_map=None, paths=None,
+        metric="rss", tx=None, cmap="viridis", vmin=None, vmax=None,
+        colorbar=True, show_devices=True, show_labels=False, show_geometry=True,
+    ):
+        """Draw in world metres on a Matplotlib Axes and return it, without calling show.
+
+        Use an existing 2D or 3D axis or set projection="3d" for a new 3D view.
+        For a radio map select rss [dBm], sinr [dB], path_gain [dB] or
+        association. Select an individual TX by name or index on full maps.
+        """
+        from .visualization.preview import draw_scene
+
+        return draw_scene(
+            self, ax, projection=projection, radio_map=radio_map, paths=paths,
+            metric=metric, tx=tx, cmap=cmap, vmin=vmin, vmax=vmax, colorbar=colorbar,
+            show_devices=show_devices, show_labels=show_labels, show_geometry=show_geometry,
+        )
+
     def __repr__(self) -> str:
         return (
             f"Scene(objects={len(self._scene_objects)}, "
