@@ -11,25 +11,81 @@ import sionna_rs.rt as rt
 scene = rt.load_scene(rt.scenes.simple_street_canyon)
 scene.frequency = 3.5e9
 scene.tx_array = rt.PlanarArray(num_rows=1, num_cols=2, pattern="iso", polarization="V")
-scene.add(rt.Transmitter("west", position=[-53., 0., 12.], power_dbm=30.))
-scene.add(rt.Transmitter("east", position=[53., 0., 12.], power_dbm=30.))
+scene.set_transmitters([[-53., 0., 12.], [53., 0., 12.]],
+                       names=["west", "east"], powers_dbm=30.)
 weights = torch.tensor([[1., 1.], [1., 1j]]) / 2**0.5
-coverage = rt.RadioMapSolver()(
-    scene, center=[0., 0., 1.5], size=[160., 100.], cell_size=[1., 1.],
-    max_depth=0, precoding_vec=weights, tx_batch_size=1,
-)
+solver = rt.RadioMapSolver()
+grid = dict(center=[0., 0., 1.5], size=[160., 100.], cell_size=[1., 1.])
+coverage = solver(scene, **grid, max_depth=0, precoding_vec=weights, tx_batch_size=1)
 assert coverage.tx_names == ("west", "east")
 east_sinr = coverage.transmitter_radio_map("sinr", "east")
 reduced = coverage.with_tx_powers_dbm({"east": 20.})
 print("Changed cells", int((coverage.cell_ind != reduced.cell_ind).sum()))
 ```
 
-- Rows follow scene insertion order. `tx_batch_size` bounds temporary transmitter batches. A final short batch is allowed. The output still contains all transmitters, and gradients can retain intermediate tensors. The default uses one batch.
-- Arrays share the scene's layout. For LoS, use weights of shape `[antennas]` or `[transmitters, antennas]`, ordered by polarization then element. Element contributions combine coherently within each site. Weight norms affect transmitted power. Use unit norms to compare beams at fixed power. Without explicit weights a multi-element transmitter uses only its element pattern and emits a warning.
+## Change the network on the same scene
+
+Continue with the scene above. Move one site permanently, then try another array and mute the other site for just one solve.
+
+```python
+bvh = scene.bvh
+scene.update_transmitters("east", positions=[48., 0., 10.])
+panel = rt.PlanarArray(1, 4)
+beams = {"west": weights[0], "east": torch.full((4,), 0.5)}
+with scene.temporary_transmitters(["east", "west"], arrays=[panel, None],
+                                  powers_dbm=[30., -torch.inf]):
+    trial = solver(scene, **grid, max_depth=0, precoding_vec=beams,
+                   output="coverage", tx_batch_size=16, cell_batch_size=4096)
+assert scene.bvh is bvh
+assert scene.get("west").power_dbm == 30.
+print("Cells served by east", int((trial.cell_ind == trial.tx_names.index("east")).sum()))
+```
+
+- `set_transmitters(positions, ...)` replaces the entire registry in row order. Supply positions in metres with shape `[T, 3]`. Names default to `tx0`, `tx1`, etc. Matching names keep their objects. Omitted fields reset to defaults.
+- `update_transmitters(names, ...)` changes only the supplied fields, in the order of the names. Omit names to update all sites. Use one scalar power in dBm or one per site. Positions, orientations (radians) and velocities (m/s) accept a shared three-vector or one row per site.
+- `temporary_transmitters` restores membership, order and original configuration references on exit, including exceptions. Use `replace=True` with positions for a temporary deployment. Assign through the API. In-place edits to saved tensors and array objects persist.
+- A site's `array` overrides `scene.tx_array` for radio maps. Reuse the same array object across like sites to batch them together. Use `arrays=[None]` to clear one override. Path and RCS solvers still require a common scene array.
+
+## Choose the output
+
+| Option | Result | When to use it |
+| --- | --- | --- |
+| `output="full"` (default) | Per-TX path gains in scene order, with gradients | Optimize beams, inspect individual sites or sweep powers |
+| `output="coverage"` | `CoverageMap` with serving `cell_ind`, `rss` and `interference` in watts, linear `sinr` | Run inference without storing all TX layers or an autograd graph |
+
+`tx_batch_size` bounds concurrent sites. The default is all sites in each array group for full maps and 16 for coverage. Streaming holds a gain layer per active site and a few cell-sized accumulators. `cell_batch_size` bounds the number of LoS cell queries per site at once. Reflections still need the whole grid and the sampled rays for the current batch. Full maps retain all layers and gradients can retain intermediates.
+
+### Beams, interference and limits
+
+- For matching port counts, use weights of shape `[antennas]` or `[transmitters, antennas]`, ordered by polarization then element. For different counts, map every TX name to its own vector. Element contributions combine coherently within each site. Weight norms affect transmitted power. Use unit norms to compare beams at fixed power. Without explicit weights a multi-element transmitter uses only its element pattern and emits a warning.
 - Each transmitter is an independent co-channel source. SINR includes every other transmitter and thermal noise, including interference from other batches. The solver does not model phase synchronization across sites or joint transmission.
-- `cell_ind` chooses the highest RSS. `tx_association("path_gain")` ignores transmit powers. Both use -1 for uncovered cells and the first row for ties. To handle sites with no eligible samples, call `sample_positions(10, metric="rss", return_valid_counts=True)`. Empty rows contain NaN positions and -1 indices. The default two-result API raises for those sites.
-- Maps retain solve-time transmitter positions, powers and thermal noise. `with_tx_powers_dbm` returns a new view with shared path gains. Set a site's power to `-torch.inf` to mute it. Recompute after changing beams, placement, frequency or geometry.
-- Planar reflections use the existing specular models. Explicit `refraction=False` selects the fused scalar reflectivity approximation at 45 degrees. With the default flags, the angle-dependent reflection path warns that it omits refracted power. Refraction alone, diffuse maps and precoding with bounces are unsupported.
+- `cell_ind` chooses the highest RSS. `tx_association("path_gain")` ignores transmit powers. Both use -1 for uncovered cells and the first row for ties. To handle sites with no eligible samples on a full map, call `sample_positions(10, metric="rss", return_valid_counts=True)`. Empty rows contain NaN positions and -1 indices. The default two-result API raises for those sites.
+- Full maps retain solve-time transmitter positions, powers and thermal noise. `with_tx_powers_dbm` returns a new view with shared path gains. Set a site's power to `-torch.inf` to mute it. Recompute after changing beams, placement, frequency or geometry.
+- For specular beams, use a planar grid, single-polarized arrays, `max_depth=1` or greater and `refraction=False`. The fused tracer approximates scalar reflectivity at 45 degrees. Each bounce uses the beam gain at ray departure. The reflected component supports gradients for beam weights and TX orientation. Gradients through placement, materials and map geometry are unavailable for reflections. Set `los=False` to isolate reflections. The default angle-dependent path without weights warns that it omits refracted power. Mesh maps support LoS only. Diffuse maps are unavailable.
+
+## Split sites across processes
+
+Initialize the default PyTorch process group and pass `output="coverage", distributed=True` on every rank. For CUDA, set the current device from `LOCAL_RANK` before creating the scene. Use identical ordered transmitters, beams, geometry, grids, propagation settings and noise on each rank. The solver assigns row `i` to rank `i % world_size`. Three grid-sized reductions combine maximum RSS, lowest winning row and total interference. All ranks receive the same result. Keeping the winner separate preserves weak interferers. Each rank holds a copy of the scene.
+
+```sh
+python bench/rt/network.py --device cuda
+torchrun --standalone --nproc-per-node=2 bench/rt/network.py --distributed --side 64
+```
+
+The first command compares 1,024 four-element sites over 128 × 128 cells on one GPU. The second uses two CPU processes with Gloo. Add `--device cuda` to the second command for two GPUs with NCCL. The benchmark runs a full reference on each device, then checks every serving row, RSS, interference and SINR. It measures warm runs including the reductions. GPU peak bytes are incremental PyTorch allocations above the loaded scene. The benchmark excludes driver memory and scene construction. Site placement is synthetic and intended to stress the solver.
+
+## Choosing a batch size
+
+One RTX 3080 run used PyTorch 2.15.0+cu132, seed 42, 1,024 four-element sites at 3.5 GHz, 128 × 128 cells and LoS only. Each tile had 4,096 cells. The table gives incremental peak MiB and median milliseconds over five warm solves per mode. Both modes include computing serving metrics. Run `python bench/rt/network.py --device cuda --batch-size 128 --repeats 5` and vary the batch size to reproduce the sweep.
+
+| Sites per batch | Full MiB | Coverage MiB | Full ms | Coverage ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 | 352.4 | 16.4 | 321.0 | 335.0 |
+| 64 | 352.4 | 41.8 | 110.8 | 87.2 |
+| 128 | 352.4 | 75.0 | 61.7 | 55.9 |
+| 256 | 352.4 | 149.5 | 57.3 | 50.1 |
+
+All serving indices matched, including uncovered cells. RSS, interference and SINR matched within `rtol=2e-5, atol=1e-14`. Smaller batches saved memory and incurred more launches. For this grid, 128 sites per batch used about half the memory of 256 with similar latency. Timings vary across runs. The two-process check used CPU Gloo. Multi-GPU NCCL remains unverified.
 
 ## Reproduce the checks
 

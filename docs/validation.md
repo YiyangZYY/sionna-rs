@@ -61,7 +61,7 @@ The first save precedes the first batch. A save occurs every `every` batches wit
 | PathSolver and RCSSolver | Synthetic arrays only. Antennas are ordered by polarization then physical element. Per-element tracing raises `NotImplementedError`. |
 | PathSolver | Edge diffraction is unavailable. The solver traces at most 4096 paths per receiver/transmitter pair. Moving surface interactions contribute to Doppler. |
 | CIR, CFR and taps | Solver-generated paths reference delay and phase to each link's first arrival by default. Use `normalize_delays=False` for absolute propagation phase. Power normalization averages across antenna pairs within a link. |
-| RadioMapSolver | Mesh maps support LoS only. Set `max_depth=0`. Planar maps also support specular reflection. Refracted and diffuse power are unavailable. [Per-site precoding](multi-tx.md) is available on LoS maps. Multiple transmit elements without weights use the element pattern alone and issue a warning. |
+| RadioMapSolver | Mesh maps support LoS only. Set `max_depth=0`. Planar maps also support specular reflection. Refracted and diffuse power are unavailable. [Per-site precoding](multi-tx.md) supports LoS and planar single-polarized specular beams with `refraction=False` (45° scalar reflectivity). Streaming coverage and distributed TX sharding are inference-only. Multiple transmit elements without weights use the element pattern alone and issue a warning. |
 | Sampling | PathSolver and RadioMapSolver use deterministic sampling. Varying their reserved `seed` argument does not create independent trials. |
 
 ## System simulation
