@@ -61,7 +61,8 @@ The first save precedes the first batch. A save occurs every `every` batches wit
 | PathSolver and RCSSolver | Synthetic arrays only. Antennas are ordered by polarization then physical element. Per-element tracing raises `NotImplementedError`. |
 | PathSolver | Edge diffraction is unavailable. The solver traces at most 4096 paths per receiver/transmitter pair. Moving surface interactions contribute to Doppler. |
 | CIR, CFR and taps | Solver-generated paths reference delay and phase to each link's first arrival by default. Use `normalize_delays=False` for absolute propagation phase. Power normalization averages across antenna pairs within a link. |
-| RadioMapSolver | Mesh maps support LoS only. Set `max_depth=0`. Planar maps also support specular reflection. Refracted and diffuse power are unavailable. [Per-site precoding](multi-tx.md) supports LoS and planar single-polarized specular beams with `refraction=False` (45° scalar reflectivity). Streaming coverage and distributed TX sharding are inference-only. Multiple transmit elements without weights use the element pattern alone and issue a warning. |
+| RadioMapSolver | Mesh maps support LoS only. Set `max_depth=0`. Planar maps also support specular reflection. Refracted and diffuse power are unavailable. [Per-site precoding](multi-tx.md#choose-a-reflection-model) supports LoS and planar specular beams with `refraction=False`. Choose scalar (single polarization, 45°) or Jones (single or dual polarization, actual incidence). Reflected path geometry and cell assignments are discrete. Streaming coverage and distributed TX sharding are inference-only. Multiple transmit elements without weights use the element pattern alone and issue a warning. |
+| [Mobile networks](mobile-network.md) | Scene queries evaluate LoS. Full planar maps supply cell-level samples with any solved reflections. SYS uses discrete handovers, fixed co-channel interference from all other transmitting sites, equal airtime and demand-capped Shannon rates. |
 | Sampling | PathSolver and RadioMapSolver use deterministic sampling. Varying their reserved `seed` argument does not create independent trials. |
 
 ## System simulation
@@ -95,6 +96,8 @@ CUTILE_TILEIRAS_PATH="$(python -c 'from sionna_rs._kernel_cache import KERNELS; 
 ```
 
 Check that the CUDA cases actually ran. The comparison covers two transmitters, three ray counts (1025, 2048 and 1032) and one to three bounces. Repeat on each target architecture before claiming support.
+
+On an RTX 3080 with PyTorch 2.15.0+cu132, the four preview, polarized reflection, trajectory and mobility test files passed with the bundled stand-in. Broader SYS tests encountered cache misses for EESM, link adaptation, BLER, downlink power control and scheduling. Use a real CUDA toolkit for those blocks and leave `CUTILE_TILEIRAS_PATH` unset for automatic detection. The SYS suite passed with CUDA 13.3. A CPU HARQ assertion also failed once during the combined run and passed on retest. Its cause is unconfirmed.
 
 ## Timing a PUSCH slot
 

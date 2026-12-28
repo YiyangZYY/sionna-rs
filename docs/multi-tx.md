@@ -61,7 +61,34 @@ print("Cells served by east", int((trial.cell_ind == trial.tx_names.index("east"
 - Each transmitter is an independent co-channel source. SINR includes every other transmitter and thermal noise, including interference from other batches. The solver does not model phase synchronization across sites or joint transmission.
 - `cell_ind` chooses the highest RSS. `tx_association("path_gain")` ignores transmit powers. Both use -1 for uncovered cells and the first row for ties. To handle sites with no eligible samples on a full map, call `sample_positions(10, metric="rss", return_valid_counts=True)`. Empty rows contain NaN positions and -1 indices. The default two-result API raises for those sites.
 - Full maps retain solve-time transmitter positions, powers and thermal noise. `with_tx_powers_dbm` returns a new view with shared path gains. Set a site's power to `-torch.inf` to mute it. Recompute after changing beams, placement, frequency or geometry.
-- For specular beams, use a planar grid, single-polarized arrays, `max_depth=1` or greater and `refraction=False`. The fused tracer approximates scalar reflectivity at 45 degrees. Each bounce uses the beam gain at ray departure. The reflected component supports gradients for beam weights and TX orientation. Gradients through placement, materials and map geometry are unavailable for reflections. Set `los=False` to isolate reflections. The default angle-dependent path without weights warns that it omits refracted power. Mesh maps support LoS only. Diffuse maps are unavailable.
+
+## Choose a reflection model
+
+For planar specular beams set `max_depth=1` or greater and `refraction=False`. Use `los=False` to isolate the reflected component. Mesh maps support direct paths only. Refracted and diffuse power remain unavailable.
+
+| `reflection_model` | Reflected beam model | Gradients on reflected power |
+| --- | --- | --- |
+| `"scalar"` (default) | Single-polarized explicit beams. The fused tracer applies scalar reflectivity evaluated at 45 degrees. | Beam weights and TX orientation |
+| `"jones"` | Single or dual polarization. Carry the complex electric field through each bounce and evaluate the material at the actual incidence angle. | Beam weights, TX orientation and differentiable material parameters |
+
+Both choices hold ray intersections and cell assignments fixed for differentiation. In Jones mode each ray starts with the coherently weighted element fields in the world polarization basis. After applying the Jones matrix at every hit, rays crossing the grid contribute power to their cells. Independent rays add in power. Without weights the solver averages the powers of the independent element polarizations. For compatibility, the unweighted default with `refraction=True` uses angle-dependent polarization-averaged reflection and warns that it omits refracted power.
+
+```python
+import torch
+import sionna_rs.rt as rt
+
+slab = rt.load_scene(rt.scenes.simple_reflector)
+slab.tx_array = rt.PlanarArray(1, 2, polarization="VH")
+slab.set_transmitters([[-.4, 0., .3]], powers_dbm=30.)
+reflected = rt.RadioMapSolver()(
+    slab, center=[.4, 0., .3], size=[.4, .4], cell_size=[.2, .2],
+    max_depth=1, los=False, refraction=False, samples_per_tx=32_768,
+    reflection_model="jones", precoding_vec=torch.tensor([1., 1j, -1j, 1.]) / 2,
+)
+assert reflected.path_gain.max() > 0
+```
+
+The [Sionna RT 2.2.1 fixture](../tools/fixtures/rt/polarized_specular.py) checks oblique incidence on a lossy dielectric for vertical, horizontal and complex dual-polarized beams. `pytest python/tests/rt/test_polarized_specular.py` also checks a two-bounce path and gradients. The [mobile network example](mobile-network.md) reuses a full Jones map along two tracks.
 
 ## Split sites across processes
 
@@ -85,7 +112,7 @@ One RTX 3080 run used PyTorch 2.15.0+cu132, seed 42, 1,024 four-element sites at
 | 128 | 352.4 | 75.0 | 61.7 | 55.9 |
 | 256 | 352.4 | 149.5 | 57.3 | 50.1 |
 
-All serving indices matched, including uncovered cells. RSS, interference and SINR matched within `rtol=2e-5, atol=1e-14`. Smaller batches saved memory and incurred more launches. For this grid, 128 sites per batch used about half the memory of 256 with similar latency. Timings vary across runs. The two-process check used CPU Gloo. Multi-GPU NCCL remains unverified.
+All serving indices matched, including uncovered cells. RSS, interference and SINR matched within `rtol=2e-5, atol=1e-14`. Smaller batches saved memory and incurred more launches. For this grid, 128 sites per batch used about half the memory of 256 with similar latency. Timings vary across runs. The two-process check used CPU Gloo. Multi-GPU NCCL remains unverified. See the [validation plan for 10,000 sites and multiple GPUs](network-scaling.md).
 
 ## Reproduce the checks
 

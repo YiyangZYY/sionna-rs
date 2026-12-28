@@ -21,7 +21,8 @@ The diagnostic runs native QPSK demapping and checks its gradients. See [CUDA bu
 
 - [Resume a Monte Carlo sweep](docs/validation.md#resume-a-monte-carlo-sweep) with saved batch counts and PyTorch random states.
 - [Compare multi-transmitter coverage](docs/multi-tx.md) by changing sites on one scene, mixing arrays and streaming serving power and interference across TX batches.
-- [Inspect propagation in 3D](docs/visualization.md) with the optional Rerun viewer.
+- [Plot scenes on Matplotlib axes](docs/visualization.md) or inspect propagation in 3D with the optional Rerun viewer.
+- [Simulate moving users](docs/mobile-network.md) with per-step transmit powers, delayed handovers and traffic-dependent cell load.
 - [Decode official Sionna LDPC transmissions](docs/ldpc-interop.md) through a PyTorch tensor boundary.
 
 ## Scope
