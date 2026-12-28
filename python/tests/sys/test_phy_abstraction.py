@@ -185,23 +185,24 @@ class TestPHYAbstraction:
         torch.testing.assert_close(out_a[4], ref_bler)
 
     @pytest.mark.parametrize("device", DEVICES)
-    def test_num_decoded_bits_matches_tb_size(self, device, monkeypatch):
+    def test_num_decoded_bits_matches_tb_size(self, device):
         rs = PHYAbstraction(dtype=torch.float64, device=device)
         mcs_decoder = MCSDecoderNR(device=device)
 
-        mcs_index = torch.tensor([3, 27], dtype=torch.int32, device=device)
+        # The real table gives zero BLER at high SINR for both of these rows.
+        # A gradient-enabled SINR selects the PyTorch reference lookup.
+        mcs_index = torch.tensor([3, 26], dtype=torch.int32, device=device)
         num_re = torch.tensor([[256, 50000]], dtype=torch.int32, device=device)
-        sinr_eff = torch.full((1, 2), 1e6, dtype=torch.float64, device=device)
+        sinr_eff = torch.full((1, 2), 1e6, dtype=torch.float64, device=device, requires_grad=True)
 
-        monkeypatch.setattr(rs, "get_bler", lambda *args, **kwargs: torch.zeros_like(sinr_eff))
-
-        num_decoded_bits, harq, *_ = rs(
+        num_decoded_bits, harq, _, tbler, bler = rs(
             mcs_index.unsqueeze(0),
             sinr_eff=sinr_eff,
             num_allocated_re=num_re,
             mcs_table_index=1,
             mcs_category=0,
         )
+        assert (bler == 0).all() and (tbler == 0).all()
         assert (harq == 1).all()
 
         mod_order, coderate = mcs_decoder(
