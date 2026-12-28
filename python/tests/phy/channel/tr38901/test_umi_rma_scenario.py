@@ -91,11 +91,14 @@ def test_umi_with_wraparound_matches_sionna(f, device):
     check(scenario, f, "umi_wrap")
     for name in ("los_aoa", "los_aod", "los_zoa", "los_zod"):
         assert rel(getattr(scenario, name), f[f"umi_wrap_{name}"]) < 1e-13, name
-    # The links that were not moved keep their plain distances.
+    # Compare unchanged links bit for bit on the same backend. The fixture
+    # may use a different floating-point reduction or square root.
     same = (virtual - scenario.bs_loc.unsqueeze(2)).abs().sum(-1) == 0
-    plain = torch.from_numpy(f["umi_distance_3d"]).to(device)
+    plain = umi(f, device=device).distance_3d
+    torch.testing.assert_close(plain, torch.from_numpy(f["umi_distance_3d"]).to(device),
+                               rtol=1e-13, atol=0.)
     assert torch.equal(scenario.distance_3d[same], plain[same])
-    assert not torch.equal(scenario.distance_3d, plain)
+    assert not torch.allclose(scenario.distance_3d[~same], plain[~same], rtol=1e-13, atol=0.)
 
 
 def test_umi_total_pathloss_matches_sionna(f):
