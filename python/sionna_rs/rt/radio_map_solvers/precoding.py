@@ -64,18 +64,22 @@ def named_weights(scene, precoding_vec, transmitters, array) -> Tensor:
     return weights
 
 
-def precoded_gain(tx_array, tx_list, dirs: Tensor, weights: Tensor) -> Tensor:
-    """Power gain per TX and cell for world-frame unit directions [T, C, 3]."""
-    # Rotate the propagation directions into each transmitter's local basis.
-    angles = torch.stack([tx.orientation.to(dirs) for tx in tx_list])
-    local = torch.bmm(dirs, rotation_matrix(angles))
-    positions = tx_array.normalized_positions.to(dirs)
-    patterns = tx_array.antenna_pattern.patterns
-    ports = weights.reshape(len(tx_list), len(patterns), tx_array.array_size)
+def array_weights(tx_array, local: Tensor, weights: Tensor) -> Tensor:
+    """Complex weight per polarization and local departure [T, rays, patterns]."""
+    positions = tx_array.normalized_positions.to(local)
+    ports = weights.reshape(len(local), -1, tx_array.array_size)
     # Array response exp(+j 2 pi d.k). Sionna uses h^T p without conjugation.
     phase = 2.0 * PI * (local @ positions.T)
     steering = torch.complex(phase.cos(), phase.sin())
-    fields = torch.bmm(steering, ports.transpose(1, 2))  # [T, C, num_patterns]
+    return torch.bmm(steering, ports.transpose(1, 2))
+
+
+def precoded_gain(tx_array, tx_list, dirs: Tensor, weights: Tensor) -> Tensor:
+    """Power gain per TX and cell for world-frame unit directions [T, C, 3]."""
+    angles = torch.stack([tx.orientation.to(dirs) for tx in tx_list])
+    local = torch.bmm(dirs, rotation_matrix(angles))
+    patterns = tx_array.antenna_pattern.patterns
+    fields = array_weights(tx_array, local, weights)
     if isinstance(tx_array.antenna_pattern, IsoPattern) and len(patterns) == 1:
         return fields[..., 0].abs().square()
 

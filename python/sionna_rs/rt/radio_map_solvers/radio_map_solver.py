@@ -119,6 +119,7 @@ class RadioMapSolver:
         cell_batch_size: int | None = None,
         output: Literal["full", "coverage"] = "full",
         distributed: bool = False,
+        reflection_model: Literal["scalar", "jones"] = "scalar",
     ) -> PlanarRadioMap | MeshRadioMap | CoverageMap:
         """Compute a planar or mesh radio map for all transmitters in `scene`.
 
@@ -139,19 +140,28 @@ class RadioMapSolver:
         real/imaginary pair of tensors, or a mapping from TX names to vectors
         with site-specific port counts. Ports are polarization-major. No
         normalization or conjugation is applied. With no weights, only the
-        element pattern contributes. Reflected beams require single-polarized
-        arrays, a planar grid and `refraction=False`.
+        element pattern contributes. Reflected beams require a planar grid
+        and `refraction=False`. The default scalar beam model uses a single
+        polarization and fixed 45-degree reflectivity. Set
+        `reflection_model="jones"` to propagate single- or dual-polarized
+        fields through each surface at the actual angle of incidence.
+        Jones reflection gradients cover beams, TX orientation and material
+        parameters for fixed ray intersections and cell assignments.
         """
         for name, size_arg in (("tx_batch_size", tx_batch_size), ("cell_batch_size", cell_batch_size)):
             if size_arg is not None and (type(size_arg) is not int or size_arg <= 0):
                 raise ValueError(f"{name} must be a positive integer")
         if output not in ("full", "coverage"):
             raise ValueError("output must be 'full' or 'coverage'")
+        if reflection_model not in ("scalar", "jones"):
+            raise ValueError("reflection_model must be 'scalar' or 'jones'")
         if not isinstance(distributed, bool) or (distributed and output != "coverage"):
             raise ValueError("distributed=True requires output='coverage'")
         if diffuse_reflection:
             raise NotImplementedError("RadioMapSolver does not support diffuse_reflection")
         reflections = max_depth > 0 and specular_reflection and samples_per_tx > 0
+        if reflection_model == "jones" and max_depth > 0 and refraction:
+            raise NotImplementedError("Jones reflections require refraction=False")
         if precoding_vec is not None and ((max_depth > 0 and refraction) or (not los and not reflections)):
             raise NotImplementedError("precoding_vec requires LoS or specular paths with refraction=False")
         if measurement_surface is not None and max_depth > 0 and (specular_reflection or refraction):
@@ -161,10 +171,13 @@ class RadioMapSolver:
         arrays = [tx.array if tx.array is not None else scene.tx_array for tx in scene.transmitters.values()]
         if any(array is None for array in arrays):
             raise ValueError("Set scene.tx_array or supply an array for every transmitter")
-        if precoding_vec is not None and reflections and any(
+        if reflection_model == "scalar" and precoding_vec is not None and reflections and any(
             len(array.antenna_pattern.patterns) != 1 for array in arrays
         ):
-            raise NotImplementedError("Reflected precoding_vec requires single-polarized TX arrays")
+            raise NotImplementedError(
+                "Scalar reflected precoding_vec requires single-polarized TX arrays. "
+                "For dual polarization, use reflection_model='jones'."
+            )
         if refraction and max_depth > 0 and samples_per_tx > 0 and scene.objects:
             if not specular_reflection:
                 raise NotImplementedError("RadioMapSolver cannot accumulate refracted paths")
@@ -195,6 +208,7 @@ class RadioMapSolver:
                     scene, rmap, txs, gain, tx_array=array, weights=beams,
                     cell_batch_size=cell_batch_size, los=los, samples_per_tx=samples_per_tx,
                     max_depth=max_depth, specular_reflection=specular_reflection, refraction=refraction,
+                    reflection_model=reflection_model,
                 )
                 if full:
                     layers.index_copy_(0, indices, gain)
@@ -216,7 +230,7 @@ class RadioMapSolver:
         self, scene, rmap, tx_list, pg_flat: Tensor, *,
         tx_array, weights: Tensor | None, cell_batch_size: int | None,
         los: bool, samples_per_tx: int, max_depth: int,
-        specular_reflection: bool, refraction: bool,
+        specular_reflection: bool, refraction: bool, reflection_model: str,
     ) -> None:
         if los:
             centers = rmap.cell_centers.reshape(-1, 3)
@@ -243,6 +257,6 @@ class RadioMapSolver:
                 weights=weights,
                 samples_per_tx=samples_per_tx,
                 max_depth=max_depth,
-                specular_reflection=specular_reflection,
                 refraction=refraction,
+                reflection_model=reflection_model,
             )
