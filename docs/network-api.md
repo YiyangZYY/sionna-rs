@@ -142,7 +142,7 @@ reuses the original seed for each changed sector.
 
 Sampled propagation uses the full grid for each batch of changed sectors.
 Use `tx_batch_size` to limit the number of simultaneous layers. Direct
-visibility keeps its tiled fast path.
+visibility keeps its tiled fast path. See the [mixed propagation benchmark](network-scaling.md#selective-updates-with-mixed-propagation) for CPU and CUDA timings.
 
 The snapshot retains the prepared geometry index, grid, material parameters
 and antenna settings. Prepare a new sweep to incorporate live scene edits.

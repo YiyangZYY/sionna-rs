@@ -2,11 +2,11 @@
 
 ## Unreleased
 
-- Retrace only the edited sectors when changing positions, bearings, downtilts or beams on direct maps. Use [time blocks](docs/mobile-network.md#process-a-long-route-in-time-blocks) to bound handover history storage.
-- Trace [thin-slab transmission](docs/transmission.md) through one or more sheets on planar radio maps with `transmission=True` and `specular_reflection=False`.
+- Retrace only the edited sectors when changing positions, bearings, downtilts or beams on planar maps. Use [time blocks](docs/mobile-network.md#process-a-long-route-in-time-blocks) to bound handover history storage.
+- Combine [thin-slab transmission, specular and diffuse reflection](docs/transmission.md) on planar maps with the Jones model. The `seed` argument controls sampled diffuse directions.
 - Add [Network](docs/network-api.md) for site and sector configuration, CSV import, coverage memory estimates, selective power sweeps and tiled handover simulation. Check configuration with `scene.validate()`.
 - Add [sparse path queries](docs/sparse-paths.md) with per-transmitter arrays and [map comparisons](docs/visualization.md) on Matplotlib axes.
-- **Numerical change** · Radio maps and direct trajectories now use normalized equal in-phase weights by default, following Sionna RT 2.2.1. To reproduce the previous multi-port element pattern, pass `precoding_vec="element"`. For multi-port specular maps use `refraction=False` and select `reflection_model="jones"` for dual polarization.
+- **Numerical change** · Radio maps and direct trajectories now use normalized equal in-phase weights by default, following Sionna RT 2.2.1. To reproduce the previous multi-port element pattern, pass `precoding_vec="element"`. For multi-port specular maps without transmission use `refraction=False` and select `reflection_model="jones"` for dual polarization.
 
 ## 0.2.0-rc.1 · Multi-transmitter and dynamic wireless networks
 

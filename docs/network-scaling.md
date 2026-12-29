@@ -68,6 +68,35 @@ compares the first 32 users against dense RSS from all 10,000 transmitters.
 The [smaller regression tests](../python/tests/rt/test_network_api.py) cover
 completed handovers, outages, rates and global load.
 
+## Selective updates with mixed propagation
+
+The [mixed coverage benchmark](../bench/rt/mixed_coverage.py) moves one
+of eight transmitters and changes its bearing. It traces direct paths,
+specular reflection, thin-slab transmission and diffuse scattering on a
+48 × 20 grid. The synthetic street uses the same dielectric on every object,
+dual-polarized two-element panels, 4,096 launch samples per TX, two
+interactions, two TXs per batch and seed 42. These settings test solver
+consistency. Check sampling convergence for physical studies.
+
+```bash
+python bench/rt/mixed_coverage.py --device cpu
+python bench/rt/mixed_coverage.py --device cuda
+```
+
+| Device | Prepare once | Full solve | Retrace one site |
+| --- | ---: | ---: | ---: |
+| CPU, four threads | 1,422 ms | 1,460 ms | 177 ms |
+| Shared RTX 3080 | 6,392 ms | 6,618 ms | 818 ms |
+
+Times use PyTorch 2.15.0 and the median of three warm updates after
+preparation. Both devices checked serving rows, positions, RSS,
+interference and SINR against their own full solves for all 960 cells.
+Selective updates took about one eighth of the full solve time.
+The CPU was faster in this small workload. The Jones implementation
+processes transmitters individually and uses many small tensor operations
+and host decisions. Measure the intended scene before selecting a device.
+The 10,000-site direct-path measurements above do not cover this model.
+
 ## Memory over longer tracks
 
 The [time block benchmark](../bench/rt/long_tracks.py) keeps positions on the
