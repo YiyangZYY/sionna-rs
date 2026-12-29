@@ -1,14 +1,15 @@
 """Matplotlib alternative to Sionna RT 2.2.1's sionna/rt/preview.py.
 
 Project the scene onto world XY for a plan view, or draw on an Axes3D.
-The plotting extra is loaded only when Scene.preview is called.
+The plotting extra is loaded only when a plot is requested.
 """
 
 import numpy as np
 import torch
 
-from sionna_rs.rt import MeshRadioMap, PlanarRadioMap
-from .coverage import select_coverage
+from sionna_rs.rt import MeshRadioMap
+from sionna_rs.rt.radio_map_solvers.map_analysis import plane_vectors
+from .coverage import LABELS, select_coverage
 from .geometry import check_scene, path_strips, tx_colors
 
 
@@ -25,12 +26,10 @@ def _triangles(obj):
 def _corners(grid, centers):
     """Use the actual cell basis even for a rotated or one-cell plane."""
     ny, nx = centers.shape[:2]
-    if isinstance(grid, PlanarRadioMap):
-        dx, dy = (grid.to_world[:, :2].T * grid.cell_size[:, None]).cpu().numpy()
-    elif grid.cell_vectors is not None:
-        dx, dy = grid.cell_vectors.cpu().numpy()
-    else:
+    vectors = plane_vectors(grid)
+    if vectors is None:
         return None
+    dx, dy = vectors.cpu().numpy()
     return (centers[0, 0] + (np.arange(nx + 1)[None, :, None] - .5) * dx
             + (np.arange(ny + 1)[:, None, None] - .5) * dy)
 
@@ -63,9 +62,10 @@ def draw_scene(scene, ax, *, projection, radio_map, paths, metric, tx, cmap, vmi
         from matplotlib.collections import LineCollection, PolyCollection
         from matplotlib.colors import ListedColormap, Normalize
     except ModuleNotFoundError as exc:
-        raise ImportError("Scene.preview requires the plot extra (matplotlib)") from exc
+        raise ImportError("Scene.preview and map plots require the plot extra (matplotlib)") from exc
 
-    check_scene(scene, radio_map, paths)
+    if scene is not None:
+        check_scene(scene, radio_map, paths)
     if projection not in (None, "2d", "3d"):
         raise ValueError("projection must be '2d' or '3d'")
     if ax is not None:
@@ -78,7 +78,8 @@ def draw_scene(scene, ax, *, projection, radio_map, paths, metric, tx, cmap, vmi
         from mpl_toolkits.mplot3d.art3d import Line3DCollection as LineCollection
         from mpl_toolkits.mplot3d.art3d import Poly3DCollection as PolyCollection
 
-    colors = tx_colors(len(scene.transmitters)) / 255.
+    count = len(scene.transmitters) if scene is not None else len(radio_map.tx_names)
+    colors = tx_colors(count) / 255. if show_devices or paths is not None or metric == "association" else None
     if radio_map is None:
         if tx is not None or vmin is not None or vmax is not None or metric != "rss":
             raise ValueError("map options require a radio_map")
@@ -89,7 +90,7 @@ def draw_scene(scene, ax, *, projection, radio_map, paths, metric, tx, cmap, vmi
         cmap = ListedColormap(colors)
         norm = Normalize(-.5, len(colors) - .5)
     else:
-        if metric not in ("rss", "sinr", "path_gain"):
+        if metric not in LABELS:
             raise ValueError(f"Unknown metric {metric!r}")
         data = select_coverage(radio_map, metric, tx, None)
         values = np.ma.masked_all(len(data.mask))
@@ -135,10 +136,11 @@ def draw_scene(scene, ax, *, projection, radio_map, paths, metric, tx, cmap, vmi
                 if len(colors) <= 20:
                     bar.set_ticks(range(len(colors)), labels=radio_map.tx_names)
             else:
-                label = {"rss": "RSS", "sinr": "SINR", "path_gain": "Path gain"}[metric]
+                label = LABELS[metric]
                 ax.figure.colorbar(layer, ax=ax, label=f"{label} [{data.unit}]", **spacing)
 
-    tx_xyz, rx_xyz = _positions(scene.transmitters), _positions(scene.receivers)
+    if paths is not None or show_devices:
+        tx_xyz, rx_xyz = _positions(scene.transmitters), _positions(scene.receivers)
     if paths is not None:
         for row, strips in path_strips(paths, tx_xyz, rx_xyz):
             segments = [line[:, :dim] for line in strips]

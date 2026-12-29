@@ -7,6 +7,9 @@ import numpy as np
 from sionna_rs.rt import RadioMap
 
 
+LABELS = {"path_gain": "Path gain", "rss": "RSS", "sinr": "SINR", "interference": "Interference"}
+
+
 @dataclass(frozen=True)
 class Coverage:
     metric: str
@@ -17,7 +20,7 @@ class Coverage:
 
     @property
     def unit(self) -> str:
-        return "dBm" if self.metric == "rss" else "dB"
+        return "dBm" if self.metric in ("rss", "interference") else "dB"
 
 
 def select_coverage(
@@ -42,7 +45,7 @@ def select_coverage(
     transmitter = radio_map.tx_names[tx] if isinstance(tx, int) else tx
     mask = np.isfinite(samples) & (samples > 0)
     values = 10 * np.log10(samples[mask].astype(np.float64))
-    if metric == "rss":
+    if metric in ("rss", "interference"):
         values += 30  # watts to dBm
     if value_range is None and values.size:
         lo, hi = float(values.min()), float(values.max())
@@ -67,7 +70,7 @@ def color_scale(coverage: Coverage) -> tuple[np.ndarray, np.ndarray]:
     fig = Figure(figsize=(5.4, 1.0), dpi=150)
     canvas = FigureCanvasAgg(fig)
     axis = fig.add_axes([0.10, 0.54, 0.80, 0.21])
-    label = {"path_gain": "Path gain", "rss": "RSS", "sinr": "SINR"}[coverage.metric]
+    label = LABELS[coverage.metric]
     fig.colorbar(scale, cax=axis, orientation="horizontal", label=f"{label} [{coverage.unit}]")
     canvas.draw()
     return rgb, np.asarray(canvas.buffer_rgba())[:, :, :3].copy()

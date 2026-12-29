@@ -14,10 +14,11 @@ from typing import Self
 import torch
 from torch import Tensor
 
+from sionna_rs.rt.radio_map_solvers.map_analysis import MapAnalysis
 from sionna_rs.rt.utils.misc import dbm_to_watt
 
 
-class RadioMap(ABC):
+class RadioMap(MapAnalysis, ABC):
     """Base container for path gain, RSS, SINR, and cell association maps."""
 
     def __init__(self, scene) -> None:
@@ -85,8 +86,9 @@ class RadioMap(ABC):
         """
         if not isinstance(powers, Mapping):
             raise TypeError("powers must map transmitter names to dBm values")
+        known = set(self.tx_names)
         for name in powers:
-            if name not in self.tx_names:
+            if name not in known:
                 raise ValueError(f"Unknown transmitter name {name!r}")
         updated = copy(self)
         watts = list(self.tx_powers.unbind())
@@ -158,6 +160,12 @@ class RadioMap(ABC):
 
     def transmitter_radio_map(self, metric: str = "path_gain", tx: int | str | None = None) -> Tensor:
         """Select one transmitter by name or row, or the best value per cell."""
+        if metric == "interference":
+            if tx is not None:
+                raise ValueError("interference is aggregated relative to the serving transmitter")
+            powers = self.rss
+            row = powers.argmax(dim=0, keepdim=True)
+            return powers.scatter_(0, row, 0.).sum(0)
         values = self._metric(metric)
         if tx is None:
             return values.max(dim=0).values

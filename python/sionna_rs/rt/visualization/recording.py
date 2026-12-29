@@ -96,7 +96,7 @@ def save_rrd(
 
     Install the optional `viz` extra. Use an unchanged scene from the same solve.
     By default samples identify the strongest transmitter by RSS. Set metric to
-    "path_gain" (dB), "rss" (dBm) or "sinr" (dB) for numeric coloring with the
+    "path_gain" (dB), "rss" (dBm), "interference" (dBm) or "sinr" (dB) for numeric coloring with the
     optional plot extra. Select a transmitter by name or row, or omit tx to
     show the per-cell maximum. Passing tx or value_range alone selects RSS.
     The optional value_range limits the colors in display units. Uncovered

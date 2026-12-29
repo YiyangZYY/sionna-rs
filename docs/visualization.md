@@ -25,7 +25,28 @@ fig.savefig("street.png", dpi=160)
 
 `scene.preview()` creates and returns a Matplotlib Axes. Supply `ax` to draw on that axis and get it back. The caller owns `show()`, `savefig()` and `close()`. The default view projects world coordinates onto XY in metres. Set `projection="3d"` or pass a 3D axis to draw the scene in XYZ. Use `paths=paths` for propagation lines. Set `show_geometry=False`, `show_devices=False` or `colorbar=False` to hide those layers. To share a colorbar across panels, pass the same limits, hide individual colorbars and use the underlying Matplotlib map artist with `fig.colorbar`.
 
-The default map metric is RSS in dBm. Choose `metric="sinr"` for dB or `metric="association"` for serving-site colors. Full maps also support `metric="path_gain"` in dB and `tx="west"` or a row index for numeric metrics. Zero and nonfinite values are masked. Planar cells follow the actual rotation and size. Full mesh maps use projected triangles. Streaming mesh maps and all 3D map views use cell centers. Each preview copies the selected data to CPU. Recompute paths after moving devices or changing geometry.
+The default map metric is RSS in dBm. Choose `metric="sinr"` for dB or `metric="association"` for serving-site colors. Use `metric="interference"` for the combined power of all transmitters except the serving site in dBm. It excludes thermal noise and takes no `tx` argument. Full maps also support `metric="path_gain"` in dB and `tx="west"` or a row index for RSS, SINR and path gain. Zero and nonfinite values are masked. Planar cells follow the actual rotation and size. Full mesh maps use projected triangles. Streaming mesh maps and all 3D map views use cell centers. Each preview copies the selected data to CPU. Recompute paths after moving devices or changing geometry.
+
+## Compare power settings and inspect a cell
+
+Continue with the full `grid` above. Changing the west transmitter's power reuses the solved path gains. Both full and streaming maps can draw directly on your axes without a scene. Each plotting method returns the axes it used.
+
+```python
+changed = grid.with_tx_powers_dbm({"west": 20.})
+fig, axes = plt.subplots(2, 2, figsize=(12, 8), layout="constrained")
+changed.plot("interference", ax=axes[0, 0])
+changed.plot_diff(grid, "sinr", ax=axes[0, 1])
+changed.plot_outage(-5., "sinr", ax=axes[1, 0])
+grid.plot_cdf("sinr", ax=axes[1, 1], label="Before")
+changed.plot_cdf("sinr", ax=axes[1, 1], label="After")
+axes[1, 1].legend()
+fig.savefig("comparison.png", dpi=160)
+print(changed.explain([0., 0., 1.5], top_k=2))
+```
+
+- `changed.plot_diff(grid)` shows the new value minus the old value in dB. Both maps must have matching cell centers and planar cell vectors. Cells without positive finite values in both maps are masked.
+- `plot_outage` marks cells below the threshold in dB for SINR or dBm for RSS. It includes cells with zero or nonfinite values. `plot_cdf` gives equal weight to each positive finite sample and raises `ValueError` if none remain.
+- `explain` takes a world position in metres on the measurement plane. Its dictionary identifies the containing cell by `(row, column)` and center, the serving site, received power, interference, thermal noise and SINR. Full maps also report transmit power, path gain and the strongest interferers. Streaming maps return `None` for those discarded details. Zero power is `-inf` dBm and an uncovered cell has `serving_tx=None`. This query uses the sampled cell without tracing new paths and works without Matplotlib.
 
 ## Inspect a recording with Rerun
 
@@ -87,6 +108,7 @@ Choose `tx` by name or zero-based map row. Selecting a transmitter shows its val
 |---|---|---|
 | `path_gain` | `path_gain_dB` | 10 log₁₀ of linear gain |
 | `rss` | `rss_dBm` | 10 log₁₀ of power in watts + 30 |
+| `interference` | `interference_dBm` | 10 log₁₀ of total non-serving power in watts + 30 |
 | `sinr` | `sinr_dB` | 10 log₁₀ of the linear signal-to-interference-plus-noise ratio |
 
 Open `world/coverage` to inspect the samples and `legend` for the corresponding color scale. The two limits in `value_range` clip the colors while preserving the original numeric values. By default the scale spans all positive finite samples converted to the displayed units. A constant map gets a scale of ±0.5 dB around its value. Zero and nonfinite samples are omitted. A fully muted RSS map produces a “No covered cells” notice.

@@ -253,4 +253,5 @@ class RadioMapSolver:
             return CoverageMap(
                 rmap.tx_names, rmap.tx_positions, rmap.cell_centers,
                 *(value.reshape(shape) for value in metrics), cell_vectors=cell_vectors,
+                thermal_noise_power=scene.thermal_noise_power,
             )
