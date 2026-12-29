@@ -6,6 +6,7 @@ from types import MappingProxyType
 from ..constants import DEFAULT_TRANSMIT_POWER_DBM
 from ..radio_map_solvers import RadioMapSolver
 from ..scene import Scene, load_scene
+from .adaptive import AdaptiveCoverage, adaptive_coverage
 from .power_sweep import PowerSweep
 from .sites import Site, deploy
 
@@ -70,6 +71,17 @@ class Network:
     def coverage(self, *, max_depth=0, **options):
         """Trace a coverage summary. Defaults to direct paths only."""
         return RadioMapSolver()(self.scene, output="coverage", max_depth=max_depth, **options)
+
+    def adaptive_coverage(self, *, initial_samples=1024, max_samples=65536, rtol=.05,
+                          **options) -> AdaptiveCoverage:
+        """Double each TX's sampled rays until its relative L1 gain change is at most rtol.
+
+        The default is one Jones reflection. Direct and diffracted power are
+        evaluated separately. Report final and cumulative launches per sector.
+        A small change is a stopping heuristic, not an error bound.
+        """
+        return adaptive_coverage(self.scene, initial_samples=initial_samples,
+                                 max_samples=max_samples, rtol=rtol, **options)
 
     def prepare(self, editable, **options) -> PowerSweep:
         """Cache selected gain layers and the remaining sites' coverage summary."""
