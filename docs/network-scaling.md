@@ -85,17 +85,69 @@ python bench/rt/mixed_coverage.py --device cuda
 
 | Device | Prepare once | Full solve | Retrace one site |
 | --- | ---: | ---: | ---: |
-| CPU, four threads | 1,422 ms | 1,460 ms | 177 ms |
-| Shared RTX 3080 | 6,392 ms | 6,618 ms | 818 ms |
+| CPU, four threads | 485 ms | 427 ms | 67 ms |
+| Shared RTX 3080 | 2,174 ms | 2,904 ms | 397 ms |
 
 Times use PyTorch 2.15.0 and the median of three warm updates after
 preparation. Both devices checked serving rows, positions, RSS,
 interference and SINR against their own full solves for all 960 cells.
-Selective updates took about one eighth of the full solve time.
+The solver now groups hits by material identity and evaluates both
+diffuse polarizations together. In separate two-repeat GPU measurements
+with the same command and `--repeats 2`, the median full solve went
+from 7,007 ms to 914 ms. Selective retracing went from 912 ms to 124 ms.
+GPU load varied between runs. The differences between the two- and
+three-repeat timings show why these figures should be treated as local
+measurements.
 The CPU was faster in this small workload. The Jones implementation
 processes transmitters individually and uses many small tensor operations
 and host decisions. Measure the intended scene before selecting a device.
 The 10,000-site direct-path measurements above do not cover this model.
+
+## Mixed propagation on a city mesh
+
+The [urban benchmark](../bench/rt/urban_coverage.py) loads the Sionna RT
+2.2.1 Munich XML and its meshes (38,936 triangles). Supply `--scene` with
+a local path to `munich.xml` if you have no `refCode` checkout. It merges
+shapes by material, sets the scattering coefficient to 0.35, and places a
+synthetic grid of 30 dBm transmitters 8 m above the first surface seen
+from above. Each TX uses two dual-polarized TR 38.901 elements. The
+measurement region includes indoor cells. This is a numerical consistency
+test with synthetic deployments.
+
+```bash
+python bench/rt/urban_coverage.py --sites 100
+python bench/rt/urban_coverage.py --sites 1000 --device cuda
+```
+
+The 64 × 64 grid has 10 m cells at 1.5 m. Each site launches 1,024 rays
+at 3.5 GHz with seed 42. The model includes direct power and one hit
+from each of the specular, transmission and diffuse branches. The test
+checks streaming in batches of 16 against a full map computed in batches
+of seven. It compares the serving index exactly and serving power,
+interference and SINR with `rtol=2e-5` and zero absolute tolerance.
+Each row times one streaming solve, excluding scene preparation and the
+full reference. Peak memory counts additional live PyTorch GPU allocations.
+
+| Device | TXs | Time | GPU peak increment | Cells with nonzero RSS |
+| --- | ---: | ---: | ---: | ---: |
+| CPU, four threads | 100 | 1.56 s | — | 3,272 |
+| CPU, four threads | 1,000 | 16.40 s | — | 4,067 |
+| Shared RTX 3080 | 100 | 9.13 s | 14.55 MiB | 3,258 |
+| Shared RTX 3080 | 1,000 | 90.76 s | 14.57 MiB | 4,062 |
+
+All four checks passed on their respective devices. For the 1,000-TX
+GPU check we saved the streaming result and ran the dense reference in
+a separate process, verifying identical transmitter positions before
+comparison. The shared GPU also ran regression tests during this check.
+
+The CPU and CUDA generators produce different diffuse directions at the
+same seed. At 100 TXs, 156 cells differed in zero versus nonzero power.
+The two devices agreed on that classification in all 4,096 cells when
+we disabled diffuse scattering, and again when we supplied the same CPU
+hemisphere samples to both. For comparisons across devices or predictions
+near a threshold, check multiple seeds and increase the ray budget.
+See [per-sector refinement](network-api.md#refine-sampling-independently-for-each-transmitter)
+for a way to inspect sampling changes.
 
 ## Memory over longer tracks
 
