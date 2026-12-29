@@ -36,7 +36,7 @@ For float32, a single 10,000 × 512 × 512 gain tensor would take 9.77 GiB. One 
 
 The [network changes benchmark](../bench/rt/network_changes.py) uses the same
 synthetic street and placement, with a normalized four-port beam. It measures
-two independent workflows on a shared RTX 3080 with PyTorch 2.15.0+cu132,
+power changes, site relocation and mobility on a shared RTX 3080 with PyTorch 2.15.0+cu132,
 the packaged `sm_86` kernels and this checkout's Python code.
 
 ```bash
@@ -45,15 +45,19 @@ python bench/rt/network_changes.py --device cuda --sites 10000 --users 100000 --
 
 | Operation | Time | Incremental peak PyTorch allocation |
 | --- | ---: | ---: |
-| Prepare two adjustable sites on a 128 × 128 grid, once | 624 ms | 69.2 MiB |
-| Trace all 10,000 sites after muting site0 and raising site1 to 36 dBm | 605 ms | 69.1 MiB |
-| Replay the same power changes from the prepared snapshot | 3.05 ms | 0.71 MiB |
-| Simulate 100,000 users across two positions each, all sites active | 5.71 s | 78.2 MiB |
+| Prepare two adjustable sites on a 128 × 128 grid, once | 482 ms | 69.2 MiB |
+| Trace all 10,000 sites after muting site0 and raising site1 to 36 dBm | 575 ms | 69.1 MiB |
+| Replay the same power changes from the prepared snapshot | 3.91 ms | 0.71 MiB |
+| Trace all 10,000 sites after moving site1 and setting its azimuth to 45° | 570 ms | 69.1 MiB |
+| Retrace site1 alone and combine with the prepared snapshot | 9.00 ms | 8.89 MiB |
+| Simulate 100,000 users across two positions each, all sites active | 4.71 s | 81.7 MiB |
 
 Repeated operations report the median of three synchronized calls. Timing
 varies with device load. The power sweep caches 128 KiB of gain layers
 plus an aggregate background and grid metadata. Replay time excludes
-preparation. For a single change, tracing once was cheaper here. The
+preparation. The relocation trial uses the original powers and moves
+site1 to (15, 1, 10) metres. Retracing one site took about 1/63 of the
+full solve time after preparation. The
 benchmark checks all serving indices and compares RSS, interference and
 SINR across all 16,384 cells against a fresh solve.
 
@@ -62,8 +66,37 @@ direct links, and keeps the incumbent for a two-step trigger. All 100,000
 users were attached at both steps. It checks the attachment totals and
 compares the first 32 users against dense RSS from all 10,000 transmitters.
 The [smaller regression tests](../python/tests/rt/test_network_api.py) cover
-completed handovers, outages, rates and global load. The large run measures
-capacity for two steps and does not establish long-run performance.
+completed handovers, outages, rates and global load.
+
+## Memory over longer tracks
+
+The [time block benchmark](../bench/rt/long_tracks.py) keeps positions on the
+CPU. Each user moves ten metres along X. A switch requires three consecutive
+wins. After warming up one time step, each run consumes every block once
+and discards it after counting handovers and attachments. Times include
+host-to-device transfers for positions and exclude reference checks.
+
+```bash
+python bench/rt/long_tracks.py --device cuda --sites 128 --users 4096 --steps 128 --chunk-size 16
+python bench/rt/long_tracks.py --device cuda --sites 128 --users 4096 --steps 1024 --chunk-size 16
+python bench/rt/long_tracks.py --device cuda --sites 10000 --users 100000 --steps 12 --chunk-size 3
+```
+
+| Sites | Users | Steps | Steps per block | Time | Peak extra PyTorch allocation | Handovers |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 4,096 | 128 | 16 | 0.30 s | 74.9 MiB | 5,082 |
+| 128 | 4,096 | 1,024 | 16 | 2.71 s | 74.9 MiB | 5,195 |
+| 10,000 | 100,000 | 12 | 3 | 28.54 s | 95.7 MiB | 175,398 |
+
+At a fixed block size the first two runs used the same peak GPU allocation.
+Their sampling intervals differ, so a three-step trigger covers different
+distances. Input memory on the host still scales with trajectory length.
+The 12-step case evaluated 12 billion direct links and counted 1,200,000
+attached user-steps. The 1,024-step case used the smaller network.
+The benchmark separately replays 32 users with every transmitter and
+compares each output field against dense RT and SYS results for that subset.
+This check covers the smaller group's load and rates. It does not verify
+every individual user in the large runs.
 
 ## Measurements
 

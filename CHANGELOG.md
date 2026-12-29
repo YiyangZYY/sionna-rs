@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Retrace only the edited sectors when changing positions, bearings, downtilts or beams on direct maps. Use [time blocks](docs/mobile-network.md#process-a-long-route-in-time-blocks) to bound handover history storage.
+- Trace [thin-slab transmission](docs/transmission.md) through one or more sheets on planar radio maps with `transmission=True` and `specular_reflection=False`.
 - Add [Network](docs/network-api.md) for site and sector configuration, CSV import, coverage memory estimates, selective power sweeps and tiled handover simulation. Check configuration with `scene.validate()`.
 - Add [sparse path queries](docs/sparse-paths.md) with per-transmitter arrays and [map comparisons](docs/visualization.md) on Matplotlib axes.
 - **Numerical change** · Radio maps and direct trajectories now use normalized equal in-phase weights by default, following Sionna RT 2.2.1. To reproduce the previous multi-port element pattern, pass `precoding_vec="element"`. For multi-port specular maps use `refraction=False` and select `reflection_model="jones"` for dual polarization.
