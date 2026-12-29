@@ -14,14 +14,14 @@ from sionna_rs.rt.antenna_pattern import antenna_pattern_to_world_implicit
 from sionna_rs.rt.constants import PI
 from sionna_rs.rt.radio_map_solvers.diffuse import hemisphere, scatter
 from sionna_rs.rt.radio_map_solvers.material_groups import material_groups
-from sionna_rs.rt.radio_map_solvers.precoding import array_weights, element_gain
+from sionna_rs.rt.radio_map_solvers.precoding import array_weights, element_gain, tx_rotations
 from sionna_rs.rt.utils.fibonacci import fibonacci_lattice
-from sionna_rs.rt.utils.geometry import rotation_matrix
 
 
 class _Hit(NamedTuple):
     """All surviving rays at one depth with the same interaction history."""
 
+    sites: Tensor
     points: Tensor
     dirs: Tensor
     objects: Tensor
@@ -64,8 +64,9 @@ def _power(field, beam, polarized):
     return (components * beam[:, None]).sum(-1).abs().square().sum(-1)
 
 
-def _add_cells(rmap, layer, origins, dirs, next_hit, power, coefficient, polarized):
+def _add_cells(rmap, layers, hit, dirs, next_hit, power, coefficient, polarized):
     """Sum rays crossing the finite measurement plane before the next hit."""
+    origins = hit.points
     rotation = rmap.to_world.detach()
     normal = rotation[:, 2]
     cosine = dirs @ normal
@@ -73,17 +74,18 @@ def _add_cells(rmap, layer, origins, dirs, next_hit, power, coefficient, polariz
     center = rmap.center.detach()
     distance = ((center - origins) @ normal) / cosine.masked_fill(near_parallel, 1.)
     crosses = ~near_parallel & (distance > 1e-3) & (distance < next_hit)
-    points = origins[crosses] + distance[crosses, None] * dirs[crosses]
+    points = origins + distance[:, None] * dirs
     local = (points - center) @ rotation[:, :2]
     ny, nx = rmap.cells_per_dim
     ix = (local[:, 0] / rmap.cell_size[0].detach() + nx * .5).floor().long()
     iy = (local[:, 1] / rmap.cell_size[1].detach() + ny * .5).floor().long()
     inside = (ix >= 0) & (ix < nx) & (iy >= 0) & (iy < ny)
-    indices = iy[inside] * nx + ix[inside]
-    incidence = cosine[crosses][inside].abs()
+    rows = (crosses & inside).nonzero().flatten()
+    indices = (hit.sites[rows] * ny + iy[rows]) * nx + ix[rows]
+    incidence = cosine[rows].abs()
     if not polarized:
         incidence = incidence.clamp_min(1e-2)
-    layer.scatter_add_(0, indices, coefficient * power[crosses][inside] / incidence)
+    layers.view(-1).scatter_add_(0, indices, coefficient * power[rows] / incidence)
 
 
 def _surface(origins, dirs, distance, ids, normals, rows):
@@ -93,15 +95,18 @@ def _surface(origins, dirs, distance, ids, normals, rows):
     return points, dirs[rows], ids[rows, 0], torch.where(dot > 0., -normals, normals)
 
 
-def _trace(scene, rmap, layer, tx, array, weights, dirs, max_depth, scale, solid_angle,
-           polarized, events, generator):
-    origins = tx.position.detach().to(dirs).expand_as(dirs)
+def _trace(scene, rmap, layers, positions, rotations, array, weights, rays, max_depth, scale,
+           solid_angle, polarized, events, generators):
+    # Launch in TX-major order. Carry the site along with each surviving ray.
+    origins = positions[:, None].expand(-1, len(rays), -1).reshape(-1, 3)
+    dirs = rays.expand(len(positions), -1, -1).reshape(-1, 3)
     distance, _, ids, normals = scene.trace_closest(origins, dirs, t_min=1e-3)
-    rows = ids[:, 0] >= 0
-    if not rows.any():
+    rows = (ids[:, 0] >= 0).nonzero().flatten()
+    if not len(rows):
         return
+    sites = rows // len(rays)
     surface = _surface(origins, dirs, distance, ids, normals, rows)
-    rotation = rotation_matrix(tx.orientation.to(dirs))
+    rotation = rotations[sites]
     departure = surface[1]
     beam = None
     if polarized:
@@ -110,20 +115,21 @@ def _trace(scene, rmap, layer, tx, array, weights, dirs, max_depth, scale, solid
             for pattern in array.antenna_pattern.patterns
         ], dim=-1)
         if weights is not None:
-            beam = array_weights(array, (departure @ rotation)[None], weights[None])[0]
+            local = torch.matmul(rays, rotations)
+            beam = array_weights(array, local, weights).flatten(0, 1)[rows]
     else:
         field = element_gain(array.antenna_pattern, rotation, departure)
 
     # Enumerate enabled events instead of sampling one and dividing by its
     # probability. Depth-first traversal keeps only the pending siblings.
-    pending = [_Hit(*surface, field, beam, solid_angle, 1)]
+    pending = [_Hit(sites, *surface, field, beam, solid_angle, 1)]
     while pending:
         hit = pending.pop()
         groups = material_groups(scene._material_per_object, hit.objects)
         for event in events:
             angle = hit.solid_angle
             if event == "diffuse":
-                directions = hemisphere(hit.normals, generator)
+                directions = hemisphere(hit.normals, generators, hit.sites)
                 angle = 2. * PI
             elif event == "reflection":
                 dot = (hit.dirs * hit.normals).sum(-1, keepdim=True)
@@ -134,15 +140,15 @@ def _trace(scene, rmap, layer, tx, array, weights, dirs, max_depth, scale, solid
             field = _interact(scene, hit, directions, event, polarized, groups)
             power = _power(field, hit.beam, polarized)
             distance, _, ids, normals = scene.trace_closest(hit.points, directions, t_min=1e-3)
-            _add_cells(rmap, layer, hit.points, directions, distance, power, scale * angle, polarized)
+            _add_cells(rmap, layers, hit, directions, distance, power, scale * angle, polarized)
             if hit.depth >= max_depth:
                 continue
             alive = field.ne(0).any((1, 2)) if polarized else power > 1e-12
-            rows = (ids[:, 0] >= 0) & alive
-            if rows.any():
+            rows = ((ids[:, 0] >= 0) & alive).nonzero().flatten()
+            if len(rows):
                 surface = _surface(hit.points, directions, distance, ids, normals, rows)
                 beam = hit.beam[rows] if hit.beam is not None else None
-                pending.append(_Hit(*surface, field[rows], beam, angle, hit.depth + 1))
+                pending.append(_Hit(hit.sites[rows], *surface, field[rows], beam, angle, hit.depth + 1))
 
 
 def accumulate_angular_specular(
@@ -156,13 +162,16 @@ def accumulate_angular_specular(
     solid_angle = 4. * PI / samples_per_tx
     events = [name for name, enabled in (("reflection", reflection), ("transmission", transmission),
                                          ("diffuse", diffuse)) if enabled]
-    step = samples_per_tx if weights is None else max(1, (1 << 20) // tx_array.array_size)
-    if len(events) > 1 or diffuse:
-        step = min(step, 65536)
-    for index, tx in enumerate(tx_list):
-        # Common random numbers keep results stable under regrouping TXs.
-        generator = torch.Generator(device=scene.device).manual_seed(seed) if diffuse else None
-        beam = weights[index] if weights is not None else None
-        for rays in dirs.split(step):
-            _trace(scene, rmap, layers[index], tx, tx_array, beam, rays, max_depth,
-                   scale, solid_angle, polarized, events, generator)
+    # Keep the original per-TX chunk boundaries for diffuse RNG replay. Limit
+    # both the launch lattice and the temporary steering matrix for wide arrays.
+    budget = min(65536, max(1, (1 << 20) // tx_array.array_size)) if weights is not None else 65536
+    batch = max(1, budget // samples_per_tx)
+    for start in range(0, len(tx_list), batch):
+        txs = tx_list[start:start + batch]
+        positions = torch.stack([tx.position.detach().to(dirs) for tx in txs])
+        rotations = tx_rotations(txs, dirs)
+        generators = [torch.Generator(device=scene.device).manual_seed(seed) for _ in txs] if diffuse else None
+        beams = weights[start:start + batch] if weights is not None else None
+        for rays in dirs.split(budget):
+            _trace(scene, rmap, layers[start:start + batch], positions, rotations, tx_array,
+                   beams, rays, max_depth, scale, solid_angle, polarized, events, generators)

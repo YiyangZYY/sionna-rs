@@ -6,10 +6,21 @@ from ..constants import PI
 from ..radio_materials.radio_material import _frame_from_normal
 
 
-def hemisphere(normals, generator):
-    """Uniform directions in the incident half-space, shared by both polarizations."""
-    u, v = torch.rand((2, len(normals)), generator=generator, device=normals.device,
-                      dtype=normals.dtype)
+def hemisphere(normals, generators, sites):
+    """Draw each TX's original [2, hits] stream, then rotate the batch together."""
+    if len(generators) == 1:
+        counts = [len(normals)]
+    else:
+        # Stable compaction leaves rays in TX order, including after bounces.
+        # One histogram covers all sites, even those with no surviving rays.
+        counts = sites.new_zeros(len(generators)).scatter_add_(
+            0, sites, torch.ones_like(sites),
+        ).tolist()
+    draws = [
+        torch.rand((2, count), generator=g, device=normals.device, dtype=normals.dtype)
+        for count, g in zip(counts, generators, strict=True) if count
+    ]
+    u, v = draws[0] if len(draws) == 1 else torch.cat(draws, dim=1)
     radius = (1. - u.square()).sqrt()
     phi = 2. * PI * v
     local = torch.stack((radius * phi.cos(), radius * phi.sin(), u), dim=-1)
