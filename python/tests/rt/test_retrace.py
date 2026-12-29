@@ -1,4 +1,4 @@
-"""Selected LoS changes against full solves and Sionna RT 2.2.1 cells."""
+"""Selected sector changes against full solves and Sionna RT 2.2.1 cells."""
 
 import pytest
 import torch
@@ -97,6 +97,82 @@ def test_reject_ambiguous_or_invalid_changes_before_publishing():
         with pytest.raises(ValueError):
             sweep.solve(**options)
     _same(sweep.solve(), net.coverage())
-    reflected = net.prepare("a", max_depth=1, refraction=False)
-    with pytest.raises(ValueError, match="max_depth"):
-        reflected.solve(positions={"a": [2, 1, 3]})
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=gpu)])
+@pytest.mark.parametrize("mode", ["scalar", "jones", "transmission", "mixed", "diffuse"])
+def test_sampled_sweep_matches_fresh_and_only_traces_changed_sectors(device, mode, monkeypatch):
+    net = rt.Network.from_scene(rt.scenes.simple_reflector, device=device)
+    net.scene.get("reflector").radio_material = rt.RadioMaterial(
+        "dielectric", thickness=.018, relative_permittivity=4., conductivity=.08,
+        scattering_coefficient=.5, device=device,
+    )
+    panel = rt.PlanarArray(1, 2, pattern="tr38901", device=device)
+    net.add_sites([[-1., 0., 1.], [1., 0., 1.], [0., 1., 1.]], arrays=panel,
+                  names=["a", "b", "c"], power_dbm=30.)
+    through = mode in ("transmission", "mixed")
+    center = torch.tensor([0., 0., -.5 if through else .5], device=device)
+    orientation = torch.tensor([.1, .02, 0.], device=device)
+    if mode == "mixed":
+        # The tilted plane crosses the dielectric and receives both branches.
+        orientation[1] = 1.2
+        center[0] = 1.
+    grid = dict(center=center, orientation=orientation, size=[4., 4.], cell_size=[1., 1.],
+                max_depth=1, samples_per_tx=2048, tx_batch_size=1, los=False,
+                transmission=through, refraction=through, specular_reflection=mode != "transmission",
+                diffuse_reflection=mode == "diffuse", seed=987,
+                reflection_model="scalar" if mode == "scalar" else "jones")
+    weights = torch.tensor([[.6, .8j]] * 3, device=device)
+    base = net.coverage(precoding_vec=weights, **grid)
+    sweep = net.prepare(["a", "b"], precoding_vec=weights, **grid)
+    adjusted = weights.clone()
+    adjusted[0] = torch.tensor([.8j, -.6])
+    with net.scene.temporary_transmitters():
+        net.sites["a"].update(position=[-.5, .1, 1.2], azimuth_deg=10., downtilt_deg=8.)
+        net.sites["b"].power_dbm = 20.
+        expected = net.coverage(precoding_vec=adjusted, **grid)
+    assert expected.rss.any()
+    if mode == "mixed":
+        z = expected.cell_centers[..., 2]
+        assert expected.rss[z > 0.].any() and expected.rss[z < 0.].any()
+
+    # Both solver arguments and the live scene may change between trials.
+    bvh = net.scene.bvh
+    center.zero_()
+    orientation.zero_()
+    weights.zero_()
+    net.scene.frequency = 2.4e9
+    with torch.no_grad():
+        net.scene.get("reflector").radio_material.thickness.fill_(.007)
+    net.scene.edit(remove="reflector")
+    assert net.scene.bvh is not bvh
+    calls = []
+    solve = rt.RadioMapSolver.__call__
+
+    def trace(self, scene, **options):
+        assert scene.bvh is bvh
+        calls.append(tuple(scene.transmitters))
+        return solve(self, scene, **options)
+
+    monkeypatch.setattr(rt.RadioMapSolver, "__call__", trace)
+    trial = sweep.solve({"b": 20.}, positions={"a": [-.5, .1, 1.2]}, azimuth_deg={"a": 10.},
+                        downtilt_deg={"a": 8.}, beams={"a": adjusted[0]})
+    _same(trial, expected)
+    _same(sweep.solve(), base)
+    assert calls == [("a",)]
+    bvh["tri_v0"].zero_()
+    with pytest.raises(RuntimeError, match="BVH"):
+        sweep.solve(azimuth_deg={"a": 1.})
+
+
+@torch.inference_mode()
+def test_snapshot_with_unversioned_bvh_and_batched_default_beams():
+    net = rt.Network.from_scene(rt.scenes.simple_reflector)
+    net.add_sites([[-1., 0., 1.], [1., 0., 1.]], names=["a", "b"], sectors=2)
+    grid = dict(size=[4., 4.], cell_size=[1., 1.], max_depth=1, refraction=False,
+                samples_per_tx=1024, tx_batch_size=1, reflection_model="jones")
+    sweep = net.prepare("a", **grid)
+    net.sites["a"].update(azimuth_deg=35.)
+    expected = net.coverage(**grid)
+    net.scene.bvh["tri_v0"].zero_()
+    _same(sweep.solve(azimuth_deg={"a": 35.}), expected)

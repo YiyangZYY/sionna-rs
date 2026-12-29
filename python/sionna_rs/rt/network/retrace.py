@@ -1,17 +1,17 @@
-"""Retrace selected direct links using Sionna RT 2.2.1's synthetic TX weighting.
+"""Retrace selected links using Sionna RT 2.2.1's synthetic TX weighting.
 
 A zero gain can be an antenna null or an obstruction. Recheck visibility
 on every changed row, including rows that previously had zero power.
 """
 
 from collections.abc import Mapping
-from copy import copy
+from copy import copy, deepcopy
 
 import torch
 
 from ..radio_devices.transmitter_config import _tensor
 from ..radio_map_solvers.precoding import _complex_weights
-from ..radio_map_solvers.radio_map_solver import _los_tiles
+from ..radio_map_solvers.radio_map_solver import RadioMapSolver, _los_tiles
 from ..radio_map_solvers.transmitter_batches import transmitter_batches
 
 
@@ -23,16 +23,47 @@ def _freeze_array(array):
     return frozen
 
 
-class DirectSnapshot:
+def _freeze_materials(scene):
+    """Keep shared materials shared within the snapshot, including fitted tensors."""
+    materials = scene.material_per_object
+    unique = {id(mat): mat for mat in materials.values() if mat is not None}
+    # A fitted scalar can be a non-leaf tensor, which torch cannot deepcopy.
+    detached = {
+        id(t): t.detach().clone()
+        for mat in unique.values()
+        for t in vars(mat).values() if isinstance(t, torch.Tensor)
+    }
+    frozen = deepcopy(unique, detached)
+    for mat in frozen.values():
+        # The sweep stays at the preparation frequency. Never consult the
+        # live scene or a callback whose inputs may have changed since.
+        mat._frequency_update_callback = None
+    return {oid: frozen.get(id(mat)) for oid, mat in materials.items()}
+
+
+class RetraceSnapshot:
     """Hold the prepared BVH and independent antenna settings for editable rows."""
 
-    def __init__(self, scene, beam):
+    def __init__(self, scene, beam, grid, options):
         frozen = copy(scene)
+        # Keep the original index on geometry edits (Scene replaces its BVH).
+        # Guard against in-place edits to the shared low-level tensors too.
+        self._versions = self._bvh_versions(frozen)
+        if self._versions is None:
+            frozen._bvh = deepcopy(scene.bvh)
+        self._options = None
+        if options["max_depth"] > 0:
+            frozen._scene_objects = scene.objects
+            frozen._material_per_object = _freeze_materials(scene)
+            self._options = dict(options)
+            for key in ("center", "orientation", "size", "cell_size"):
+                self._options[key] = getattr(grid, key).detach().clone()
         frozen._transmitters = {}
         frozen.rx_array = _freeze_array(scene.rx_array)
         arrays = {}
         for name, tx in scene.transmitters.items():
             device = copy(tx)
+            device.power_dbm = tx.power_dbm.detach().clone()
             device.position = tx.position.detach().clone()
             device.orientation = tx.orientation.detach().clone()
             array = tx.array if tx.array is not None else scene.tx_array
@@ -48,9 +79,38 @@ class DirectSnapshot:
         else:
             self.beam = beam
 
+    @staticmethod
+    def _bvh_versions(scene):
+        versions = {}
+        for i, table in enumerate((scene.bvh, scene.bvh.get("_cpu", {}))):
+            for key, tensor in table.items():
+                if isinstance(tensor, torch.Tensor):
+                    if tensor.is_inference():
+                        return None  # Inference tensors have no version counter.
+                    versions[i, key] = (id(tensor), tensor._version)
+        return versions
+
+    def _sampled(self, summary, grid, global_rows, positions, batch, devices, beam, rows):
+        """The planar solver needs a whole grid per active sector batch."""
+        solver = RadioMapSolver()
+        names = list(devices)
+        for start in range(0, len(names), batch):
+            selected = names[start:start + batch]
+            part = copy(self.scene)
+            part._transmitters = {name: devices[name] for name in selected}
+            weights = {name: beam[name] for name in selected} if isinstance(beam, Mapping) else beam
+            result = solver(part, precoding_vec=weights, output="full", **self._options)
+            local = global_rows.new_tensor([rows[name] for name in selected])
+            ids = global_rows.index_select(0, local)
+            positions.index_copy_(0, ids, result.tx_positions)
+            powers = grid.tx_powers.index_select(0, local)[:, None]
+            summary.add_ordered_tile(result.path_gain.flatten(1) * powers, ids, slice(None))
+
     def accumulate(self, summary, grid, global_rows, positions, batch, step, *,
                    moved, yaw, tilt, beams):
         """Merge changed rows in bounded tiles. Return their local row numbers."""
+        if self._versions is not None and self._versions != self._bvh_versions(self.scene):
+            raise RuntimeError("Prepared BVH changed in place. Rebuild the scene and sweep.")
         changed = moved.keys() | yaw.keys() | tilt.keys() | beams.keys()
         groups = {False: {}, True: {}}
         rows = {}
@@ -79,10 +139,13 @@ class DirectSnapshot:
         for override, devices in groups.items():
             if not devices:
                 continue
+            beam = beams if override else self.beam
+            if self._options is not None:
+                self._sampled(summary, grid, global_rows, positions, batch, devices, beam, rows)
+                continue
             part = copy(self.scene)
             part._transmitters = devices
             arrays = [tx.array for tx in devices.values()]
-            beam = beams if override else self.beam
             if isinstance(beam, Mapping):
                 beam = {name: beam[name] for name in devices}
             local = global_rows.new_tensor([rows[name] for name in devices])

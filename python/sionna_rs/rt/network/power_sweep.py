@@ -13,7 +13,7 @@ from ..radio_map_solvers.budget import estimate_coverage
 from ..radio_map_solvers.coverage import CoverageAccumulator
 from ..radio_map_solvers.coverage_map import CoverageMap
 from ..radio_map_solvers.radio_map_solver import RadioMapSolver
-from .retrace import DirectSnapshot
+from .retrace import RetraceSnapshot
 from .sites import expand_sites, sector_azimuths
 
 
@@ -85,9 +85,9 @@ class PowerSweep:
                                 result.rss.flatten(), result.interference.flatten())
         part, beam = _subset(scene, self._names, rows, precoding_vec)
         self._grid = solver(part, precoding_vec=beam, output="full", **options)
-        self._direct = None
-        if options["max_depth"] == 0 and options.get("los", True):
-            self._direct = DirectSnapshot(part, beam)
+        self._snapshot = None
+        if options["max_depth"] > 0 or options.get("los", True):
+            self._snapshot = RetraceSnapshot(part, beam, self._grid, options)
         self._batch = options["tx_batch_size"] or 16
         self._tile = options["cell_batch_size"] or 4096
         self._vectors = self._grid.to_world[:, :2].T * self._grid.cell_size[:, None]
@@ -120,7 +120,7 @@ class PowerSweep:
               positions=None, azimuth_deg=None, downtilt_deg=None, beams=None) -> CoverageMap:
         """Evaluate changes from the original snapshot, keyed by site or sector.
 
-        A power of -inf dBm mutes a transmitter. On direct maps, override
+        A power of -inf dBm mutes a transmitter. Override
         XYZ positions in metres, absolute sector angles in degrees or
         per-port beam vectors. A site-level azimuth sets its first sector
         and keeps equal sector spacing.
@@ -137,14 +137,14 @@ class PowerSweep:
         locations = self._positions.clone()
         changed = []
         if moved or yaw or tilt or weights:
-            if self._direct is None:
-                raise ValueError("Retracing selected sectors requires max_depth=0 and los=True")
+            if self._snapshot is None:
+                raise ValueError("Retracing requires los=True or max_depth > 0")
             for name in (azimuth_deg or {}):
                 sectors = self._sites.get(name, ())
                 if len(sectors) > 1:
-                    angles = sector_azimuths(self._direct.scene, azimuth_deg[name], len(sectors))
+                    angles = sector_azimuths(self._snapshot.scene, azimuth_deg[name], len(sectors))
                     yaw.update(zip(sectors, angles, strict=True))
-            changed = self._direct.accumulate(
+            changed = self._snapshot.accumulate(
                 summary, grid, self._rows, locations, self._batch, self._tile,
                 moved=moved, yaw=yaw, tilt=tilt, beams=weights,
             )

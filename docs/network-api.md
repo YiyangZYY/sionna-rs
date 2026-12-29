@@ -81,9 +81,8 @@ planning estimate and cannot guarantee that a particular allocation succeeds.
 
 ## Retrace only the sectors that changed
 
-For a direct-path sweep (`max_depth=0`, `los=True`), use site or sector
-names to override a deployment. The prepared experiment above still has
-the original east and west sites even after the live scene edits.
+Use site or sector names to change a planar sweep. The prepared experiment
+above still has the original east and west sites after the live scene edits.
 
 ```python
 trial = sweep.solve(
@@ -97,10 +96,11 @@ print(trial.explain([0., 0., 1.5]))
 
 Site azimuth sets the bearing of sector zero and spaces the other sectors
 equally. A sector angle applies to just that antenna. Power-only changes
-reuse cached gains. A position, angle or beam override recomputes direct
-links for that sector on the original BVH. The remaining gain layers and
-aggregate interference from fixed sites are reused. Each trial starts
-from the prepared snapshot. Include all desired changes in one call.
+reuse cached gains. A position, angle or beam override retraces that
+sector on the original BVH with the prepared propagation settings. The
+solver reuses the remaining gain layers and the aggregate interference
+from fixed sites. Each trial starts from the prepared snapshot. Include
+all desired changes in one call.
 
 For a beam override, supply a vector with one weight per antenna port.
 Here the second port lags the first by a quarter cycle.
@@ -116,8 +116,38 @@ steering = pair.prepare("a", **grid)
 steered = steering.solve(beams={"a": torch.tensor([1., -1j]) / 2**.5})
 ```
 
-For maps with reflected or transmitted paths, a sweep supports power
-changes only. Prepare a new sweep for a different position, tilt or beam.
+To include reflected paths, prepare the sweep with the same propagation
+options as a fresh `net.coverage` call. This trial retraces the western
+sector, reuses the eastern sector and keeps the original measurement plane.
+
+```python
+from sionna_rs import Network, rt
+
+street = Network.from_scene(rt.scenes.simple_street_canyon)
+street.add_sites([[-21., 2., 10.], [10., 2., 12.]], names=["west", "east"],
+                 arrays=rt.PlanarArray(1, 2, pattern="tr38901"))
+experiment = street.prepare(
+    "west", center=[0., 0., 1.5], size=[36., 24.], cell_size=[2., 2.],
+    max_depth=1, samples_per_tx=4096, reflection_model="jones", refraction=False,
+)
+moved = experiment.solve(positions={"west": [-18., -3., 9.]}, downtilt_deg={"west": 8.})
+```
+
+To trace thin-slab transmission without reflections, pass `transmission=True`,
+`refraction=True` and `specular_reflection=False` when preparing the sweep.
+To include both branches, set `specular_reflection=True` and
+`reflection_model="jones"` alongside the transmission flags. For diffuse
+scattering, use `diffuse_reflection=True` with the Jones model. The sweep
+reuses the original seed for each changed sector.
+
+Sampled propagation uses the full grid for each batch of changed sectors.
+Use `tx_batch_size` to limit the number of simultaneous layers. Direct
+visibility keeps its tiled fast path.
+
+The snapshot retains the prepared geometry index, grid, material parameters
+and antenna settings. Prepare a new sweep to incorporate live scene edits.
+Avoid in-place writes to BVH buffers. The sweep checks PyTorch tensor
+versions before retracing and copies unversioned inference buffers.
 Leave custom antenna pattern functions and their captured state unchanged
 while using a snapshot.
 
