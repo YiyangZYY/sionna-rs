@@ -13,6 +13,7 @@ from torch import Tensor
 from sionna_rs.rt.antenna_pattern import antenna_pattern_to_world_implicit
 from sionna_rs.rt.constants import PI
 from sionna_rs.rt.radio_map_solvers.diffuse import hemisphere, scatter
+from sionna_rs.rt.radio_map_solvers.material_groups import material_groups
 from sionna_rs.rt.radio_map_solvers.precoding import array_weights, element_gain
 from sionna_rs.rt.utils.fibonacci import fibonacci_lattice
 from sionna_rs.rt.utils.geometry import rotation_matrix
@@ -31,14 +32,12 @@ class _Hit(NamedTuple):
     depth: int
 
 
-def _interact(scene, hit, directions, event, polarized):
+def _interact(scene, hit, directions, event, polarized, groups):
     """Apply one material response per ray at the actual angle of incidence."""
     outgoing = torch.zeros_like(hit.field)
-    for oid in hit.objects.unique().tolist():
-        mat = scene._material_per_object[oid]
+    for mat, rows in groups:
         if mat is None:
             continue
-        rows = hit.objects == oid
         incident, normals = hit.dirs[rows], hit.normals[rows]
         if event == "diffuse":
             outgoing[rows] = scatter(mat, hit.field[rows], incident, directions[rows],
@@ -120,6 +119,7 @@ def _trace(scene, rmap, layer, tx, array, weights, dirs, max_depth, scale, solid
     pending = [_Hit(*surface, field, beam, solid_angle, 1)]
     while pending:
         hit = pending.pop()
+        groups = material_groups(scene._material_per_object, hit.objects)
         for event in events:
             angle = hit.solid_angle
             if event == "diffuse":
@@ -131,7 +131,7 @@ def _trace(scene, rmap, layer, tx, array, weights, dirs, max_depth, scale, solid
             else:
                 # A thin slab already incorporates the internal bounces.
                 directions = hit.dirs
-            field = _interact(scene, hit, directions, event, polarized)
+            field = _interact(scene, hit, directions, event, polarized, groups)
             power = _power(field, hit.beam, polarized)
             distance, _, ids, normals = scene.trace_closest(hit.points, directions, t_min=1e-3)
             _add_cells(rmap, layer, hit.points, directions, distance, power, scale * angle, polarized)

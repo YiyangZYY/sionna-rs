@@ -8,6 +8,7 @@ from ..radio_materials.diffraction import diffraction_matrix
 from ..utils.geometry import rotation_matrix
 from ..utils.wedges import diffraction_paths
 from .angular_specular import _power
+from .material_groups import material_groups
 from .precoding import array_weights
 
 
@@ -34,10 +35,9 @@ def diffraction_gain(scene, geometry, array, sites, targets, weights):
         if weights is not None:
             beam = array_weights(array, (k_i @ rotation)[None], weights[t:t + 1])[0]
         outgoing = torch.zeros_like(field)
-        for oid in paths.object_id.unique().tolist():
-            rows = paths.object_id == oid
+        for material, rows in material_groups(scene._material_per_object, paths.object_id):
             jones = diffraction_matrix(
-                scene._material_per_object[oid], k_i[rows], k_o[rows], paths.n0[rows],
+                material, k_i[rows], k_o[rows], paths.n0[rows],
                 paths.nn[rows], paths.edge[rows], s_prime[rows], s[rows], scene.frequency,
             )
             outgoing[rows] = torch.bmm(jones, field[rows])

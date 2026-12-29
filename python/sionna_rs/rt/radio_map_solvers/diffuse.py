@@ -18,10 +18,11 @@ def hemisphere(normals, generator):
 
 def scatter(material, incoming, incident, outgoing, normal, solid_angle, frequency):
     """The diffuse Jones response depends on the incident polarization's field."""
-    fields = []
-    for field in incoming.unbind(-1):
-        matrix = material.eval_diffuse(
-            incident, outgoing, normal, field, solid_angle, frequency=frequency,
-        ).to(field)
-        fields.append(torch.bmm(matrix, field.unsqueeze(-1)).squeeze(-1))
-    return torch.stack(fields, -1)
+    # Share the geometry and slab calculation over polarizations. The
+    # field-dependent scattering gain still has a separate value per port.
+    fields = incoming.transpose(1, 2)
+    matrix = material.eval_diffuse(
+        incident[:, None], outgoing[:, None], normal[:, None], fields, solid_angle,
+        frequency=frequency,
+    ).to(fields)
+    return (matrix @ fields.unsqueeze(-1)).squeeze(-1).transpose(1, 2)
