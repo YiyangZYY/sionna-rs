@@ -29,6 +29,8 @@ The diagnostic runs native QPSK demapping and checks its gradients. See [CUDA bu
 
 ## Experiments
 
+- [Manage sites and sectors](docs/network-api.md) on one scene, replay power changes, plot SINR differences and simulate handovers without a dense user-by-transmitter history. Build from this checkout for `sionna_rs.Network`.
+- [Trace selected links](docs/sparse-paths.md) by transmitter and receiver name, including sites with different antenna arrays.
 - [Resume a Monte Carlo sweep](docs/validation.md#resume-a-monte-carlo-sweep) with saved batch counts and PyTorch random states.
 - [Compare multi-transmitter coverage](docs/multi-tx.md) by changing sites on one scene, mixing arrays and streaming serving power and interference across TX batches.
 - [Run 10,000 transmitters on one GPU](docs/network-scaling.md) with tiled LoS coverage and a memory-bounded reference. Build from this checkout for the new tiling behavior.

@@ -2,7 +2,7 @@
 
 On one RTX 3080, the [street benchmark](../bench/rt/network.py) evaluated 10,000 four-element transmitters over 512 × 512 cells in **5.06 s** with **76.7 MiB** of incremental peak PyTorch allocation. The solver tested 2,621,440,000 transmitter–cell pairs per solve. Every serving index agreed with a reference that retained all transmitters over one strip at a time.
 
-These are synthetic line-of-sight (LoS) inference measurements. All sites transmit on the same channel. They measure computational capacity only. The street is 128 m across, so this placement is far denser than a real deployment. Reflections, mobility, gradients and multi-GPU performance require separate measurements.
+These are synthetic line-of-sight (LoS) inference measurements. All sites transmit on the same channel. They measure computational capacity only. The street is 128 m across, so this placement is far denser than a real deployment. See [power changes and mobility](#power-changes-and-mobility) for the separate user-track benchmark. Reflections, gradients and multi-GPU performance require separate measurements.
 
 ## Run a large coverage map
 
@@ -31,6 +31,39 @@ To run another deployment on the same geometry, call `scene.update_transmitters(
 The solver keeps the best global row, its power and the sum of other powers for each cell. It reuses rotations across tiles and discards per-site gain and RSS values after merging each tile. Equal powers favor the lowest scene row. Total interference excludes the winner before summation, preserving very weak interferers. The default direct coverage tile has at most 16 sites and 4,096 cells.
 
 For float32, a single 10,000 × 512 × 512 gain tensor would take 9.77 GiB. One 128 × 4,096 gain tile takes 2 MiB and the three persistent accumulators take 4 MiB. Directions, steering, other temporaries and outputs account for additional memory. Full maps retain every layer. Reflected rays can hit any cell and still require a complete grid per active transmitter.
+
+## Power changes and mobility
+
+The [network changes benchmark](../bench/rt/network_changes.py) uses the same
+synthetic street and placement, with a normalized four-port beam. It measures
+two independent workflows on a shared RTX 3080 with PyTorch 2.15.0+cu132,
+the packaged `sm_86` kernels and this checkout's Python code.
+
+```bash
+python bench/rt/network_changes.py --device cuda --sites 10000 --users 100000 --repeats 3
+```
+
+| Operation | Time | Incremental peak PyTorch allocation |
+| --- | ---: | ---: |
+| Prepare two adjustable sites on a 128 × 128 grid, once | 624 ms | 69.2 MiB |
+| Trace all 10,000 sites after muting site0 and raising site1 to 36 dBm | 605 ms | 69.1 MiB |
+| Replay the same power changes from the prepared snapshot | 3.05 ms | 0.71 MiB |
+| Simulate 100,000 users across two positions each, all sites active | 5.71 s | 78.2 MiB |
+
+Repeated operations report the median of three synchronized calls. Timing
+varies with device load. The power sweep caches 128 KiB of gain layers
+plus an aggregate background and grid metadata. Replay time excludes
+preparation. For a single change, tracing once was cheaper here. The
+benchmark checks all serving indices and compares RSS, interference and
+SINR across all 16,384 cells against a fresh solve.
+
+The mobility run moves every user two metres along X, evaluates two billion
+direct links, and keeps the incumbent for a two-step trigger. All 100,000
+users were attached at both steps. It checks the attachment totals and
+compares the first 32 users against dense RSS from all 10,000 transmitters.
+The [smaller regression tests](../python/tests/rt/test_network_api.py) cover
+completed handovers, outages, rates and global load. The large run measures
+capacity for two steps and does not establish long-run performance.
 
 ## Measurements
 

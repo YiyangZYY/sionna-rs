@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Add [Network](docs/network-api.md) for site and sector configuration, CSV import, coverage memory estimates, selective power sweeps and tiled handover simulation. Check configuration with `scene.validate()`.
+- Add [sparse path queries](docs/sparse-paths.md) with per-transmitter arrays and [map comparisons](docs/visualization.md) on Matplotlib axes.
+- **Numerical change** · Radio maps and direct trajectories now use normalized equal in-phase weights by default, following Sionna RT 2.2.1. To reproduce the previous multi-port element pattern, pass `precoding_vec="element"`. For multi-port specular maps use `refraction=False` and select `reflection_model="jones"` for dual polarization.
+
 ## 0.2.0-rc.1 · Multi-transmitter and dynamic wireless networks
 
 Python package version `0.2.0rc1`. This is a release candidate for evaluation.
