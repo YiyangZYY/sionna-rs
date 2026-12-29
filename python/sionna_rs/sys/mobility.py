@@ -56,7 +56,7 @@ class _Association:
         return self.serving
 
 
-def _policy(samples, noise_power_w, bandwidth_hz, hysteresis_db, trigger_steps, min_rss_dbm, demand_bps):
+def _policy(users, device, noise_power_w, bandwidth_hz, hysteresis_db, trigger_steps, min_rss_dbm):
     if type(trigger_steps) is not int or trigger_steps < 1:
         raise ValueError("trigger_steps must be a positive integer")
     for name, value in (("noise_power_w", noise_power_w), ("bandwidth_hz", bandwidth_hz)):
@@ -66,6 +66,15 @@ def _policy(samples, noise_power_w, bandwidth_hz, hysteresis_db, trigger_steps, 
         raise ValueError("hysteresis_db must be finite and nonnegative")
     if not math.isfinite(min_rss_dbm) and min_rss_dbm != -math.inf:
         raise ValueError("min_rss_dbm must be finite or -inf")
+    try:
+        threshold = 10. ** ((min_rss_dbm - 30.) / 10.)
+        margin = 10. ** (hysteresis_db / 10.)
+    except OverflowError as exc:
+        raise ValueError("RSS threshold or hysteresis exceeds the power range") from exc
+    return _Association(users, device, threshold, margin, trigger_steps)
+
+
+def _demand(samples, demand_bps):
     if demand_bps is not None:
         if not isinstance(demand_bps, Tensor) or demand_bps.shape != samples.shape[:2]:
             raise ValueError("demand_bps must have shape [steps, users]")
@@ -75,19 +84,15 @@ def _policy(samples, noise_power_w, bandwidth_hz, hysteresis_db, trigger_steps, 
         if not (torch.isfinite(demand_bps) & (demand_bps >= 0)).all():
             raise ValueError("demand_bps must be finite and nonnegative")
 
-    try:
-        threshold = 10. ** ((min_rss_dbm - 30.) / 10.)
-        margin = 10. ** (hysteresis_db / 10.)
-    except OverflowError as exc:
-        raise ValueError("RSS threshold or hysteresis exceeds the power range") from exc
-    state = _Association(samples.shape[1], samples.device, threshold, margin, trigger_steps)
-    return state, demand_bps
+    return demand_bps
 
 
-def _metrics(serving, signal, other, num_tx, noise_power_w, bandwidth_hz, demand_bps):
+def _metrics(serving, signal, other, num_tx, noise_power_w, bandwidth_hz, demand_bps, previous=None):
     connected = serving >= 0
     handover = torch.zeros_like(connected)
     handover[1:] = connected[1:] & connected[:-1] & (serving[1:] != serving[:-1])
+    if previous is not None:
+        handover[0] = connected[0] & (previous >= 0) & (serving[0] != previous)
 
     row = serving.clamp_min(0)
     sinr = signal / (other + noise_power_w)
@@ -127,8 +132,9 @@ def simulate_mobility(
         raise ValueError("rss must have nonempty shape [steps, users, TX]")
     if rss.dtype not in (torch.float32, torch.float64) or not (torch.isfinite(rss) & (rss >= 0)).all():
         raise ValueError("rss must contain finite nonnegative float32 or float64 watts")
-    state, demand = _policy(rss, noise_power_w, bandwidth_hz, hysteresis_db, trigger_steps,
-                            min_rss_dbm, demand_bps)
+    state = _policy(rss.shape[1], rss.device, noise_power_w, bandwidth_hz, hysteresis_db,
+                    trigger_steps, min_rss_dbm)
+    demand = _demand(rss, demand_bps)
     best, winner = rss.max(-1)
     history = []
     for t in range(len(rss)):

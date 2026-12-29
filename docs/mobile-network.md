@@ -32,6 +32,30 @@ print("Attached users per site at the last step", result.user_count[-1].tolist()
 
 Tracks are world coordinates in metres with shape `[steps, users, 3]`. Provide equally spaced samples and keep user identities fixed. `trajectory_rss` returns received power in watts with shape `[steps, users, TX]`. Site order follows the scene or the full map's `tx_names`. The optional `powers_dbm` replaces all site powers for the run. Supply `[TX]` or `[steps, TX]`. Muting a site with `-torch.inf` removes its signal and interference. The scene, receiver registry and BVH remain unchanged.
 
+## Process a long route in time blocks
+
+Use `Network.iter_simulate` for direct paths with bounded history storage. This example reuses the scene, tracks and power schedule above. It counts handovers and records peak airtime while consuming each block. The trigger can start in one block and complete in another.
+
+```python
+net = rt.Network(scene)
+switches = torch.zeros(tracks.shape[1], dtype=torch.long, device=scene.device)
+peak = torch.zeros(len(net.sectors), dtype=scene.dtype, device=scene.device)
+for block in net.iter_simulate(
+    tracks, chunk_size=32, powers_dbm=power, tx_batch_size=128, point_batch_size=4096,
+    hysteresis_db=3., trigger_steps=3, min_rss_dbm=-95.,
+):
+    switches += block.handover.sum(0)
+    peak = torch.maximum(peak, block.load.amax(0))
+print("Handovers per user", switches.tolist())
+print("Peak airtime per sector", peak.tolist())
+```
+
+Each `MobilityResult` contains up to `chunk_size` consecutive steps (default 128). For 131 steps and a block size of 32 the last block contains three steps. A switch on its first step is counted against the preceding block's final serving site. Reattachment after an outage is excluded. To get global step indices, add the total number of steps already consumed to the block's local indices.
+
+The iterator keeps the serving site, challenger and trigger counter for each user. It stores per-user and per-sector histories for the current block, so history storage scales with `chunk_size × (users + sectors)`. `tx_batch_size` and `point_batch_size` separately limit the direct-link calculation at each step. Use `net.simulate(tracks, **options)` to return the full history in one result. Both interfaces run without gradients.
+
+The caller still supplies all input samples. For a GPU scene you can keep the track tensor, time-varying powers and optional `demand_bps` tensor on the CPU. The iterator moves slices to the scene device as needed. Shapes are checked at the start of iteration and invalid values raise an error when their block is reached. Keep inputs and the scene fixed during iteration. Retaining every output block also retains the full history.
+
 ## Choose a propagation source
 
 | Source for `rt.trajectory_rss` | Computation |
@@ -67,4 +91,4 @@ print("Peak airtime fraction by site", result.load.amax(0).tolist())
 - `user_count` counts attached users per site. Users with positive demand share airtime equally. With no demand tensor every attached user has a full buffer. A user's rate is bounded by its requested bits/s and its share of `bandwidth_hz * log2(1 + sinr)`. Unused airtime stays idle. `load` sums actual `airtime` per site. Both airtime and load are resource fractions.
 - `rate_bps` is an idealized Shannon estimate. This model omits queues, handover interruption, retransmissions, Doppler and small-scale fading. The separate `simulate_slots` block models scheduled PHY transmissions. Association and trigger decisions are discrete. Gradients through continuous link metrics hold those decisions fixed.
 
-The three-site Sionna RT 2.2.1 fixture checks static power, serving indices and SINR. Explicit time sequences check the local handover and load policies. Run `pytest python/tests/rt/test_trajectory.py python/tests/sys/test_mobility.py`.
+The three-site Sionna RT 2.2.1 fixture checks static power, serving indices and SINR. Explicit time sequences check the local handover and load policies, including switches at block boundaries. Run `pytest python/tests/rt/test_trajectory.py python/tests/rt/test_mobility_chunks.py python/tests/sys/test_mobility.py`.

@@ -80,3 +80,16 @@ class Network:
         from .mobility import simulate_tracks
 
         return simulate_tracks(self.scene, positions, **options)
+
+    def iter_simulate(self, positions, *, chunk_size=128, **options):
+        """Yield consecutive MobilityResult blocks of at most chunk_size steps.
+
+        Supply [steps, users, 3] tracks in metres and the same options as
+        simulate. Handover decisions continue across block boundaries.
+        Keep the scene and input tensors unchanged during iteration.
+        """
+        from .mobility import iter_simulate_tracks
+
+        if type(chunk_size) is not int or chunk_size < 1:
+            raise ValueError("chunk_size must be a positive integer")
+        return iter_simulate_tracks(self.scene, positions, chunk_size=chunk_size, **options)
