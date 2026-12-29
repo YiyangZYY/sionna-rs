@@ -7,15 +7,59 @@ differentiable PyTorch EM field calculator.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import torch
 
 from sionna_rs._ops.rt import path_solvers as _ps_ops
 from sionna_rs.rt.path_solvers.field_calculator import compute_fields
 from sionna_rs.rt.path_solvers.paths import Paths
+from sionna_rs.rt.radio_devices import Receiver, Transmitter
 
 
 class PathSolver:
-    """Computes propagation paths between all transmitters and receivers in a `Scene`."""
+    """Trace all links in a scene or select individual links with `solve_pairs`."""
+
+    def solve_pairs(
+        self, scene, pairs: Iterable[tuple[str, str]], **options,
+    ) -> dict[tuple[str, str], Paths]:
+        """Trace only the named (transmitter, receiver) pairs, in request order.
+
+        Pass the same keyword options as for a dense solve. Each result has
+        singleton RX and TX axes. A transmitter's own array takes precedence
+        over the scene default. All receivers share the scene RX array.
+        """
+        if isinstance(pairs, (str, bytes)):
+            raise TypeError("pairs must contain (transmitter, receiver) name pairs")
+        requested: list[tuple[str, str]] = []
+        by_tx: dict[Transmitter, dict[str, Receiver]] = {}
+        for pair in pairs:
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2 or not all(
+                isinstance(name, str) for name in pair
+            ):
+                raise TypeError("Each pair must contain a transmitter and receiver name")
+            source, target = pair
+            tx, rx = scene.get(source), scene.get(target)
+            if not isinstance(tx, Transmitter):
+                raise ValueError(f"Unknown transmitter {source!r}")
+            if not isinstance(rx, Receiver):
+                raise ValueError(f"Unknown receiver {target!r}")
+            if tx.array is None and scene.tx_array is None:
+                raise ValueError(f"Set an array for transmitter {source!r} or scene.tx_array")
+            receivers = by_tx.setdefault(tx, {})
+            if target in receivers:
+                raise ValueError(f"Duplicate pair {(source, target)}")
+            receivers[target] = rx
+            requested.append((source, target))
+
+        # One shoot-and-bounce pass per source, using the original scene BVH.
+        results = {}
+        for tx, receivers in by_tx.items():
+            array = tx.array if tx.array is not None else scene.tx_array
+            paths = self._solve(scene, [tx], list(receivers.values()), array, **options)
+            for target, link in zip(receivers, paths._by_receiver(), strict=True):
+                results[tx.name, target] = link
+        return {key: results[key] for key in requested}
 
     def __call__(
         self,
@@ -59,24 +103,39 @@ class PathSolver:
         seed : int, default 42
             Reserved for compatibility. The current solver is deterministic.
         """
+        txs = list(scene.transmitters.values())
+        rxs = list(scene.receivers.values())
+        if any(tx.array is not None and tx.array is not scene.tx_array for tx in txs):
+            raise NotImplementedError("Per-site arrays require PathSolver.solve_pairs or RadioMapSolver")
+        return self._solve(
+            scene, txs, rxs, scene.tx_array, max_depth=max_depth,
+            max_num_paths_per_src=max_num_paths_per_src, samples_per_src=samples_per_src,
+            synthetic_array=synthetic_array, los=los, specular_reflection=specular_reflection,
+            diffuse_reflection=diffuse_reflection, refraction=refraction, diffraction=diffraction,
+            seed=seed,
+        )
+
+    @staticmethod
+    def _solve(
+        scene, txs, rxs, tx_array, *, max_depth=3, max_num_paths_per_src=1_000_000,
+        samples_per_src=100_000, synthetic_array=True, los=True, specular_reflection=True,
+        diffuse_reflection=False, refraction=True, diffraction=False, seed=42,
+    ) -> Paths:
         if diffraction:
             raise NotImplementedError("PathSolver does not trace diffraction paths")
         if not synthetic_array:
             raise NotImplementedError("synthetic_array=False requires per-element ray tracing")
-        if len(scene.transmitters) == 0 or len(scene.receivers) == 0:
+        if not txs or not rxs:
             raise ValueError("Scene must contain at least one transmitter and one receiver")
-        if any(tx.array is not None and tx.array is not scene.tx_array
-               for tx in scene.transmitters.values()):
-            raise NotImplementedError("Per-site arrays are currently supported only by RadioMapSolver")
-        if scene.tx_array is None or scene.rx_array is None:
+        if tx_array is None or scene.rx_array is None:
             raise ValueError("Scene `tx_array` and `rx_array` must be set before calling PathSolver")
 
         tx_pos = torch.stack(
-            [tx.position.to(dtype=torch.float32, device=scene.device) for tx in scene.transmitters.values()],
+            [tx.position.to(dtype=torch.float32, device=scene.device) for tx in txs],
             dim=0,
         )
         rx_pos = torch.stack(
-            [rx.position.to(dtype=torch.float32, device=scene.device) for rx in scene.receivers.values()],
+            [rx.position.to(dtype=torch.float32, device=scene.device) for rx in rxs],
             dim=0,
         )
 
@@ -108,31 +167,23 @@ class PathSolver:
                     "interactions": torch.zeros((num_rx, num_tx, 0, 0), dtype=torch.int32, device=dev),
                     "valid": torch.zeros((num_rx, num_tx, 0), dtype=torch.bool, device=dev),
                 }
-            return compute_fields(
-                scene,
-                traced,
-                synthetic_array=synthetic_array,
+        else:
+            # Cap per-pair paths cleanly to avoid huge dense buffers when max_num_paths_per_src is huge.
+            max_paths_per_pair = min(int(max_num_paths_per_src), 4096)
+
+            traced = _ps_ops.trace_paths(
+                scene.bvh,
+                tx_pos,
+                rx_pos,
+                max_depth=max_depth,
                 num_samples=samples_per_src,
+                max_paths_per_pair=max_paths_per_pair,
+                los=los,
+                specular_reflection=specular_reflection,
+                diffuse_reflection=diffuse_reflection,
+                refraction=refraction,
             )
-
-        # Cap per-pair paths cleanly to avoid huge dense buffers when max_num_paths_per_src is huge.
-        max_paths_per_pair = min(int(max_num_paths_per_src), 4096)
-
-        traced = _ps_ops.trace_paths(
-            scene.bvh,
-            tx_pos,
-            rx_pos,
-            max_depth=max_depth,
-            num_samples=samples_per_src,
-            max_paths_per_pair=max_paths_per_pair,
-            los=los,
-            specular_reflection=specular_reflection,
-            diffuse_reflection=diffuse_reflection,
-            refraction=refraction,
-        )
         return compute_fields(
-            scene,
-            traced,
-            synthetic_array=synthetic_array,
-            num_samples=samples_per_src,
+            scene, traced, tx_list=txs, rx_list=rxs, tx_array=tx_array,
+            synthetic_array=synthetic_array, num_samples=samples_per_src,
         )

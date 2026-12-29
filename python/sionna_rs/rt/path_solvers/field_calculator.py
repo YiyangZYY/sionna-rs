@@ -67,11 +67,16 @@ def compute_fields(
     scene,
     traced: dict[str, Tensor],
     *,
+    tx_list=None,
+    rx_list=None,
+    tx_array=None,
     synthetic_array: bool = True,
     num_samples: int = 100_000,
 ) -> Paths:
     """Compute differentiable complex path gains, delays, angles, and Doppler shifts.
 
+    The TX and RX lists must follow the axes of the traced tensors. Omitted
+    lists and arrays use the scene defaults for dense solves.
     Fully vectorized over all valid paths across `(num_rx, num_tx, num_paths)`.
     For small path counts (`<= 256`) on CUDA without active autograd, evaluates
     the field math on CPU and transfers the packed outputs back to `scene.device`
@@ -90,12 +95,15 @@ def compute_fields(
     wavelength = scene.wavelength
     frequency = scene.frequency
 
-    tx_list = list(scene.transmitters.values())
-    rx_list = list(scene.receivers.values())
+    if tx_list is None:
+        tx_list = list(scene.transmitters.values())
+    if rx_list is None:
+        rx_list = list(scene.receivers.values())
+    if tx_array is None:
+        tx_array = scene.tx_array
     num_tx = len(tx_list)
     num_rx = len(rx_list)
 
-    tx_array = scene.tx_array
     rx_array = scene.rx_array
     num_tx_ant = tx_array.num_ant
     num_rx_ant = rx_array.num_ant

@@ -96,6 +96,28 @@ class Paths:
     def num_paths(self) -> int:
         return self.a[0].shape[4]
 
+    def _by_receiver(self):
+        """Yield views of each receiver, including its packed phase references."""
+        if self.num_rx == 1:
+            yield self
+            return
+        # Phase is packed in valid.nonzero() order. Split once for the group
+        # so selecting a link never takes a phase from a different receiver.
+        phases = [None] * self.num_rx
+        if self._propagation_phase is not None:
+            counts = self.valid.sum(dim=(1, 2)).tolist()
+            phases = self._propagation_phase.split(counts)
+        for i, phase in enumerate(phases):
+            row = slice(i, i + 1)
+            yield Paths(
+                a=(self.a[0][row], self.a[1][row]), tau=self.tau[row],
+                theta_t=self.theta_t[row], phi_t=self.phi_t[row],
+                theta_r=self.theta_r[row], phi_r=self.phi_r[row],
+                interactions=self.interactions[row], vertices=self.vertices[row],
+                objects=self.objects[row], valid=self.valid[row], doppler=self.doppler[row],
+                synthetic_array=self.synthetic_array, propagation_phase=phase,
+            )
+
     def _normalized_tau(self, normalize_delays: bool) -> Tensor:
         tau = self.tau
         if not normalize_delays or self.num_paths == 0:
