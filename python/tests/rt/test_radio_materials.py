@@ -123,7 +123,7 @@ def _random_orthonormal_frames(rng: np.random.Generator, n: int) -> np.ndarray:
 def test_zero_forbidden_imports():
     pkg_dir = Path(__file__).parents[2] / "sionna_rs" / "rt" / "radio_materials"
     py_files = sorted(pkg_dir.glob("*.py"))
-    assert len(py_files) == 7
+    assert len(py_files) == 8
 
     forbidden = {"mitsuba", "drjit", "sionna"}
     for path in py_files:

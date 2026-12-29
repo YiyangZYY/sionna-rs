@@ -12,6 +12,7 @@ from collections.abc import Iterable
 import torch
 
 from sionna_rs._ops.rt import path_solvers as _ps_ops
+from sionna_rs.rt.path_solvers.diffraction import append_diffraction
 from sionna_rs.rt.path_solvers.field_calculator import compute_fields
 from sionna_rs.rt.path_solvers.paths import Paths
 from sionna_rs.rt.radio_devices import Receiver, Transmitter
@@ -74,6 +75,8 @@ class PathSolver:
         refraction: bool = True,
         diffraction: bool = False,
         seed: int = 42,
+        *,
+        edge_diffraction: bool = False,
     ) -> Paths:
         """Compute propagation paths for `scene`.
 
@@ -99,7 +102,10 @@ class PathSolver:
         refraction : bool, default True
             Include transmission/refraction paths through thin slabs.
         diffraction : bool, default False
-            Edge diffraction is unavailable in the path solver.
+            Include direct TX to wedge to RX paths when max_depth is positive.
+            Diffraction does not chain with other surface interactions.
+        edge_diffraction : bool, default False
+            Also include open mesh boundaries. Requires diffraction=True.
         seed : int, default 42
             Reserved for compatibility. The current solver is deterministic.
         """
@@ -112,17 +118,19 @@ class PathSolver:
             max_num_paths_per_src=max_num_paths_per_src, samples_per_src=samples_per_src,
             synthetic_array=synthetic_array, los=los, specular_reflection=specular_reflection,
             diffuse_reflection=diffuse_reflection, refraction=refraction, diffraction=diffraction,
-            seed=seed,
+            seed=seed, edge_diffraction=edge_diffraction,
         )
 
     @staticmethod
     def _solve(
         scene, txs, rxs, tx_array, *, max_depth=3, max_num_paths_per_src=1_000_000,
         samples_per_src=100_000, synthetic_array=True, los=True, specular_reflection=True,
-        diffuse_reflection=False, refraction=True, diffraction=False, seed=42,
+        diffuse_reflection=False, refraction=True, diffraction=False, seed=42, edge_diffraction=False,
     ) -> Paths:
-        if diffraction:
-            raise NotImplementedError("PathSolver does not trace diffraction paths")
+        if not isinstance(diffraction, bool) or not isinstance(edge_diffraction, bool):
+            raise TypeError("diffraction and edge_diffraction must be bools")
+        if edge_diffraction and not diffraction:
+            raise ValueError("edge_diffraction requires diffraction=True")
         if not synthetic_array:
             raise NotImplementedError("synthetic_array=False requires per-element ray tracing")
         if not txs or not rxs:
@@ -139,8 +147,9 @@ class PathSolver:
             dim=0,
         )
 
-        # Fast-path for LoS-only (`max_depth == 0`): single GPU/CPU BVH any-hit query, zero CPU copies.
-        if max_depth == 0:
+        max_paths_per_pair = min(int(max_num_paths_per_src), 4096)
+        # The direct and single-wedge solvers do not need a ray launch.
+        if max_depth == 0 or (diffraction and not (specular_reflection or diffuse_reflection or refraction)):
             num_tx = tx_pos.shape[0]
             num_rx = rx_pos.shape[0]
             dev = scene.device
@@ -168,9 +177,6 @@ class PathSolver:
                     "valid": torch.zeros((num_rx, num_tx, 0), dtype=torch.bool, device=dev),
                 }
         else:
-            # Cap per-pair paths cleanly to avoid huge dense buffers when max_num_paths_per_src is huge.
-            max_paths_per_pair = min(int(max_num_paths_per_src), 4096)
-
             traced = _ps_ops.trace_paths(
                 scene.bvh,
                 tx_pos,
@@ -183,6 +189,8 @@ class PathSolver:
                 diffuse_reflection=diffuse_reflection,
                 refraction=refraction,
             )
+        if diffraction and max_depth > 0:
+            traced = append_diffraction(scene, traced, txs, rxs, max_paths_per_pair, edge_diffraction)
         return compute_fields(
             scene, traced, tx_list=txs, rx_list=rxs, tx_array=tx_array,
             synthetic_array=synthetic_array, num_samples=samples_per_src,

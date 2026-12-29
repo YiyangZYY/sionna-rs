@@ -114,5 +114,5 @@ def test_sparse_validation_before_tracing(monkeypatch):
         solver.solve_pairs(scene, [key, ("r", "r")])
     with pytest.raises(ValueError, match="Unknown receiver"):
         solver.solve_pairs(scene, [key, ("tx0", "missing")])
-    with pytest.raises(NotImplementedError, match="diffraction"):
-        solver.solve_pairs(scene, [key], diffraction=True)
+    with pytest.raises(ValueError, match="requires diffraction"):
+        solver.solve_pairs(scene, [key], edge_diffraction=True)

@@ -17,6 +17,7 @@ from sionna_rs.rt.constants import (
     InteractionType,
 )
 from sionna_rs.rt.path_solvers.paths import Paths
+from sionna_rs.rt.radio_materials.diffraction import diffraction_matrix
 from sionna_rs.rt.radio_materials.radio_material import (
     RadioMaterial,
     complex_relative_permittivity,
@@ -225,6 +226,9 @@ def compute_fields(
     # materials in ONE batched call (eliminates O(depths * materials) small-kernel overhead).
     e_rx_pols = [e.clone() for e in c_t_pols]
     if max_depth > 0:
+        if "wedge_nn" in traced:
+            wedge_nn = traced["wedge_nn"].to(vertices)[r_idx, t_idx, p_idx]
+            wedge_edge = traced["wedge_edge"].to(vertices)[r_idx, t_idx, p_idx]
         i_act_cpu = i_act.detach().cpu().numpy()
         o_act_cpu = o_act.detach().cpu().numpy()
         dop_act = dop_act + _interaction_speed(scene, o_act_cpu, i_act_cpu, seg_dirs) / wavelength
@@ -317,6 +321,13 @@ def compute_fields(
                     )
                     for tp in range(num_tx_pol):
                         e_rx_pols[tp] = _scatter_matmul(e_rx_pols[tp], sub, j_mat)
+                elif ity == int(InteractionType.DIFFRACTION):
+                    j_mat = diffraction_matrix(
+                        mat, k_i_sub, k_s_sub, n_sub, wedge_nn[sub], wedge_edge[sub],
+                        seg_lens[sub, 0], seg_lens[sub, 1], frequency,
+                    )
+                    for tp in range(num_tx_pol):
+                        e_rx_pols[tp] = _scatter_matmul(e_rx_pols[tp], sub, j_mat)
                 elif ity == int(InteractionType.REFRACTION):
                     j_mat = mat.eval_refraction(k_i_sub, n_sub, frequency=frequency).to(
                         dtype=dtype, device=device
@@ -339,6 +350,11 @@ def compute_fields(
     spread_spec = wavelength / (4.0 * PI * total_dist)
     spread_diff = wavelength / (4.0 * PI * first_len * last_len)
     spread = torch.where(is_diffuse & (num_bounces >= 1), spread_diff, spread_spec)  # [N]
+
+    if "wedge_nn" in traced:
+        diffracted = i_act[:, 0] == int(InteractionType.DIFFRACTION)
+        utd_range = (first_len * last_len * total_dist).sqrt()
+        spread = torch.where(diffracted, wavelength / (4.0 * PI * utd_range), spread)
 
     # Propagation phase + synthetic array phase offsets: [N, Ra, Ta]
     prop_phase = -k0 * total_dist  # [N]

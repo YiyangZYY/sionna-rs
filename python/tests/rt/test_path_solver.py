@@ -19,10 +19,9 @@ from sionna_rs.rt.path_solvers import PathSolver
 DEVICES = ["cpu"] + (["cuda:0"] if torch.cuda.is_available() else [])
 
 
-@pytest.mark.parametrize("option", [{"diffraction": True}, {"synthetic_array": False}])
-def test_path_solver_rejects_unsupported_propagation(option):
-    with pytest.raises(NotImplementedError, match=next(iter(option))):
-        PathSolver()(load_scene(scenes.empty), **option)
+def test_path_solver_rejects_per_element_tracing():
+    with pytest.raises(NotImplementedError, match="synthetic_array"):
+        PathSolver()(load_scene(scenes.empty), synthetic_array=False)
 
 
 @pytest.mark.parametrize("device", DEVICES)
