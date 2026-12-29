@@ -17,6 +17,7 @@ from sionna_rs.rt.antenna_pattern import IsoPattern
 from sionna_rs.rt.constants import PI
 from sionna_rs.rt.radio_map_solvers.angular_specular import accumulate_angular_specular
 from sionna_rs.rt.radio_map_solvers.budget import estimate_coverage
+from sionna_rs.rt.radio_map_solvers.diffraction import diffraction_gain
 from sionna_rs.rt.radio_map_solvers.mesh_radio_map import MeshRadioMap
 from sionna_rs.rt.radio_map_solvers.planar_radio_map import PlanarRadioMap
 from sionna_rs.rt.radio_map_solvers.coverage import CoverageAccumulator
@@ -24,6 +25,7 @@ from sionna_rs.rt.radio_map_solvers.coverage_map import CoverageMap
 from sionna_rs.rt.radio_map_solvers.precoding import element_gain, precoded_gain, tx_rotations
 from sionna_rs.rt.radio_map_solvers.specular import shoot_and_accumulate_planar
 from sionna_rs.rt.radio_map_solvers.transmitter_batches import transmitter_batches
+from sionna_rs.rt.utils.wedges import wedges
 
 
 def _measurement_grid(scene, measurement_surface, center, orientation, size, cell_size):
@@ -56,14 +58,17 @@ def _measurement_grid(scene, measurement_surface, center, orientation, size, cel
     return PlanarRadioMap(scene, center_t, ori_t, size_t, cs_t)
 
 
-def _los_tiles(scene, array, sites, positions, centers, weights, step):
+def _los_tiles(scene, array, sites, positions, centers, weights, step, *, los=True, geometry=None):
     """Compute geometry per batch and trace bounded groups of cell centers."""
     rotations = None
-    if weights is not None or not isinstance(array.antenna_pattern, IsoPattern):
+    if los and (weights is not None or not isinstance(array.antenna_pattern, IsoPattern)):
         rotations = tx_rotations(sites, positions)
     for start in range(0, len(centers), step):
         tile = slice(start, start + step)
-        yield tile, _los_gain(scene, array, rotations, positions, centers[tile], weights)
+        value = _los_gain(scene, array, rotations, positions, centers[tile], weights) if los else 0.
+        if geometry is not None:
+            value = value + diffraction_gain(scene, geometry, array, sites, centers[tile], weights)
+        yield tile, value
 
 
 def _los_gain(scene, tx_array, rotations, tx_pos_all, centers_flat, weights):
@@ -137,6 +142,8 @@ class RadioMapSolver:
         memory_budget: str | int | None = None,
         reflection_model: Literal["scalar", "jones"] = "scalar",
         transmission: bool = False,
+        diffraction: bool = False,
+        edge_diffraction: bool = False,
     ) -> PlanarRadioMap | MeshRadioMap | CoverageMap:
         """Compute a planar or mesh radio map for all transmitters in `scene`.
 
@@ -148,6 +155,9 @@ class RadioMapSolver:
         is disabled. Each hit counts once toward `max_depth`. The solver
         follows every enabled branch, so cost can grow exponentially.
         Set `los=False` to exclude direct paths. Mesh maps support LoS only.
+        With positive max_depth, diffraction=True adds single-wedge UTD
+        power at cell centers. Include open mesh boundaries with
+        edge_diffraction=True. Diffracted rays do not bounce or transmit.
         The launch lattice is deterministic. The seed controls only
         the random directions of diffuse reflections.
 
@@ -192,6 +202,11 @@ class RadioMapSolver:
             raise ValueError("reflection_model must be 'scalar' or 'jones'")
         if not isinstance(distributed, bool) or (distributed and output != "coverage"):
             raise ValueError("distributed=True requires output='coverage'")
+        if not isinstance(diffraction, bool) or not isinstance(edge_diffraction, bool):
+            raise TypeError("diffraction and edge_diffraction must be bools")
+        if edge_diffraction and not diffraction:
+            raise ValueError("edge_diffraction requires diffraction=True")
+        diffraction = diffraction and max_depth > 0
         if not isinstance(transmission, bool):
             raise TypeError("transmission must be a bool")
         if not isinstance(diffuse_reflection, bool):
@@ -216,9 +231,9 @@ class RadioMapSolver:
         if reflection_model == "jones" and legacy_refraction:
             raise NotImplementedError("Jones reflections require refraction=False")
         explicit = precoding_vec is not None and not isinstance(precoding_vec, str)
-        if explicit and (legacy_refraction or not (los or reflections or transmission or diffuse_reflection)):
+        if explicit and (legacy_refraction or not (los or reflections or transmission or diffuse_reflection or diffraction)):
             raise NotImplementedError("precoding_vec requires LoS or specular paths with refraction=False")
-        if measurement_surface is not None and max_depth > 0 and (specular_reflection or refraction or diffuse_reflection):
+        if measurement_surface is not None and max_depth > 0 and (specular_reflection or refraction or diffuse_reflection or diffraction):
             raise NotImplementedError("Mesh radio maps support LoS only. Set max_depth=0.")
         if len(scene.transmitters) == 0:
             raise ValueError("Scene must contain at least one transmitter")
@@ -261,15 +276,24 @@ class RadioMapSolver:
                 summary = CoverageAccumulator(num_cells, dtype=scene.dtype, device=scene.device)
             centers = rmap.cell_centers.reshape(-1, 3)
             stream_tiles = not full and not (reflections or transmission or diffuse_reflection)
-            cells = cell_batch_size or (4096 if stream_tiles else max(1, num_cells))
+            cells = cell_batch_size or (4096 if stream_tiles or diffraction else max(1, num_cells))
+            geometry = None
+            if diffraction:
+                geometry = getattr(scene, "_prepared_wedges", None)
+                if geometry is None:
+                    geometry = wedges(scene, edge_diffraction=edge_diffraction)
+                # Bound the number of visible paths evaluated by the field calculator.
+                cells = min(cells, max(1, 65536 // max(1, len(geometry.length))))
             for array, txs, indices, beams in transmitter_batches(scene, arrays, precoding_vec, step, distributed):
                 if not full:
                     powers = rmap.tx_powers.index_select(0, indices)[:, None]
                 if not stream_tiles:
                     gain = centers.new_zeros((len(txs), num_cells))
-                if los:
+                if los or diffraction:
                     positions = rmap.tx_positions.index_select(0, indices)
-                    for tile, value in _los_tiles(scene, array, txs, positions, centers, beams, cells):
+                    for tile, value in _los_tiles(
+                        scene, array, txs, positions, centers, beams, cells, los=los, geometry=geometry,
+                    ):
                         if stream_tiles:
                             summary.add_ordered_tile(value * powers, indices, tile)
                         else:
