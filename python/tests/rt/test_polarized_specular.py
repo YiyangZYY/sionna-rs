@@ -75,8 +75,9 @@ def test_two_bounces_keep_te_and_tm_distinct_and_average_unweighted_fields():
     coefficient = scene.wavelength ** 2 / (4 * math.pi * 5 * .2 ** 2 * .5)
     expected = torch.stack([tm, te]).abs().pow(4) * coefficient
     torch.testing.assert_close(run(2, torch.eye(2)), expected, rtol=1e-5, atol=0.)
-    with pytest.warns(UserWarning, match="element pattern"):
-        torch.testing.assert_close(run(2, None), expected.mean().expand(2), rtol=1e-5, atol=0.)
+    torch.testing.assert_close(run(2, "element"), expected.mean().expand(2), rtol=1e-5, atol=0.)
+    uniform = torch.full((2,), 2 ** -0.5, dtype=scene.dtype)
+    torch.testing.assert_close(run(2, None), run(2, uniform), rtol=1e-5, atol=0.)
 
 
 def test_jones_beam_orientation_and_material_gradients():

@@ -44,7 +44,7 @@ print("Cells served by east", int((trial.cell_ind == trial.tx_names.index("east"
 - `set_transmitters(positions, ...)` replaces the entire registry in row order. Supply positions in metres with shape `[T, 3]`. Names default to `tx0`, `tx1`, etc. Matching names keep their objects. Omitted fields reset to defaults.
 - `update_transmitters(names, ...)` changes only the supplied fields, in the order of the names. Omit names to update all sites. Use one scalar power in dBm or one per site. Positions, orientations (radians) and velocities (m/s) accept a shared three-vector or one row per site.
 - `temporary_transmitters` restores membership, order and original configuration references on exit, including exceptions. Use `replace=True` with positions for a temporary deployment. Assign through the API. In-place edits to saved tensors and array objects persist.
-- A site's `array` overrides `scene.tx_array` for radio maps. Reuse the same array object across like sites to batch them together. Use `arrays=[None]` to clear one override. Path and RCS solvers still require a common scene array.
+- A site's `array` overrides `scene.tx_array` for radio maps. Reuse the same array object across like sites to batch them together. Use `arrays=[None]` to clear one override. Dense path and RCS solvers still require a common scene array. [PathSolver.solve_pairs](sparse-paths.md) accepts per-site arrays for selected links.
 
 ## Choose the output
 
@@ -57,21 +57,23 @@ print("Cells served by east", int((trial.cell_ind == trial.tx_names.index("east"
 
 ### Beams, interference and limits
 
-- For matching port counts, use weights of shape `[antennas]` or `[transmitters, antennas]`, ordered by polarization then element. For different counts, map every TX name to its own vector. Element contributions combine coherently within each site. Weight norms affect transmitted power. Use unit norms to compare beams at fixed power. Without explicit weights a multi-element transmitter uses only its element pattern and emits a warning.
+- By default, `RadioMapSolver` and `trajectory_rss(scene, ...)` follow Sionna RT 2.2.1 and use equal in-phase weights of `1/sqrt(N)`. Each site counts its own N ports, including both polarizations. A four-element single-polarized array gains 6.02 dB at broadside and can have nulls off axis. A single port retains its element pattern.
+- To reproduce earlier element-only maps and tracks, pass `precoding_vec="element"`. When sampling a full map with `trajectory_rss`, select the beam when solving the map.
+- For matching port counts, use weights of shape `[antennas]` or `[transmitters, antennas]`, ordered by polarization then element. For different counts, map every TX name to its own vector. Element contributions combine coherently within each site. The solver uses explicit weights as supplied. Use unit norms to compare beams at fixed power.
 - Each transmitter is an independent co-channel source. SINR includes every other transmitter and thermal noise, including interference from other batches. The solver does not model phase synchronization across sites or joint transmission.
 - `cell_ind` chooses the highest RSS. `tx_association("path_gain")` ignores transmit powers. Both use -1 for uncovered cells and the first row for ties. To handle sites with no eligible samples on a full map, call `sample_positions(10, metric="rss", return_valid_counts=True)`. Empty rows contain NaN positions and -1 indices. The default two-result API raises for those sites.
 - Full maps retain solve-time transmitter positions, powers and thermal noise. `with_tx_powers_dbm` returns a new view with shared path gains. Set a site's power to `-torch.inf` to mute it. Recompute after changing beams, placement, frequency or geometry.
 
 ## Choose a reflection model
 
-For planar specular beams set `max_depth=1` or greater and `refraction=False`. Use `los=False` to isolate the reflected component. Mesh maps support direct paths only. Refracted and diffuse power remain unavailable.
+For planar specular beams set `max_depth=1` or greater and `refraction=False`. This also applies to default multi-port beams in scenes with geometry. Dual-polarized beams require `reflection_model="jones"`. Use `los=False` to isolate the reflected component. Mesh maps support direct paths only. Refracted and diffuse power remain unavailable.
 
 | `reflection_model` | Reflected beam model | Gradients on reflected power |
 | --- | --- | --- |
-| `"scalar"` (default) | Single-polarized explicit beams. The fused tracer applies scalar reflectivity evaluated at 45 degrees. | Beam weights and TX orientation |
+| `"scalar"` (default) | Single-polarized beams. The fused tracer applies scalar reflectivity evaluated at 45 degrees. | Beam weights and TX orientation |
 | `"jones"` | Single or dual polarization. Carry the complex electric field through each bounce and evaluate the material at the actual incidence angle. | Beam weights, TX orientation and differentiable material parameters |
 
-Both choices hold ray intersections and cell assignments fixed for differentiation. In Jones mode each ray starts with the coherently weighted element fields in the world polarization basis. After applying the Jones matrix at every hit, rays crossing the grid contribute power to their cells. Independent rays add in power. Without weights the solver averages the powers of the independent element polarizations. For compatibility, the unweighted default with `refraction=True` uses angle-dependent polarization-averaged reflection and warns that it omits refracted power.
+Both choices hold ray intersections and cell assignments fixed for differentiation. In Jones mode each ray starts with the coherently weighted element fields in the world polarization basis. After applying the Jones matrix at every hit, rays crossing the grid contribute power to their cells. Independent rays add in power. With `precoding_vec="element"`, Jones mode averages the powers of the independent element polarizations. For compatibility, the scalar model with `refraction=True` and either a single port or `precoding_vec="element"` uses angle-dependent polarization-averaged reflection and warns that it omits refracted power.
 
 ```python
 import torch

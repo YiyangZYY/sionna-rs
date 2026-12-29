@@ -48,6 +48,29 @@ def test_shared_beam_rotates_with_transmitter():
     torch.testing.assert_close(gain / friis, torch.tensor([2., 4.]))
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=gpu)])
+def test_default_beam_normalizes_each_array_across_maps_and_tracks(device):
+    scene = rt.Scene(device=device)
+    scene.tx_array = rt.PlanarArray(1, 4, device=device)
+    scene.set_transmitters([[0., float(i), 3.] for i in range(5)])
+    scene.update_transmitters(["tx1"], arrays=rt.PlanarArray(1, 1, device=device))
+    scene.update_transmitters(["tx3"], arrays=rt.PlanarArray(1, 2, polarization="VH", device=device))
+    beams = {f"tx{i}": torch.full((n,), n ** -0.5) for i, n in enumerate([4, 1, 4, 4, 4])}
+    grid = dict(center=[10., 0., 1.5], size=[4., 2.], cell_size=[1., 1.], max_depth=0)
+    batches = dict(tx_batch_size=2, cell_batch_size=3)
+    solver = rt.RadioMapSolver()
+    expected = solver(scene, **grid, precoding_vec=beams)
+    actual = solver(scene, **grid, **batches)
+    torch.testing.assert_close(actual.rss, expected.rss, rtol=1e-5, atol=0.)
+    coverage = solver(scene, **grid, **batches, output="coverage")
+    torch.testing.assert_close(coverage.rss, expected.rss.amax(0), rtol=1e-5, atol=0.)
+    tracks = rt.trajectory_rss(scene, actual.cell_centers, tx_batch_size=2, point_batch_size=3)
+    torch.testing.assert_close(tracks, expected.rss.movedim(0, -1), rtol=1e-5, atol=0.)
+    legacy = solver(scene, **grid, precoding_vec="element")
+    tracks = rt.trajectory_rss(scene, actual.cell_centers, precoding_vec="element")
+    torch.testing.assert_close(tracks, legacy.rss.movedim(0, -1), rtol=1e-5, atol=0.)
+
+
 def test_polarization_major_ports_and_orthogonal_fields():
     scene = _scene()
     scene.tx_array = rt.PlanarArray(num_rows=1, num_cols=2, polarization="VH")
@@ -85,9 +108,12 @@ def test_mesh_uses_the_same_array_factor():
     factor = 2 + 2 * torch.cos(math.pi * diff[:, 1] / dist)
     friis = (scene.wavelength / (4 * math.pi * dist)) ** 2
     torch.testing.assert_close(result.path_gain[0] / friis, factor)
+    default = rt.RadioMapSolver()(scene, measurement_surface=surface, max_depth=0)
+    torch.testing.assert_close(default.path_gain[0] / friis, factor / 2)
 
 
 @pytest.mark.parametrize("weights, error", [
+    ("unknown", ValueError),
     (torch.ones(3), ValueError),
     (torch.ones(1, 2), ValueError),
     (torch.ones(2, 2, 1), ValueError),
@@ -105,6 +131,15 @@ def test_invalid_precoding(weights, error):
 def test_rejects_non_los_precoding(options):
     with pytest.raises(NotImplementedError, match="precoding_vec"):
         rt.RadioMapSolver()(_scene(), precoding_vec=torch.ones(2), **options)
+
+
+def test_default_beam_matches_sionna_rt():
+    ref = pytest.importorskip("sionna.rt")
+    scene, oracle = _scene(), _scene(ref)
+    for source in (scene, oracle):
+        source.transmitters["tx0"].orientation = [math.pi / 2, 0., 0.]
+    expected = torch.from_numpy(_map(oracle, None, ref).path_gain.numpy())
+    torch.testing.assert_close(_map(scene, None).path_gain, expected, rtol=.05, atol=0.)
 
 
 def test_per_tx_beams_match_sionna_rt():

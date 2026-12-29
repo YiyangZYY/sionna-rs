@@ -117,7 +117,9 @@ class RadioMapSolver:
         specular_reflection: bool = True,
         diffuse_reflection: bool = False,
         refraction: bool = True,
-        precoding_vec: Tensor | tuple[Tensor, Tensor] | list[Tensor] | Mapping[str, Tensor] | None = None,
+        precoding_vec: (
+            Tensor | tuple[Tensor, Tensor] | list[Tensor] | Mapping[str, Tensor] | Literal["element"] | None
+        ) = None,
         seed: int = 42,
         *,
         tx_batch_size: int | None = None,
@@ -145,9 +147,11 @@ class RadioMapSolver:
 
         Beams may be a shared vector, a matrix of rows in scene order, a
         real/imaginary pair of tensors, or a mapping from TX names to vectors
-        with site-specific port counts. Ports are polarization-major. No
-        normalization or conjugation is applied. With no weights, only the
-        element pattern contributes. Reflected beams require a planar grid
+        with site-specific port counts. Ports are polarization-major. Supplied
+        weights are used as given. By default, each site uses equal in-phase
+        weights of 1/sqrt(N) across its N ports, including both polarizations.
+        Use `precoding_vec="element"` for the element pattern alone.
+        Reflected beams require a planar grid
         and `refraction=False`. The default scalar beam model uses a single
         polarization and fixed 45-degree reflectivity. Set
         `reflection_model="jones"` to propagate single- or dual-polarized
@@ -169,7 +173,8 @@ class RadioMapSolver:
         reflections = max_depth > 0 and specular_reflection and samples_per_tx > 0
         if reflection_model == "jones" and max_depth > 0 and refraction:
             raise NotImplementedError("Jones reflections require refraction=False")
-        if precoding_vec is not None and ((max_depth > 0 and refraction) or (not los and not reflections)):
+        explicit = precoding_vec is not None and not isinstance(precoding_vec, str)
+        if explicit and ((max_depth > 0 and refraction) or (not los and not reflections)):
             raise NotImplementedError("precoding_vec requires LoS or specular paths with refraction=False")
         if measurement_surface is not None and max_depth > 0 and (specular_reflection or refraction):
             raise NotImplementedError("Mesh radio maps support LoS only. Set max_depth=0.")
@@ -178,7 +183,16 @@ class RadioMapSolver:
         arrays = [tx.array if tx.array is not None else scene.tx_array for tx in scene.transmitters.values()]
         if any(array is None for array in arrays):
             raise ValueError("Set scene.tx_array or supply an array for every transmitter")
-        if reflection_model == "scalar" and precoding_vec is not None and reflections and any(
+        uniform_reflections = (
+            precoding_vec is None and reflections and bool(scene.objects)
+            and any(array.num_ant > 1 for array in arrays)
+        )
+        if uniform_reflections and refraction:
+            raise NotImplementedError(
+                "The default multi-port beam requires refraction=False for reflected maps. "
+                "Use max_depth=0 for LoS or precoding_vec='element' for the element pattern alone."
+            )
+        if reflection_model == "scalar" and reflections and (explicit or uniform_reflections) and any(
             len(array.antenna_pattern.patterns) != 1 for array in arrays
         ):
             raise NotImplementedError(
@@ -191,12 +205,6 @@ class RadioMapSolver:
             warnings.warn(
                 "RadioMapSolver omits refracted paths. Only the requested LoS and "
                 "specular contributions are included.", UserWarning, stacklevel=2,
-            )
-        if precoding_vec is None and any(array.num_ant > 1 for array in arrays):
-            warnings.warn(
-                "RadioMapSolver uses the element pattern only. The map omits coherent "
-                "transmit array gain and cannot predict beamforming coverage.",
-                UserWarning, stacklevel=2,
             )
 
         full = output == "full"

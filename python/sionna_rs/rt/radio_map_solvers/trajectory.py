@@ -7,8 +7,6 @@ outside the measurement plane count as outages, including height changes.
 
 from __future__ import annotations
 
-import warnings
-
 import torch
 from torch import Tensor
 
@@ -49,9 +47,6 @@ def _direct(scene, points, gains, precoding_vec, tx_batch, point_batch):
     arrays = [tx.array if tx.array is not None else scene.tx_array for tx in txs]
     if any(array is None for array in arrays):
         raise ValueError("Set scene.tx_array or supply an array for every transmitter")
-    if precoding_vec is None and any(array.num_ant > 1 for array in arrays):
-        warnings.warn("Without precoding_vec, trajectory_rss uses the element pattern only.",
-                      UserWarning, stacklevel=3)
     for array, sites, indices, beams in transmitter_batches(scene, arrays, precoding_vec, tx_batch, False):
         origins = torch.stack([tx.position.to(points) for tx in sites])
         for tile, values in _los_tiles(scene, array, sites, origins, points, beams, point_batch):
@@ -91,7 +86,9 @@ def trajectory_rss(
 
     Supply positions in metres as [steps, users, 3]. With a Scene, compute
     LoS at each point using its existing BVH and the same beam conventions
-    as RadioMapSolver. With a full PlanarRadioMap, sample each containing
+    as RadioMapSolver. Equal in-phase weights of 1/sqrt(N) per port are
+    the default. Use precoding_vec="element" for the element pattern alone.
+    With a full PlanarRadioMap, sample each containing
     cell including any reflected power. The grid includes its lower edges
     and excludes its upper edges. Off-plane and out-of-grid samples give
     zero watts. Cell selection has no position gradients.

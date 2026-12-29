@@ -48,6 +48,19 @@ def test_single_reflected_ray_uses_departure_not_arrival(device):
 
 
 @torch.no_grad()
+def test_default_reflected_beam_and_unsupported_models():
+    scene = _scene()
+    with pytest.raises(NotImplementedError, match="refraction=False"):
+        rt.RadioMapSolver()(scene, max_depth=1)
+    uniform = torch.full((2,), 2 ** -0.5)
+    torch.testing.assert_close(_reflected(scene, None), _reflected(scene, uniform), rtol=1e-5, atol=0.)
+    scene.tx_array = rt.PlanarArray(1, 1, polarization="VH")
+    with pytest.raises(NotImplementedError, match="single-polarized"):
+        _reflected(scene, None)
+    assert _reflected(scene, "element").item() > 0.
+
+
+@torch.no_grad()
 def test_element_pattern_and_explicit_unit_weight_share_launch_direction():
     scene = _scene()
     scene.tx_array = rt.PlanarArray(num_rows=1, num_cols=1)

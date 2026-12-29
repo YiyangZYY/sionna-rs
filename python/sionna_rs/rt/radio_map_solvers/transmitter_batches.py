@@ -4,7 +4,7 @@ from collections.abc import Mapping
 
 import torch
 
-from sionna_rs.rt.radio_map_solvers.precoding import named_weights, precoding_weights
+from sionna_rs.rt.radio_map_solvers.precoding import default_beam, named_weights, precoding_weights
 
 
 def transmitter_batches(scene, arrays, precoding_vec, batch_size, distributed):
@@ -24,6 +24,9 @@ def transmitter_batches(scene, arrays, precoding_vec, batch_size, distributed):
     if named:
         if set(precoding_vec) != set(sites):
             raise ValueError("precoding_vec must provide a beam for every transmitter name and no others")
+    elif isinstance(precoding_vec, str):
+        if precoding_vec != "element":
+            raise ValueError("The only string accepted for precoding_vec is 'element'")
     elif precoding_vec is not None:
         common = precoding_weights(scene, precoding_vec, arrays)
 
@@ -32,6 +35,7 @@ def transmitter_batches(scene, arrays, precoding_vec, batch_size, distributed):
         groups.setdefault(array, []).append(i)
 
     for array, rows in groups.items():
+        uniform = default_beam(scene, array) if precoding_vec is None else None
         # Validate all named beams on every rank before the collective.
         group_weights = None
         if named:
@@ -42,7 +46,9 @@ def transmitter_batches(scene, arrays, precoding_vec, batch_size, distributed):
             selected = [rows[j] for j in offsets]
             indices = torch.tensor(selected, dtype=torch.long, device=scene.device)
             weights = None
-            if group_weights is not None:
+            if uniform is not None:
+                weights = uniform.expand(len(selected), -1)
+            elif group_weights is not None:
                 weights = group_weights.index_select(0, indices.new_tensor(offsets))
             elif common is not None:
                 weights = common.index_select(0, indices)

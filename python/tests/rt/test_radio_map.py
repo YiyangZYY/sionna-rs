@@ -84,12 +84,18 @@ def test_planar_radio_map_los_matches_friis_and_sionna(device):
     plt.close(fig)
 
 
-def test_multiple_tx_elements_warn_about_missing_array_gain():
-    scene = load_scene(scenes.empty)
-    scene.tx_array = PlanarArray(num_rows=1, num_cols=2, pattern="iso", polarization="V")
-    scene.add(Transmitter("tx", position=[0., 0., 5.]))
-    with pytest.warns(UserWarning, match="beamforming"):
-        RadioMapSolver()(scene, max_depth=0)
+@pytest.mark.parametrize("device", DEVICES)
+def test_four_port_default_beam_gives_six_db_broadside(device):
+    scene = load_scene(scenes.empty, device=device)
+    scene.tx_array = PlanarArray(1, 4, pattern="iso", polarization="V", device=device)
+    scene.add(Transmitter("tx", position=[0., 0., 1.5], device=device))
+    grid = dict(center=[10., 0., 1.5], size=[1., 1.], cell_size=[1., 1.], max_depth=0)
+    solver = RadioMapSolver()
+    gain = solver(scene, **grid).path_gain
+    element = solver(scene, **grid, precoding_vec="element").path_gain
+    explicit = solver(scene, **grid, precoding_vec=torch.full((4,), .5)).path_gain
+    torch.testing.assert_close(gain, explicit, rtol=1e-6, atol=0.)
+    assert (10 * torch.log10(gain / element)).item() == pytest.approx(6.0206)
 
 
 @pytest.mark.parametrize("device", DEVICES)

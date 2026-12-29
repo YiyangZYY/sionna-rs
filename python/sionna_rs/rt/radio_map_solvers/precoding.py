@@ -14,6 +14,18 @@ from sionna_rs.rt.utils.geometry import rotation_matrix, theta_phi_from_unit_vec
 from sionna_rs.rt.utils.misc import _complex_dtype_for
 
 
+def default_beam(scene, array) -> Tensor | None:
+    """Sionna RT's equal in-phase weights, normalized over all polarization ports."""
+    count = array.num_ant
+    if count == 0:
+        raise ValueError("The default precoding_vec needs at least one TX port")
+    if count == 1:
+        # A single unit-weight port has exactly the element's power pattern.
+        return None
+    return torch.full((count,), count ** -0.5, dtype=_complex_dtype_for(scene.dtype),
+                      device=scene.device)
+
+
 def _complex_weights(scene, precoding_vec) -> Tensor:
     if isinstance(precoding_vec, (tuple, list)):
         if len(precoding_vec) != 2:
