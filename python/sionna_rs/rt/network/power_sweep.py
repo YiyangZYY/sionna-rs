@@ -13,7 +13,8 @@ from ..radio_map_solvers.budget import estimate_coverage
 from ..radio_map_solvers.coverage import CoverageAccumulator
 from ..radio_map_solvers.coverage_map import CoverageMap
 from ..radio_map_solvers.radio_map_solver import RadioMapSolver
-from .sites import expand_sites
+from .retrace import DirectSnapshot
+from .sites import expand_sites, sector_azimuths
 
 
 def _subset(scene, names, rows, beam):
@@ -28,10 +29,10 @@ def _subset(scene, names, rows, beam):
 
 
 class PowerSweep:
-    """Frozen power-only experiment, one solve per proposed deployment.
+    """Frozen deployment experiment, one solve per proposed change.
 
-    Every solve starts from the original powers. Rebuild the sweep to
-    change geometry, antenna settings, the grid or a fixed transmitter.
+    Every solve starts from the prepared configuration. Rebuild the sweep
+    to change the scene geometry, antenna arrays, grid or fixed sites.
     """
 
     @torch.no_grad()
@@ -84,6 +85,9 @@ class PowerSweep:
                                 result.rss.flatten(), result.interference.flatten())
         part, beam = _subset(scene, self._names, rows, precoding_vec)
         self._grid = solver(part, precoding_vec=beam, output="full", **options)
+        self._direct = None
+        if options["max_depth"] == 0 and options.get("los", True):
+            self._direct = DirectSnapshot(part, beam)
         self._batch = options["tx_batch_size"] or 16
         self._tile = options["cell_batch_size"] or 4096
         self._vectors = self._grid.to_world[:, :2].T * self._grid.cell_size[:, None]
@@ -98,33 +102,67 @@ class PowerSweep:
         gain = self._grid.path_gain
         return gain.numel() * gain.element_size()
 
-    @torch.no_grad()
-    def solve(self, powers_dbm: Mapping[str, float] | None = None) -> CoverageMap:
-        """Evaluate overrides in dBm. Pass -inf to mute a site or sector."""
-        if powers_dbm is None:
-            powers_dbm = {}
-        if not isinstance(powers_dbm, Mapping):
-            raise TypeError("powers_dbm must map site or sector names to scalar dBm")
+    def _expand(self, values, field):
+        if values is None:
+            return {}
+        if not isinstance(values, Mapping):
+            raise TypeError(f"{field} must map site or sector names to values")
         changes = {}
-        for name, power in powers_dbm.items():
+        for name, value in values.items():
             for label in expand_sites(self._sites, [name]):
                 if label not in self._editable or label in changes:
                     raise ValueError(f"Unknown, fixed or repeated sector {label!r}")
-                changes[label] = power
-        grid = self._grid.with_tx_powers_dbm(changes)
+                changes[label] = value
+        return changes
+
+    @torch.no_grad()
+    def solve(self, powers_dbm: Mapping[str, float] | None = None, *,
+              positions=None, azimuth_deg=None, downtilt_deg=None, beams=None) -> CoverageMap:
+        """Evaluate changes from the original snapshot, keyed by site or sector.
+
+        A power of -inf dBm mutes a transmitter. On direct maps, override
+        XYZ positions in metres, absolute sector angles in degrees or
+        per-port beam vectors. A site-level azimuth sets its first sector
+        and keeps equal sector spacing.
+        """
+        grid = self._grid.with_tx_powers_dbm(self._expand(powers_dbm, "powers_dbm"))
+        moved = self._expand(positions, "positions")
+        yaw = self._expand(azimuth_deg, "azimuth_deg")
+        tilt = self._expand(downtilt_deg, "downtilt_deg")
+        weights = self._expand(beams, "beams")
         gain = grid.path_gain.flatten(1)
         summary = CoverageAccumulator(gain.shape[1], dtype=gain.dtype, device=gain.device)
         if self._background is not None:
             summary.seed(*self._background)
-        for start in range(0, len(gain), self._batch):
-            rows = slice(start, start + self._batch)
-            for offset in range(0, gain.shape[1], self._tile):
-                tile = slice(offset, offset + self._tile)
-                powers = gain[rows, tile] * grid.tx_powers[rows, None]
-                summary.add_ordered_tile(powers, self._rows[rows], tile)
+        locations = self._positions.clone()
+        changed = []
+        if moved or yaw or tilt or weights:
+            if self._direct is None:
+                raise ValueError("Retracing selected sectors requires max_depth=0 and los=True")
+            for name in (azimuth_deg or {}):
+                sectors = self._sites.get(name, ())
+                if len(sectors) > 1:
+                    angles = sector_azimuths(self._direct.scene, azimuth_deg[name], len(sectors))
+                    yaw.update(zip(sectors, angles, strict=True))
+            changed = self._direct.accumulate(
+                summary, grid, self._rows, locations, self._batch, self._tile,
+                moved=moved, yaw=yaw, tilt=tilt, beams=weights,
+            )
+
+        # Read only contiguous runs of unchanged layers. Never duplicate a
+        # [TX, cells] gain stack just to replace a few rows.
+        start = 0
+        for stop in [*changed, len(gain)]:
+            for row in range(start, stop, self._batch):
+                rows = slice(row, min(row + self._batch, stop))
+                for offset in range(0, gain.shape[1], self._tile):
+                    tile = slice(offset, offset + self._tile)
+                    powers = gain[rows, tile] * grid.tx_powers[rows, None]
+                    summary.add_ordered_tile(powers, self._rows[rows], tile)
+            start = stop + 1
         values = summary.finish(grid.thermal_noise_power)
         shape = grid.cell_centers.shape[:-1]
-        return CoverageMap(self._names, self._positions.clone(), grid.cell_centers.clone(),
+        return CoverageMap(self._names, locations, grid.cell_centers.clone(),
                            *(v.reshape(shape) for v in values),
                            cell_vectors=self._vectors.clone(),
                            thermal_noise_power=grid.thermal_noise_power)

@@ -59,6 +59,16 @@ def run(args):
     for field in ("cell_ind", "rss", "interference", "sinr"):
         torch.testing.assert_close(getattr(fresh, field), getattr(replay, field), atol=1e-14, rtol=2e-5)
 
+    # Change geometry and bearing on only one of the two adjustable sites.
+    trial = dict(positions={"site1": [15., 1., 10.]}, azimuth_deg={"site1": 45.})
+    with net.scene.temporary_transmitters():
+        net.sites["site1"].update(position=[15., 1., 10.], azimuth_deg=45.)
+        fresh, results["move_all"] = measure(lambda: net.coverage(**options), args.repeats, cuda)
+    sweep.solve(**trial)
+    moved, results["move_one"] = measure(lambda: sweep.solve(**trial), args.repeats, cuda)
+    for field in ("cell_ind", "rss", "interference", "sinr", "tx_positions"):
+        torch.testing.assert_close(getattr(fresh, field), getattr(moved, field), atol=1e-14, rtol=2e-5)
+
     def simulate():
         return net.simulate(tracks, trigger_steps=2)
 

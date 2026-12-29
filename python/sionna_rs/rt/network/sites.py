@@ -26,16 +26,28 @@ class Site:
     def power_dbm(self, value):
         self.update(power_dbm=value)
 
-    def update(self, *, power_dbm=None, position=None, downtilt_deg=None) -> None:
+    def update(self, *, power_dbm=None, position=None, azimuth_deg=None, downtilt_deg=None) -> None:
         orientation = None
-        if downtilt_deg is not None:
+        if downtilt_deg is not None or azimuth_deg is not None:
             orientation = torch.stack([self.scene.get(n).orientation for n in self.names])
+        if azimuth_deg is not None:
+            orientation[:, 0] = sector_azimuths(self.scene, azimuth_deg, len(self.names)).deg2rad()
+        if downtilt_deg is not None:
             orientation[:, 1] = torch.deg2rad(_column(self.scene, downtilt_deg, len(self.names)))
         self.scene.update_transmitters(self.names, orientations=orientation, powers_dbm=power_dbm,
                                        positions=position)
 
     def mute(self) -> None:
         self.update(power_dbm=-torch.inf)
+
+
+def sector_azimuths(scene, first, count):
+    """Set the first sector's absolute bearing and space the rest uniformly."""
+    angle = _tensor(scene, first, "azimuth_deg")
+    if angle.ndim:
+        raise ValueError("Site azimuth_deg must be a scalar in degrees")
+    offsets = torch.arange(count, dtype=scene.dtype, device=scene.device) * (360. / count)
+    return (angle + offsets).remainder(360.)
 
 
 def _column(scene, values, count, field="angles"):

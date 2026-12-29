@@ -48,7 +48,7 @@ not check building penetration or antenna placement.
 
 ```python
 net.sites["east"].power_dbm += 3
-net.sites["west"].update(position=[-32., 0., 16.], downtilt_deg=8.)
+net.sites["west"].update(position=[-32., 0., 16.], azimuth_deg=15., downtilt_deg=8.)
 net.sectors["east/0"].power_dbm = 28.
 updated = net.coverage(**grid)
 ```
@@ -66,7 +66,7 @@ south,0,-45,15,30,270,5
 ## Choose what to keep
 
 - `net.coverage(**grid)` traces the current deployment once. The default is direct paths only. The result stores serving indices, RSS, aggregate interference and SINR.
-- `net.prepare(editable, **grid)` freezes a planar experiment. It retains gain layers for the selected sectors plus a best-server summary of all fixed sectors. Each `solve` starts with the original powers. Muting the winner exposes the next strongest signal. All other powers still count as interference. Changing position, tilt, beam, frequency, noise or a fixed site requires a new sweep. Replaying a sweep never changes the live scene.
+- `net.prepare(editable, **grid)` freezes a planar experiment. It retains gain layers for the selected sectors plus a best-server summary of all fixed sectors. Each `solve` starts with the original powers. Muting the winner exposes the next strongest signal. All other powers still count as interference. Rebuild the sweep after changing scene geometry, antenna arrays, frequency, noise, the measurement grid or a fixed site. Replaying a sweep never changes the live scene.
 - Use [full maps](multi-tx.md) to inspect individual interferers or compute gradients. Use [selected path pairs](sparse-paths.md) to obtain channels for named links.
 
 For the optional `memory_budget`, specify a planar `size` with `max_depth=0`.
@@ -78,6 +78,48 @@ scratch batch. Explicit batch sizes take precedence. The estimate includes
 grid state, TX metadata and per-ray temporaries. Leave headroom for the
 scene, BVH, allocator reservations, driver and other processes. This is a
 planning estimate and cannot guarantee that a particular allocation succeeds.
+
+## Retrace only the sectors that changed
+
+For a direct-path sweep (`max_depth=0`, `los=True`), use site or sector
+names to override a deployment. The prepared experiment above still has
+the original east and west sites even after the live scene edits.
+
+```python
+trial = sweep.solve(
+    {"west/1": 28.},
+    positions={"west": [-32., 0., 16.]},
+    azimuth_deg={"west": 15.},
+    downtilt_deg={"west/0": 8.},
+)
+print(trial.explain([0., 0., 1.5]))
+```
+
+Site azimuth sets the bearing of sector zero and spaces the other sectors
+equally. A sector angle applies to just that antenna. Power-only changes
+reuse cached gains. A position, angle or beam override recomputes direct
+links for that sector on the original BVH. The remaining gain layers and
+aggregate interference from fixed sites are reused. Each trial starts
+from the prepared snapshot. Include all desired changes in one call.
+
+For a beam override, supply a vector with one weight per antenna port.
+Here the second port lags the first by a quarter cycle.
+
+```python
+import torch
+from sionna_rs import rt
+
+pair = sn.Network()
+pair.add_sites([[-20., 0., 10.], [20., 0., 10.]], names=["a", "b"],
+               arrays=rt.PlanarArray(1, 2))
+steering = pair.prepare("a", **grid)
+steered = steering.solve(beams={"a": torch.tensor([1., -1j]) / 2**.5})
+```
+
+For maps with reflected or transmitted paths, a sweep supports power
+changes only. Prepare a new sweep for a different position, tilt or beam.
+Leave custom antenna pattern functions and their captured state unchanged
+while using a snapshot.
 
 ## Plot changes on existing axes
 
@@ -127,5 +169,6 @@ allocation accounts for all users across tile boundaries.
 The result uses the [SYS mobility model](mobile-network.md). Columns of
 `result.load` and `result.user_count` follow `list(net.sectors)`. Optional
 `powers_dbm` has shape `[TX]` or `[steps, TX]` in that order. Optional
-`demand_bps` has shape `[steps, users]`. For individual link powers or
+`demand_bps` has shape `[steps, users]`. For long runs, [iterate over time blocks](mobile-network.md#process-a-long-route-in-time-blocks)
+with `net.iter_simulate` to bound history storage. For individual link powers or
 sampling a full reflected map, use `rt.trajectory_rss`.
