@@ -1,54 +1,68 @@
-"""Angle-dependent specular reflection or slab transmission on planar maps.
+"""Angle-dependent reflection, scattering and slab transmission on planar maps.
 
 Follows Sionna RT 2.2.1's `sionna/rt/radio_map_solvers/radio_map_solver.py`
 and `planar_radio_map.py`. Ray hits and grid membership are discrete. Each
 material acts on a four-real-component Jones field in the world basis.
 """
 
+from typing import NamedTuple
+
 import torch
 from torch import Tensor
 
 from sionna_rs.rt.antenna_pattern import antenna_pattern_to_world_implicit
 from sionna_rs.rt.constants import PI
+from sionna_rs.rt.radio_map_solvers.diffuse import hemisphere, scatter
 from sionna_rs.rt.radio_map_solvers.precoding import array_weights, element_gain
 from sionna_rs.rt.utils.fibonacci import fibonacci_lattice
 from sionna_rs.rt.utils.geometry import rotation_matrix
 
 
-def _launch(tx_array, rotation: Tensor, dirs: Tensor, weights: Tensor | None) -> Tensor:
-    """Launch [rays, 4, patterns] independent fields, or one coherent field."""
-    patterns = tx_array.antenna_pattern.patterns
-    fields = torch.stack([
-        antenna_pattern_to_world_implicit(pattern, rotation, dirs, "out")
-        for pattern in patterns
-    ], dim=-1)
-    if weights is None:
-        return fields
+class _Hit(NamedTuple):
+    """All surviving rays at one depth with the same interaction history."""
 
-    # Specular Jones matrices are complex-linear. Applying the complex beam
-    # coefficients once at launch is equivalent to combining at each cell.
-    beam = array_weights(tx_array, (dirs @ rotation)[None], weights[None])[0]
-    complex_fields = torch.complex(fields[:, :2], fields[:, 2:])
-    combined = (complex_fields * beam[:, None]).sum(-1, keepdim=True)
-    return torch.cat((combined.real, combined.imag), dim=1)
+    points: Tensor
+    dirs: Tensor
+    objects: Tensor
+    normals: Tensor
+    field: Tensor
+    beam: Tensor | None
+    solid_angle: float
+    depth: int
 
 
-def _interact(scene, objects, dirs, normals, incoming, polarized, transmission):
-    """Apply a per-ray material response at the actual angle of incidence."""
-    outgoing = torch.zeros_like(incoming)
-    for oid in objects.unique().tolist():
+def _interact(scene, hit, directions, event, polarized):
+    """Apply one material response per ray at the actual angle of incidence."""
+    outgoing = torch.zeros_like(hit.field)
+    for oid in hit.objects.unique().tolist():
         mat = scene._material_per_object[oid]
         if mat is None:
             continue
-        hit = objects == oid
-        evaluate = mat.eval_refraction if transmission else mat.eval_reflection
-        jones = evaluate(dirs[hit], normals[hit], frequency=scene.frequency).to(dirs)
+        rows = hit.objects == oid
+        incident, normals = hit.dirs[rows], hit.normals[rows]
+        if event == "diffuse":
+            outgoing[rows] = scatter(mat, hit.field[rows], incident, directions[rows],
+                                     normals, hit.solid_angle, scene.frequency)
+            continue
+        evaluate = mat.eval_refraction if event == "transmission" else mat.eval_reflection
+        jones = evaluate(incident, normals, frequency=scene.frequency).to(incident)
         if polarized:
-            outgoing[hit] = torch.bmm(jones, incoming[hit])
+            outgoing[rows] = torch.bmm(jones, hit.field[rows])
         else:
             # Legacy angular model propagates polarization-averaged power.
-            outgoing[hit] = jones.square().sum((-2, -1)) * 0.25 * incoming[hit]
+            outgoing[rows] = jones.square().sum((-2, -1)) * 0.25 * hit.field[rows]
     return outgoing
+
+
+def _power(field, beam, polarized):
+    if not polarized:
+        return field
+    if beam is None:
+        return field.square().sum(1).mean(-1)
+    # Combine only at the receiver. A diffuse interaction depends on the
+    # incident field for each polarization, even at a null of their sum.
+    components = torch.complex(field[:, :2], field[:, 2:])
+    return (components * beam[:, None]).sum(-1).abs().square().sum(-1)
 
 
 def _add_cells(rmap, layer, origins, dirs, next_hit, power, coefficient, polarized):
@@ -73,55 +87,82 @@ def _add_cells(rmap, layer, origins, dirs, next_hit, power, coefficient, polariz
     layer.scatter_add_(0, indices, coefficient * power[crosses][inside] / incidence)
 
 
-def _trace(scene, rmap, layer, tx, tx_array, weights, dirs, max_depth, coefficient,
-           polarized, transmission):
-    rotation = rotation_matrix(tx.orientation.to(dirs))
+def _surface(origins, dirs, distance, ids, normals, rows):
+    points = origins[rows] + distance[rows, None] * dirs[rows]
+    normals = normals[rows].to(dirs)
+    dot = (dirs[rows] * normals).sum(-1, keepdim=True)
+    return points, dirs[rows], ids[rows, 0], torch.where(dot > 0., -normals, normals)
+
+
+def _trace(scene, rmap, layer, tx, array, weights, dirs, max_depth, scale, solid_angle,
+           polarized, events, generator):
     origins = tx.position.detach().to(dirs).expand_as(dirs)
     distance, _, ids, normals = scene.trace_closest(origins, dirs, t_min=1e-3)
-    for depth in range(max_depth):
-        hit = ids[:, 0] >= 0
-        if not hit.any():
-            break
-        dirs = dirs[hit]
-        points = origins[hit] + distance[hit, None] * dirs
-        normals = normals[hit].to(dirs)
-        dot = (dirs * normals).sum(-1, keepdim=True)
-        oriented = torch.where(dot > 0., -normals, normals)
-        # Sionna's thin slab includes internal bounces in its transmission
-        # matrix. The emerging ray continues in the incident direction.
-        next_dirs = dirs if transmission else dirs - 2. * dot * normals
+    rows = ids[:, 0] >= 0
+    if not rows.any():
+        return
+    surface = _surface(origins, dirs, distance, ids, normals, rows)
+    rotation = rotation_matrix(tx.orientation.to(dirs))
+    departure = surface[1]
+    beam = None
+    if polarized:
+        field = torch.stack([
+            antenna_pattern_to_world_implicit(pattern, rotation, departure, "out")
+            for pattern in array.antenna_pattern.patterns
+        ], dim=-1)
+        if weights is not None:
+            beam = array_weights(array, (departure @ rotation)[None], weights[None])[0]
+    else:
+        field = element_gain(array.antenna_pattern, rotation, departure)
 
-        if depth == 0:
-            if polarized:
-                incoming = _launch(tx_array, rotation, dirs, weights)
+    # Enumerate enabled events instead of sampling one and dividing by its
+    # probability. Depth-first traversal keeps only the pending siblings.
+    pending = [_Hit(*surface, field, beam, solid_angle, 1)]
+    while pending:
+        hit = pending.pop()
+        for event in events:
+            angle = hit.solid_angle
+            if event == "diffuse":
+                directions = hemisphere(hit.normals, generator)
+                angle = 2. * PI
+            elif event == "reflection":
+                dot = (hit.dirs * hit.normals).sum(-1, keepdim=True)
+                directions = hit.dirs - 2. * dot * hit.normals
             else:
-                incoming = element_gain(tx_array.antenna_pattern, rotation, dirs)
-        else:
-            incoming = outgoing[hit]
-        outgoing = _interact(scene, ids[hit, 0], dirs, oriented, incoming, polarized, transmission)
-        # Element-only mode averages the independent polarizations.
-        power = outgoing.square().sum(1).mean(-1) if polarized else outgoing
-        # Reuse the closest-hit query for both occlusion and the next bounce.
-        distance, _, ids, normals = scene.trace_closest(points, next_dirs, t_min=1e-3)
-        _add_cells(rmap, layer, points, next_dirs, distance, power, coefficient, polarized)
-
-        alive = power > (0. if polarized else 1e-12)
-        origins, dirs, outgoing = points[alive], next_dirs[alive], outgoing[alive]
-        distance, ids, normals = distance[alive], ids[alive], normals[alive]
+                # A thin slab already incorporates the internal bounces.
+                directions = hit.dirs
+            field = _interact(scene, hit, directions, event, polarized)
+            power = _power(field, hit.beam, polarized)
+            distance, _, ids, normals = scene.trace_closest(hit.points, directions, t_min=1e-3)
+            _add_cells(rmap, layer, hit.points, directions, distance, power, scale * angle, polarized)
+            if hit.depth >= max_depth:
+                continue
+            alive = field.ne(0).any((1, 2)) if polarized else power > 1e-12
+            rows = (ids[:, 0] >= 0) & alive
+            if rows.any():
+                surface = _surface(hit.points, directions, distance, ids, normals, rows)
+                beam = hit.beam[rows] if hit.beam is not None else None
+                pending.append(_Hit(*surface, field[rows], beam, angle, hit.depth + 1))
 
 
 def accumulate_angular_specular(
     scene, rmap, layers, tx_list, tx_array, weights, samples_per_tx, max_depth, *, polarized,
-    transmission=False,
+    reflection=True, transmission=False, diffuse=False, seed=42,
 ):
-    """Trace each TX independently using the Sionna Fibonacci lattice."""
+    """Trace a Fibonacci launch lattice, splitting rays at each enabled event."""
     dirs = fibonacci_lattice(samples_per_tx, dtype=scene.dtype, device=scene.device)
     area = float(rmap.cell_size.detach().prod())
-    coefficient = scene.wavelength ** 2 / (4. * PI * samples_per_tx * area)
-    # Bound temporary steering tensors for large panels at inference time.
+    scale = (scene.wavelength / (4. * PI)) ** 2 / area
+    solid_angle = 4. * PI / samples_per_tx
+    events = [name for name, enabled in (("reflection", reflection), ("transmission", transmission),
+                                         ("diffuse", diffuse)) if enabled]
     step = samples_per_tx if weights is None else max(1, (1 << 20) // tx_array.array_size)
+    if len(events) > 1 or diffuse:
+        step = min(step, 65536)
     for index, tx in enumerate(tx_list):
+        # Common random numbers keep results stable under regrouping TXs.
+        generator = torch.Generator(device=scene.device).manual_seed(seed) if diffuse else None
         beam = weights[index] if weights is not None else None
         for rays in dirs.split(step):
             _trace(scene, rmap, layers[index], tx, tx_array, beam, rays, max_depth,
-                   coefficient, polarized, transmission)
+                   scale, solid_angle, polarized, events, generator)
