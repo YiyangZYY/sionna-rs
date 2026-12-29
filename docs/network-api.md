@@ -202,3 +202,54 @@ The result uses the [SYS mobility model](mobile-network.md). Columns of
 `demand_bps` has shape `[steps, users]`. For long runs, [iterate over time blocks](mobile-network.md#process-a-long-route-in-time-blocks)
 with `net.iter_simulate` to bound history storage. For individual link powers or
 sampling a full reflected map, use `rt.trajectory_rss`.
+
+## Refine sampling independently for each transmitter
+
+```python
+import sionna_rs.rt as rt
+
+net = rt.Network.from_scene(rt.scenes.simple_reflector)
+net.add_sites([[0., 0., 1.], [4., 0., 3.]], names=["near", "far"])
+result = net.adaptive_coverage(
+    center=[0., 0., .5], size=[4., 4.], cell_size=[2., 2.],
+    initial_samples=64, max_samples=1024, rtol=.4,
+)
+for name in net.sectors:
+    print(name, result.samples_per_tx[name], result.launched[name],
+          result.relative_change[name], result.converged[name])
+print(result.coverage.rss)
+```
+
+The example uses a deliberately loose threshold to show different stopping
+points. The default is one Jones reflection and a tolerance of 0.05.
+For each sector, the solver doubles the Fibonacci lattice up to
+`max_samples`. It divides the sum of absolute gain changes over the grid
+by the larger of the two summed gains. Direct and [diffracted](diffraction.md)
+power are evaluated once and excluded from that comparison. Two empty
+sampled maps leave the change infinite and the sector unresolved.
+
+The final lattice replaces the preceding one. `samples_per_tx` records
+the final size and `launched` counts all primary rays across attempts.
+A sector reaching the cap may still have `converged=False`. Inspect these
+flags and compare sensitive cells against a finer fixed run. The metric
+summarizes the whole grid and can miss a local error or a weak path.
+Refinement can cost more than one fixed solve at the cap. This API supports
+single-device planar coverage with bounded TX batches and no gradients.
+
+### Example sampling cost
+
+Run `python bench/rt/adaptive_coverage.py` on CPU. Eight transmitters in
+the street canyon illuminate 60 cells with direct paths and one Jones
+reflection. The fixed comparison uses 65,536 primary rays per transmitter
+(524,288 total). Adaptive runs start at 1,024 rays and cap each lattice
+at 65,536. The table compares the final maps with that fixed run, using
+the sum of absolute differences divided by the sum of reference values.
+
+| Tolerance | Sectors meeting tolerance | Total rays | RSS difference | Interference difference | Cells changing server |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.20 | 8/8 | 208,896 | 0.394% | 0.956% | 1 |
+| 0.10 | 8/8 | 425,984 | 0.274% | 0.284% | 3 |
+| 0.05 | 6/8 | 679,936 | 0.086% | 0.053% | 2 |
+
+The fixed run is itself a sampled estimate. Here a tighter threshold
+reduced aggregate differences, while individual server decisions varied.

@@ -45,7 +45,7 @@ The solver groups the selected receivers by transmitter and reuses the scene's
 geometry index and device objects without changing the scene. In the example,
 west traces to both receivers in one pass and east traces only to Alice.
 The same keyword options apply as for `PathSolver()(scene)`. Use `max_depth=0`
-for direct visibility. Per-element ray tracing and diffraction remain unavailable.
+for direct visibility. Use [single-wedge diffraction](diffraction.md) to trace around corners. Per-element tracing remains unavailable.
 
 Results for one transmitter share tensor storage and the autograd graph.
 Combine per-link losses before calling `backward()`. To bound memory across

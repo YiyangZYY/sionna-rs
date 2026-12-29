@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Trace [single-wedge diffraction](docs/diffraction.md) on selected links, dense channels and planar maps, including optional open edges.
+- Add [per-sector adaptive sampling](docs/network-api.md#refine-sampling-independently-for-each-transmitter) for planar coverage. Share Jones calculations across objects with the same material and batch diffuse polarizations.
+
 - Retrace only the edited sectors when changing positions, bearings, downtilts or beams on planar maps. Use [time blocks](docs/mobile-network.md#process-a-long-route-in-time-blocks) to bound handover history storage.
 - Combine [thin-slab transmission, specular and diffuse reflection](docs/transmission.md) on planar maps with the Jones model. The `seed` argument controls sampled diffuse directions.
 - Add [Network](docs/network-api.md) for site and sector configuration, CSV import, coverage memory estimates, selective power sweeps and tiled handover simulation. Check configuration with `scene.validate()`.
