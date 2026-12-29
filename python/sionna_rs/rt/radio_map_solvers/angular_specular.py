@@ -1,4 +1,4 @@
-"""Angle-dependent specular transport and planar cell accumulation.
+"""Angle-dependent specular reflection or slab transmission on planar maps.
 
 Follows Sionna RT 2.2.1's `sionna/rt/radio_map_solvers/radio_map_solver.py`
 and `planar_radio_map.py`. Ray hits and grid membership are discrete. Each
@@ -33,7 +33,7 @@ def _launch(tx_array, rotation: Tensor, dirs: Tensor, weights: Tensor | None) ->
     return torch.cat((combined.real, combined.imag), dim=1)
 
 
-def _reflect(scene, objects, dirs, normals, incoming, polarized):
+def _interact(scene, objects, dirs, normals, incoming, polarized, transmission):
     """Apply a per-ray material response at the actual angle of incidence."""
     outgoing = torch.zeros_like(incoming)
     for oid in objects.unique().tolist():
@@ -41,7 +41,8 @@ def _reflect(scene, objects, dirs, normals, incoming, polarized):
         if mat is None:
             continue
         hit = objects == oid
-        jones = mat.eval_reflection(dirs[hit], normals[hit], frequency=scene.frequency).to(dirs)
+        evaluate = mat.eval_refraction if transmission else mat.eval_reflection
+        jones = evaluate(dirs[hit], normals[hit], frequency=scene.frequency).to(dirs)
         if polarized:
             outgoing[hit] = torch.bmm(jones, incoming[hit])
         else:
@@ -72,7 +73,8 @@ def _add_cells(rmap, layer, origins, dirs, next_hit, power, coefficient, polariz
     layer.scatter_add_(0, indices, coefficient * power[crosses][inside] / incidence)
 
 
-def _trace(scene, rmap, layer, tx, tx_array, weights, dirs, max_depth, coefficient, polarized):
+def _trace(scene, rmap, layer, tx, tx_array, weights, dirs, max_depth, coefficient,
+           polarized, transmission):
     rotation = rotation_matrix(tx.orientation.to(dirs))
     origins = tx.position.detach().to(dirs).expand_as(dirs)
     distance, _, ids, normals = scene.trace_closest(origins, dirs, t_min=1e-3)
@@ -85,7 +87,9 @@ def _trace(scene, rmap, layer, tx, tx_array, weights, dirs, max_depth, coefficie
         normals = normals[hit].to(dirs)
         dot = (dirs * normals).sum(-1, keepdim=True)
         oriented = torch.where(dot > 0., -normals, normals)
-        reflected = dirs - 2. * dot * normals
+        # Sionna's thin slab includes internal bounces in its transmission
+        # matrix. The emerging ray continues in the incident direction.
+        next_dirs = dirs if transmission else dirs - 2. * dot * normals
 
         if depth == 0:
             if polarized:
@@ -94,20 +98,21 @@ def _trace(scene, rmap, layer, tx, tx_array, weights, dirs, max_depth, coefficie
                 incoming = element_gain(tx_array.antenna_pattern, rotation, dirs)
         else:
             incoming = outgoing[hit]
-        outgoing = _reflect(scene, ids[hit, 0], dirs, oriented, incoming, polarized)
-        # Without an explicit beam, average the independent polarizations.
+        outgoing = _interact(scene, ids[hit, 0], dirs, oriented, incoming, polarized, transmission)
+        # Element-only mode averages the independent polarizations.
         power = outgoing.square().sum(1).mean(-1) if polarized else outgoing
         # Reuse the closest-hit query for both occlusion and the next bounce.
-        distance, _, ids, normals = scene.trace_closest(points, reflected, t_min=1e-3)
-        _add_cells(rmap, layer, points, reflected, distance, power, coefficient, polarized)
+        distance, _, ids, normals = scene.trace_closest(points, next_dirs, t_min=1e-3)
+        _add_cells(rmap, layer, points, next_dirs, distance, power, coefficient, polarized)
 
         alive = power > (0. if polarized else 1e-12)
-        origins, dirs, outgoing = points[alive], reflected[alive], outgoing[alive]
+        origins, dirs, outgoing = points[alive], next_dirs[alive], outgoing[alive]
         distance, ids, normals = distance[alive], ids[alive], normals[alive]
 
 
 def accumulate_angular_specular(
     scene, rmap, layers, tx_list, tx_array, weights, samples_per_tx, max_depth, *, polarized,
+    transmission=False,
 ):
     """Trace each TX independently using the Sionna Fibonacci lattice."""
     dirs = fibonacci_lattice(samples_per_tx, dtype=scene.dtype, device=scene.device)
@@ -119,4 +124,4 @@ def accumulate_angular_specular(
         beam = weights[index] if weights is not None else None
         for rays in dirs.split(step):
             _trace(scene, rmap, layers[index], tx, tx_array, beam, rays, max_depth,
-                   coefficient, polarized)
+                   coefficient, polarized, transmission)

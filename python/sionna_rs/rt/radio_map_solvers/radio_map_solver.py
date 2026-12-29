@@ -15,6 +15,7 @@ from torch import Tensor
 
 from sionna_rs.rt.antenna_pattern import IsoPattern
 from sionna_rs.rt.constants import PI
+from sionna_rs.rt.radio_map_solvers.angular_specular import accumulate_angular_specular
 from sionna_rs.rt.radio_map_solvers.budget import estimate_coverage
 from sionna_rs.rt.radio_map_solvers.mesh_radio_map import MeshRadioMap
 from sionna_rs.rt.radio_map_solvers.planar_radio_map import PlanarRadioMap
@@ -135,10 +136,15 @@ class RadioMapSolver:
         distributed: bool = False,
         memory_budget: str | int | None = None,
         reflection_model: Literal["scalar", "jones"] = "scalar",
+        transmission: bool = False,
     ) -> PlanarRadioMap | MeshRadioMap | CoverageMap:
         """Compute a planar or mesh radio map for all transmitters in `scene`.
 
-        Planar maps support LoS and specular reflection. Mesh maps
+        Planar maps support LoS and either specular reflection or slab
+        transmission. For the latter, set `transmission=True`,
+        `refraction=True` and `specular_reflection=False`. Each of up to
+        `max_depth` sheets applies its Jones matrix without changing the
+        ray direction. Set `los=False` to isolate transmitted power. Mesh maps
         support LoS only (`max_depth=0`). The deterministic Fibonacci lattice
         is independent of `seed`, which is reserved for compatibility.
 
@@ -150,7 +156,7 @@ class RadioMapSolver:
         `tx_batch_size` limits concurrent sites (default all for full maps,
         16 for coverage). `cell_batch_size` bounds LoS queries per site.
         Direct coverage reduces each tile immediately (default 4096 cells).
-        Reflections accumulate hits across a whole grid for the active sites.
+        Reflections and transmissions accumulate hits across a whole grid for the active sites.
         For planar coverage with max_depth=0, set memory_budget in bytes or
         MiB/GiB to size unspecified batches. This is a working-set estimate.
         The final output retains the original scene order.
@@ -186,11 +192,20 @@ class RadioMapSolver:
             raise ValueError("distributed=True requires output='coverage'")
         if diffuse_reflection:
             raise NotImplementedError("RadioMapSolver does not support diffuse_reflection")
+        if not isinstance(transmission, bool):
+            raise TypeError("transmission must be a bool")
+        if transmission:
+            if not refraction or specular_reflection:
+                raise ValueError("transmission=True requires refraction=True and specular_reflection=False")
+            for name, value in (("max_depth", max_depth), ("samples_per_tx", samples_per_tx)):
+                if type(value) is not int or value <= 0:
+                    raise ValueError(f"transmission=True requires {name} to be a positive integer")
         reflections = max_depth > 0 and specular_reflection and samples_per_tx > 0
-        if reflection_model == "jones" and max_depth > 0 and refraction:
+        legacy_refraction = refraction and max_depth > 0 and not transmission
+        if reflection_model == "jones" and legacy_refraction:
             raise NotImplementedError("Jones reflections require refraction=False")
         explicit = precoding_vec is not None and not isinstance(precoding_vec, str)
-        if explicit and ((max_depth > 0 and refraction) or (not los and not reflections)):
+        if explicit and (legacy_refraction or not (los or reflections or transmission)):
             raise NotImplementedError("precoding_vec requires LoS or specular paths with refraction=False")
         if measurement_surface is not None and max_depth > 0 and (specular_reflection or refraction):
             raise NotImplementedError("Mesh radio maps support LoS only. Set max_depth=0.")
@@ -215,9 +230,9 @@ class RadioMapSolver:
                 "Scalar reflected precoding_vec requires single-polarized TX arrays. "
                 "For dual polarization, use reflection_model='jones'."
             )
-        if refraction and max_depth > 0 and samples_per_tx > 0 and scene.objects:
+        if legacy_refraction and samples_per_tx > 0 and scene.objects:
             if not specular_reflection:
-                raise NotImplementedError("RadioMapSolver cannot accumulate refracted paths")
+                raise NotImplementedError("Set transmission=True to trace refracted paths through thin slabs")
             warnings.warn(
                 "RadioMapSolver omits refracted paths. Only the requested LoS and "
                 "specular contributions are included.", UserWarning, stacklevel=2,
@@ -234,7 +249,7 @@ class RadioMapSolver:
             else:
                 summary = CoverageAccumulator(num_cells, dtype=scene.dtype, device=scene.device)
             centers = rmap.cell_centers.reshape(-1, 3)
-            stream_tiles = not full and not reflections
+            stream_tiles = not full and not (reflections or transmission)
             cells = cell_batch_size or (4096 if stream_tiles else max(1, num_cells))
             for array, txs, indices, beams in transmitter_batches(scene, arrays, precoding_vec, step, distributed):
                 if not full:
@@ -250,7 +265,12 @@ class RadioMapSolver:
                             gain[:, tile] = value
                 if stream_tiles:
                     continue
-                if reflections and isinstance(rmap, PlanarRadioMap) and scene.bvh["tri_v0"].shape[0] > 0:
+                if transmission and scene.bvh["tri_v0"].shape[0] > 0:
+                    accumulate_angular_specular(
+                        scene, rmap, gain, txs, array, beams, samples_per_tx, max_depth,
+                        polarized=True, transmission=True,
+                    )
+                elif reflections and isinstance(rmap, PlanarRadioMap) and scene.bvh["tri_v0"].shape[0] > 0:
                     shoot_and_accumulate_planar(
                         scene, rmap, gain, txs, tx_array=array, weights=beams,
                         samples_per_tx=samples_per_tx, max_depth=max_depth,

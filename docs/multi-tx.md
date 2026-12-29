@@ -62,11 +62,11 @@ print("Cells served by east", int((trial.cell_ind == trial.tx_names.index("east"
 - For matching port counts, use weights of shape `[antennas]` or `[transmitters, antennas]`, ordered by polarization then element. For different counts, map every TX name to its own vector. Element contributions combine coherently within each site. The solver uses explicit weights as supplied. Use unit norms to compare beams at fixed power.
 - Each transmitter is an independent co-channel source. SINR includes every other transmitter and thermal noise, including interference from other batches. The solver does not model phase synchronization across sites or joint transmission.
 - `cell_ind` chooses the highest RSS. `tx_association("path_gain")` ignores transmit powers. Both use -1 for uncovered cells and the first row for ties. To handle sites with no eligible samples on a full map, call `sample_positions(10, metric="rss", return_valid_counts=True)`. Empty rows contain NaN positions and -1 indices. The default two-result API raises for those sites.
-- Full maps retain solve-time transmitter positions, powers and thermal noise. `with_tx_powers_dbm` returns a new view with shared path gains. Set a site's power to `-torch.inf` to mute it. Recompute after changing beams, placement, frequency or geometry.
+- Full maps retain solve-time transmitter positions, powers and thermal noise. `with_tx_powers_dbm` returns a new view with shared path gains. Set a site's power to `-torch.inf` to mute it. For repeated placement or beam changes on direct maps, [prepare a sweep](network-api.md#retrace-only-the-sectors-that-changed). Recompute full maps after changing beams, placement, frequency or geometry.
 
 ## Choose a reflection model
 
-For planar specular beams set `max_depth=1` or greater and `refraction=False`. This also applies to default multi-port beams in scenes with geometry. Dual-polarized beams require `reflection_model="jones"`. Use `los=False` to isolate the reflected component. Mesh maps support direct paths only. Refracted and diffuse power remain unavailable.
+For planar specular beams set `max_depth=1` or greater and `refraction=False`. This also applies to default multi-port beams in scenes with geometry. Dual-polarized beams require `reflection_model="jones"`. Use `los=False` to isolate the reflected component. Mesh maps support direct paths only. For [thin-slab transmission](transmission.md), use a separate solve with `transmission=True`, `specular_reflection=False` and `refraction=True`. Diffuse power remains unavailable.
 
 | `reflection_model` | Reflected beam model | Gradients on reflected power |
 | --- | --- | --- |
