@@ -20,6 +20,12 @@ class CoverageAccumulator:
         self._best = torch.zeros(num_cells, dtype=dtype, device=device)
         self._other = torch.zeros_like(self._best)
 
+    def seed(self, index: Tensor, best: Tensor, other: Tensor) -> None:
+        """Start from a frozen disjoint TX group with global row indices."""
+        self._index.copy_(torch.where(index >= 0, index, _NO_TX))
+        self._best.copy_(best)
+        self._other.copy_(other)
+
     def add(self, rss: Tensor, indices: Tensor) -> None:
         """Merge RSS [batch, cells] in watts and global TX row indices [batch]."""
         if rss.ndim != 2 or rss.shape[1] != self._best.numel() or indices.shape != (rss.shape[0],):

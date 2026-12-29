@@ -15,6 +15,7 @@ from torch import Tensor
 
 from sionna_rs.rt.antenna_pattern import IsoPattern
 from sionna_rs.rt.constants import PI
+from sionna_rs.rt.radio_map_solvers.budget import estimate_coverage
 from sionna_rs.rt.radio_map_solvers.mesh_radio_map import MeshRadioMap
 from sionna_rs.rt.radio_map_solvers.planar_radio_map import PlanarRadioMap
 from sionna_rs.rt.radio_map_solvers.coverage import CoverageAccumulator
@@ -103,6 +104,12 @@ def _los_gain(scene, tx_array, rotations, tx_pos_all, centers_flat, weights):
 class RadioMapSolver:
     """Computes planar or mesh radio maps using the Rust + CUDA BVH engine."""
 
+    def estimate(self, scene, *, size, cell_size=(10., 10.), memory_budget=None,
+                 tx_batch_size=None, cell_batch_size=None):
+        """Estimate planar direct coverage in bytes, excluding the scene and runtime reserves."""
+        return estimate_coverage(scene, size=size, cell_size=cell_size, memory_budget=memory_budget,
+                                 tx_batch_size=tx_batch_size, cell_batch_size=cell_batch_size)
+
     def __call__(
         self,
         scene,
@@ -126,6 +133,7 @@ class RadioMapSolver:
         cell_batch_size: int | None = None,
         output: Literal["full", "coverage"] = "full",
         distributed: bool = False,
+        memory_budget: str | int | None = None,
         reflection_model: Literal["scalar", "jones"] = "scalar",
     ) -> PlanarRadioMap | MeshRadioMap | CoverageMap:
         """Compute a planar or mesh radio map for all transmitters in `scene`.
@@ -143,6 +151,8 @@ class RadioMapSolver:
         16 for coverage). `cell_batch_size` bounds LoS queries per site.
         Direct coverage reduces each tile immediately (default 4096 cells).
         Reflections accumulate hits across a whole grid for the active sites.
+        For planar coverage with max_depth=0, set memory_budget in bytes or
+        MiB/GiB to size unspecified batches. This is a working-set estimate.
         The final output retains the original scene order.
 
         Beams may be a shared vector, a matrix of rows in scene order, a
@@ -162,6 +172,12 @@ class RadioMapSolver:
         for name, size_arg in (("tx_batch_size", tx_batch_size), ("cell_batch_size", cell_batch_size)):
             if size_arg is not None and (type(size_arg) is not int or size_arg <= 0):
                 raise ValueError(f"{name} must be a positive integer")
+        if memory_budget is not None:
+            if output != "coverage" or max_depth != 0 or measurement_surface is not None or distributed:
+                raise ValueError("memory_budget requires single-device planar coverage with max_depth=0")
+            estimate = self.estimate(scene, size=size, cell_size=cell_size, memory_budget=memory_budget,
+                                     tx_batch_size=tx_batch_size, cell_batch_size=cell_batch_size)
+            tx_batch_size, cell_batch_size = estimate.tx_batch_size, estimate.cell_batch_size
         if output not in ("full", "coverage"):
             raise ValueError("output must be 'full' or 'coverage'")
         if reflection_model not in ("scalar", "jones"):

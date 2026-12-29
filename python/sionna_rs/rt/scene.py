@@ -33,6 +33,7 @@ from .radio_devices import transmitter_config
 from .radio_materials import RadioMaterialBase
 from .scene_object import SceneObject
 from .scene_utils import parse_mitsuba_xml, parse_mitsuba_xml_string
+from .utils.misc import dbm_to_watt
 
 
 class Scene:
@@ -233,6 +234,37 @@ class Scene:
     def transmitters(self) -> Dict[str, Transmitter]:
         """Shallow copy of transmitters keyed by name."""
         return dict(self._transmitters)
+
+    def validate(self) -> list[str]:
+        """Return coverage setup issues without tracing rays or changing the scene."""
+        issues = []
+        if not self._transmitters:
+            issues.append("Add a transmitter before computing coverage")
+        if not math.isfinite(self.thermal_noise_power) or self.thermal_noise_power <= 0.:
+            issues.append("Check bandwidth and temperature for positive finite thermal noise")
+        for name, tx in self._transmitters.items():
+            if tx.array is None and self.tx_array is None:
+                issues.append(f"{name}: set tx.array or scene.tx_array")
+        for registry in (self._transmitters, self._receivers):
+            if not registry:
+                continue
+            names = list(registry)
+            for field in ("position", "orientation"):
+                rows = torch.stack([getattr(d, field).to(self.device) for d in registry.values()])
+                bad = ~torch.isfinite(rows).all(-1)
+                for i in bad.nonzero().flatten().tolist():
+                    issues.append(f"{names[i]}: nonfinite {field}")
+                if field == "orientation":
+                    large = (rows.abs() > 2 * math.pi).any(-1) & ~bad
+                    for i in large.nonzero().flatten().tolist():
+                        issues.append(f"{names[i]}: check orientation units (radians expected)")
+        if self._transmitters:
+            powers = torch.stack([t.power_dbm.to(self.device).reshape(()) for t in self._transmitters.values()])
+            names = list(self._transmitters)
+            invalid = ~torch.isfinite(dbm_to_watt(powers.to(self.dtype)))
+            for i in invalid.nonzero().flatten().tolist():
+                issues.append(f"{names[i]}: invalid power in dBm")
+        return issues
 
     def set_transmitters(
         self, positions, *, names: Sequence[str] | str | None = None,

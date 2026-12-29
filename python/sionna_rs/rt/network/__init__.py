@@ -1,0 +1,82 @@
+"""Site and sector workflows over Sionna RT 2.2.1's scene and radio map APIs."""
+
+import csv
+from types import MappingProxyType
+
+from ..constants import DEFAULT_TRANSMIT_POWER_DBM
+from ..radio_map_solvers import RadioMapSolver
+from ..scene import Scene, load_scene
+from .power_sweep import PowerSweep
+from .sites import Site, deploy
+
+
+class Network:
+    """Manage co-channel sites on one Scene. Existing TXs start as individual sites."""
+
+    def __init__(self, scene: Scene | None = None, **scene_options):
+        if scene is None:
+            scene = Scene(**scene_options)
+        elif not isinstance(scene, Scene) or scene_options:
+            raise TypeError("Supply an existing Scene or keyword arguments for a new Scene")
+        self.scene = scene
+        self._sites = {name: Site(scene, (name,)) for name in scene.transmitters}
+
+    @classmethod
+    def from_scene(cls, source, **options):
+        """Wrap an existing Scene or load a Mitsuba XML file once."""
+        if isinstance(source, Scene):
+            return cls(source, **options)
+        return cls(load_scene(source, **options))
+
+    @property
+    def sites(self):
+        return MappingProxyType(self._sites)
+
+    @property
+    def sectors(self):
+        """Sector names and transmitters in the order used by coverage and mobility."""
+        return self.scene.transmitters
+
+    def add_sites(self, positions, *, names=None, sectors=1, power_dbm=DEFAULT_TRANSMIT_POWER_DBM,
+                  azimuth_deg=0., downtilt_deg=0., arrays=None):
+        """Add [sites, 3] metres with equally spaced sectors and per-sector power."""
+        if names is None:
+            names = [f"site{i + len(self._sites)}" for i in range(len(positions))]
+        elif isinstance(names, str):
+            names = [names]
+        added = deploy(self.scene, positions, names, sectors, power_dbm, azimuth_deg,
+                       downtilt_deg, arrays, self._sites)
+        self._sites.update(added)
+        return added
+
+    def load_sites(self, filename, *, sectors=1, arrays=None):
+        """Read name,x,y,z,power_dbm and optional azimuth_deg,downtilt_deg from CSV."""
+        with open(filename, newline="", encoding="utf-8-sig") as file:
+            rows = list(csv.DictReader(file))
+        if not rows or not {"name", "x", "y", "z", "power_dbm"}.issubset(rows[0]):
+            raise ValueError("Expected CSV rows with name,x,y,z,power_dbm")
+        return self.add_sites(
+            [[float(r[k]) for k in ("x", "y", "z")] for r in rows],
+            names=[r["name"] for r in rows], sectors=sectors, arrays=arrays,
+            power_dbm=[float(r["power_dbm"]) for r in rows],
+            azimuth_deg=[float(r.get("azimuth_deg") or 0) for r in rows],
+            downtilt_deg=[float(r.get("downtilt_deg") or 0) for r in rows],
+        )
+
+    def estimate(self, **options):
+        """Estimate the working memory of direct planar coverage."""
+        return RadioMapSolver().estimate(self.scene, **options)
+
+    def coverage(self, *, max_depth=0, **options):
+        """Trace a coverage summary. Defaults to direct paths only."""
+        return RadioMapSolver()(self.scene, output="coverage", max_depth=max_depth, **options)
+
+    def prepare(self, editable, **options) -> PowerSweep:
+        """Cache selected gain layers and the remaining sites' coverage summary."""
+        return PowerSweep(self.scene, self._sites, editable, **options)
+
+    def simulate(self, positions, **options):
+        """Simulate direct links, handovers and load along [steps, users, 3] tracks."""
+        from .mobility import simulate_tracks
+
+        return simulate_tracks(self.scene, positions, **options)

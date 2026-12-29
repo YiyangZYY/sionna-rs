@@ -60,10 +60,12 @@ from sionna_rs.rt.radio_map_solvers import (
     trajectory_rss,
 )
 from sionna_rs.rt.scene import Scene, load_scene, load_scene_from_string
+from sionna_rs.rt.network import Network
 from sionna_rs.rt.scene_object import SceneObject
 from sionna_rs.rt import rcs, scenes, utils
 
 __all__ = [
+    "Network",
     # constants
     "InteractionType",
     "DEFAULT_FREQUENCY",
