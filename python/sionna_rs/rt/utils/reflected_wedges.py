@@ -6,6 +6,7 @@ to that mirror. Only the three physical segments require visibility tests.
 """
 
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import torch
 from torch import Tensor
@@ -28,19 +29,28 @@ class ReflectedDiffractionPaths(DiffractionPaths):
     reflection_first: Tensor      # [P], True for TX -> mirror -> wedge -> RX
 
 
+class _PlaneTable(NamedTuple):
+    equations: Tensor  # [M, 4], unit normals and signed offsets
+    lookup: Tensor     # [F], original BVH primitive ID -> plane
+    lower: Tensor      # [M, 3], union of all triangle bounding boxes on each plane
+    upper: Tensor      # [M, 3]
+
+
 @torch.no_grad()
-def _planes(scene):
-    """Canonical plane equations and a lookup by original BVH primitive ID."""
+def _planes(scene) -> _PlaneTable:
+    """Build one finite bounding box per canonical reflection plane."""
     bvh = scene.bvh
     normals = torch.linalg.cross(bvh["tri_e1"], bvh["tri_e2"])
     valid = normals.norm(dim=-1) > 0
     normals = normalize(normals[valid].to(scene.dtype))
     if not len(normals):
-        return normals.new_empty((0, 4)), normals.new_empty(0, dtype=torch.long)
+        return _PlaneTable(normals.new_empty((0, 4)), normals.new_empty(0, dtype=torch.long),
+                           normals, normals)
     # Opposite windings on a plane must lead to a single image.
     axis = normals.abs().argmax(dim=-1, keepdim=True)
     normals = torch.where(normals.gather(1, axis) < 0., -normals, normals)
-    offset = dot(normals, bvh["tri_v0"][valid].to(scene.dtype))
+    a = bvh["tri_v0"][valid].to(scene.dtype)
+    offset = dot(normals, a)
     planes, inverse = torch.unique(torch.cat((normals, offset[:, None]), dim=1),
                                    dim=0, return_inverse=True)
     # A hit must belong to the specific plane tested. This also handles
@@ -48,7 +58,87 @@ def _planes(scene):
     primitive = bvh["tri_ids"][:, 1].long()
     lookup = torch.full_like(primitive, -1)
     lookup[primitive[valid]] = inverse
-    return planes, lookup
+    b, c = (a + bvh[field][valid].to(a) for field in ("tri_e1", "tri_e2"))
+    lower = a.new_full((len(planes), 3), torch.inf)
+    upper = a.new_full((len(planes), 3), -torch.inf)
+    index = inverse[:, None].expand_as(a)
+    lower.scatter_reduce_(0, index, a.minimum(b).minimum(c), "amin")
+    upper.scatter_reduce_(0, index, a.maximum(b).maximum(c), "amax")
+    return _PlaneTable(planes, lookup, lower, upper)
+
+
+def _exterior(w, idx, lower, upper, padding):
+    """Can any point of the box be outside either wedge face?"""
+    # Each normal is perpendicular to the edge, so the face half-space
+    # test does not depend on the stationary point along the edge.
+    origin = w.origin[idx]
+    exterior = torch.zeros_like(idx, dtype=torch.bool)
+    for normal in (w.n0[idx], w.nn[idx]):
+        farthest = torch.where(normal >= 0, upper, lower)
+        exterior |= dot(farthest - origin, normal) >= -padding
+    return exterior
+
+
+def _image_bounds(planes, lower, upper):
+    """Enclose the reflection of the terminal box in each candidate plane."""
+    normal, offset = planes[:, :3], planes[:, 3]
+    center, radius = (lower + upper) * .5, (upper - lower) * .5
+    image = center - 2. * (dot(center, normal) - offset)[:, None] * normal
+    # The reflected box is rotated. Project its half-axes onto world XYZ.
+    identity = torch.eye(3, dtype=planes.dtype, device=planes.device)
+    reflection = identity - 2. * normal[:, :, None] * normal[:, None, :]
+    extent = (reflection.abs() * radius).sum(-1)
+    return image - extent, image + extent
+
+
+@torch.no_grad()
+def _candidate_batches(w, table, source, targets):
+    """Cull wedge/plane pairs once, then expand over targets in bounded chunks."""
+    count = len(table.equations)
+    if not count or not len(w.length) or not len(targets):
+        return
+    lower = targets.amin(0).minimum(source)
+    upper = targets.amax(0).maximum(source)
+    # Allow for float32 BVH reconstruction and nearly grazing incidence.
+    scale = torch.stack((lower.abs().amax(), upper.abs().amax(),
+                         table.lower.abs().amax(), table.upper.abs().amax())).amax()
+    padding = _RAY_OFFSET + 8 * EPSILON_FLOAT * scale
+    idx = torch.arange(len(w.length), device=source.device)
+    # One of the physical endpoints must see the wedge directly.
+    idx = idx[_exterior(w, idx, lower, upper, padding)]
+    image_min, image_max = _image_bounds(table.equations, lower, upper)
+    tip = w.origin + w.length[:, None] * w.edge
+    edge_min, edge_max = tip.minimum(w.origin), tip.maximum(w.origin)
+    total = len(idx) * count
+    for start in range(0, total, _PAIR_BATCH):
+        pairs = torch.arange(start, min(start + _PAIR_BATCH, total), device=source.device)
+        edge, plane = idx[pairs // count], pairs % count
+        # The other wedge neighbour is on a finite mirror. Reject it if
+        # the whole mirror is inside both of the wedge's face half-spaces.
+        lo, hi = table.lower[plane], table.upper[plane]
+        valid = _exterior(w, edge, lo, hi, padding)
+        # Every reflection lies on a line segment between a terminal image
+        # and a point on the finite wedge. Their joint bounds must overlap
+        # the mirror in every world coordinate.
+        valid &= (image_min[plane].minimum(edge_min[edge]) <= hi + padding).all(-1)
+        valid &= (image_max[plane].maximum(edge_max[edge]) >= lo - padding).all(-1)
+        pairs = (edge * count + plane)[valid]
+        if not len(pairs):
+            continue
+        size = 2 * len(targets) * len(pairs)
+        for offset in range(0, size, _PAIR_BATCH):
+            tile = torch.arange(offset, min(offset + _PAIR_BATCH, size), device=source.device)
+            # Reconstruct the original [target, order, wedge, plane] index.
+            yield (tile // len(pairs)) * (len(w.length) * count) + pairs[tile % len(pairs)]
+
+
+def _inside_mirror(table, plane, mirror, distance):
+    # Match the tolerance used for the subsequent closest-hit distance.
+    # Distances are in metres and the BVH itself uses float32.
+    padding = _RAY_OFFSET + 1e-5 * distance + EPSILON_FLOAT * mirror.abs().amax(dim=-1)
+    inside = (mirror >= table.lower[plane] - padding[:, None])
+    inside &= (mirror <= table.upper[plane] + padding[:, None])
+    return inside.all(dim=-1)
 
 
 def _intersections(w, idx, plane, a, b):
@@ -82,7 +172,8 @@ def _unpack(rows, w, planes, source, targets):
 
 
 @torch.no_grad()
-def _visible(scene, w, planes, lookup, rows, source, targets):
+def _visible(scene, w, table, rows, source, targets):
+    planes = table.equations
     _, _, idx, plane, a, b = _unpack(rows, w, planes, source, targets)
     point, mirror, _, valid = _intersections(w, idx, planes[plane], a, b)
     n0, nn = w.n0[idx], w.nn[idx]
@@ -91,6 +182,7 @@ def _visible(scene, w, planes, lookup, rows, source, targets):
         exterior = torch.maximum(dot(segment, n0), dot(segment, nn))
         valid &= (length > MIN_SEGMENT_LENGTH) & (exterior > EPSILON_FLOAT * length)
     distance = (mirror - a).norm(dim=-1)
+    valid &= _inside_mirror(table, plane, mirror, distance)
     keep = (valid & (distance > MIN_SEGMENT_LENGTH)).nonzero().flatten()
     if not len(keep):
         return rows[:0], rows[:0]
@@ -99,7 +191,7 @@ def _visible(scene, w, planes, lookup, rows, source, targets):
     # in a real triangle. A mathematical plane alone has infinite support.
     direction = (mirror[keep] - a[keep]) / distance[keep, None]
     hit, _, ids, _ = scene.trace_closest(a[keep], direction, t_min=_RAY_OFFSET)
-    same = (ids[:, 1] >= 0) & (lookup[ids[:, 1].long()] == plane[keep])
+    same = (ids[:, 1] >= 0) & (table.lookup[ids[:, 1].long()] == plane[keep])
     same &= torch.isclose(hit.to(distance), distance[keep], atol=_RAY_OFFSET, rtol=1e-5)
     keep = keep[same]
     if not len(keep):
@@ -121,8 +213,8 @@ def reflected_diffraction_paths(
 ) -> ReflectedDiffractionPaths:
     """Return paths in target order using wedges from the same scene.
 
-    For N targets, W wedges and M distinct planes, both orders require
-    2*N*W*M candidates. Process bounded batches and rebuild only the P
+    For N targets, W wedges and M distinct planes, both orders examine
+    at most 2*N*W*M candidates. Process bounded batches and rebuild only the P
     accepted paths for autograd. The BVH and mirror planes stay fixed.
     Pass `planes=_planes(scene)` to reuse the plane table across TXs.
     """
@@ -131,12 +223,10 @@ def reflected_diffraction_paths(
     if source.shape != (3,) or targets.ndim != 2 or targets.shape[1] != 3:
         raise ValueError("Expected tx_position [3] and targets [N, 3]")
     w = geometry
-    planes, lookup = _planes(scene) if planes is None else planes
-    total = 2 * len(targets) * len(w.length) * len(planes)
+    table = _planes(scene) if planes is None else planes
     accepted = []
-    for start in range(0, total, _PAIR_BATCH):
-        rows = torch.arange(start, min(start + _PAIR_BATCH, total), device=scene.device)
-        ids, objects = _visible(scene, w, planes, lookup, rows, source, targets)
+    for rows in _candidate_batches(w, table, source, targets):
+        ids, objects = _visible(scene, w, table, rows, source, targets)
         if len(ids):
             accepted.append((ids, objects))
     if not accepted:
@@ -144,6 +234,12 @@ def reflected_diffraction_paths(
         return ReflectedDiffractionPaths(ids, xyz, xyz, xyz, xyz, ids, xyz, xyz, ids, ids.bool())
 
     rows, objects = (torch.cat(parts) for parts in zip(*accepted, strict=True))
+    # Different pair batches can contain the same target. Preserve the
+    # original order even when the path budget truncates an individual link.
+    if len(accepted) > 1:
+        rows, order = rows.sort()
+        objects = objects[order]
+    planes = table.equations
     target, first, idx, plane, a, b = _unpack(rows, w, planes, source, targets)
     point, mirror, normal, _ = _intersections(w, idx, planes[plane], a, b)
     n0, nn = w.n0[idx], w.nn[idx]
