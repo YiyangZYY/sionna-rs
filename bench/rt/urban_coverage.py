@@ -41,14 +41,15 @@ def run(args):
         torch.cuda.reset_peak_memory_stats()
         baseline = torch.cuda.memory_allocated()
     start = perf_counter()
-    streamed = solver(scene, output="coverage", tx_batch_size=16, **options)
+    streamed = solver(scene, output="coverage", tx_batch_size=args.batch, **options)
     if cuda:
         torch.cuda.synchronize()
     elapsed = perf_counter() - start
     peak = (torch.cuda.max_memory_allocated() - baseline) / 2**20 if cuda else None
-    dense = solver(scene, tx_batch_size=7, **options)
-    rss, row = dense.rss.max(0)
-    other = dense.rss.scatter(0, row[None], 0.).sum(0)
+    dense = solver(scene, tx_batch_size=args.reference_batch, **options)
+    power = dense.rss
+    rss, row = power.max(0)
+    other = power.scatter_(0, row[None], 0.).sum(0)
     sinr = rss / (other + scene.thermal_noise_power)
     assert rss.isfinite().all() and other.isfinite().all() and (other > 0).any()
     assert torch.equal(streamed.cell_ind, row.masked_fill(rss == 0, -1))
@@ -60,6 +61,7 @@ def run(args):
     assert changed > 0
     return dict(torch=torch.__version__, device=args.device, triangles=len(scene.bvh["tri_v0"]),
                 sites=args.sites, samples=args.samples, depth=args.depth, cells=rss.numel(),
+                batch=args.batch, reference_batch=args.reference_batch,
                 stronger_cells=changed, covered_cells=(rss > 0).sum().item(),
                 streamed_seconds=elapsed, peak_mib=peak)
 
@@ -72,7 +74,9 @@ if __name__ == "__main__":
     parser.add_argument("--sites", type=int, default=100)
     parser.add_argument("--samples", type=int, default=1024)
     parser.add_argument("--depth", type=int, default=1)
+    parser.add_argument("--batch", type=int, default=16)
+    parser.add_argument("--reference-batch", type=int, default=7)
     args = parser.parse_args()
-    if min(args.sites, args.depth, args.samples) <= 0:
-        parser.error("Sites, depth and samples must be positive")
+    if min(args.sites, args.depth, args.samples, args.batch, args.reference_batch) <= 0:
+        parser.error("Sites, depth, samples and batch sizes must be positive")
     print(json.dumps(run(args), indent=2))

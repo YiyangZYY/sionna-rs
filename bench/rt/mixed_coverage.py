@@ -35,7 +35,7 @@ def run(args):
     net.add_sites(torch.stack([x, torch.zeros_like(x), torch.full_like(x, 8.)], -1),
                   power_dbm=30., arrays=panel)
     options = dict(center=[0., 0., 1.5], size=[96., 40.], cell_size=[2., 2.],
-                   samples_per_tx=args.samples, max_depth=2, tx_batch_size=2, seed=42,
+                   samples_per_tx=args.samples, max_depth=2, tx_batch_size=args.batch, seed=42,
                    specular_reflection=True, transmission=True, refraction=True,
                    diffuse_reflection=True, reflection_model="jones")
     cuda = args.device == "cuda"
@@ -62,8 +62,9 @@ if __name__ == "__main__":
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--sites", type=int, default=8)
     parser.add_argument("--samples", type=int, default=4096)
+    parser.add_argument("--batch", type=int, default=2)
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
-    if args.sites < 2 or min(args.repeats, args.samples) < 1:
-        parser.error("Supply two or more sites and positive sample and repeat counts")
+    if args.sites < 2 or min(args.repeats, args.samples, args.batch) < 1:
+        parser.error("Supply two or more sites and positive sample, repeat and batch counts")
     print(json.dumps(run(args), indent=2))
