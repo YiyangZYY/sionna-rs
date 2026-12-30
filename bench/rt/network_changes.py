@@ -11,10 +11,12 @@ import sionna_rs.rt as rt
 from sionna_rs.sys import simulate_mobility
 
 
-def measure(fn, repeats, cuda):
+def measure(fn, repeats, cuda, *, before=None):
     timings = []
     peak = 0
     for _ in range(repeats):
+        if before is not None:
+            before()
         if cuda:
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
@@ -65,9 +67,13 @@ def run(args):
         net.sites["site1"].update(position=[15., 1., 10.], azimuth_deg=45.)
         fresh, results["move_all"] = measure(lambda: net.coverage(**options), args.repeats, cuda)
     sweep.solve(**trial)
-    moved, results["move_one"] = measure(lambda: sweep.solve(**trial), args.repeats, cuda)
-    for field in ("cell_ind", "rss", "interference", "sinr", "tx_positions"):
-        torch.testing.assert_close(getattr(fresh, field), getattr(moved, field), atol=1e-14, rtol=2e-5)
+    moved, results["move_one"] = measure(lambda: sweep.solve(**trial), args.repeats, cuda,
+                                         before=sweep.clear_edit_cache)
+    repeated, results["repeat_move"] = measure(lambda: sweep.solve(**trial), args.repeats, cuda)
+    results["edit_cache_bytes"] = sweep.edit_cache_bytes
+    for result in (moved, repeated):
+        for field in ("cell_ind", "rss", "interference", "sinr", "tx_positions"):
+            torch.testing.assert_close(getattr(fresh, field), getattr(result, field), atol=1e-14, rtol=2e-5)
 
     def simulate():
         return net.simulate(tracks, trigger_steps=2)

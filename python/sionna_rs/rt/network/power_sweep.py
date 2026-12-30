@@ -9,10 +9,11 @@ from copy import copy
 
 import torch
 
-from ..radio_map_solvers.budget import estimate_coverage
+from ..radio_map_solvers.budget import _bytes, estimate_coverage
 from ..radio_map_solvers.coverage import CoverageAccumulator
 from ..radio_map_solvers.coverage_map import CoverageMap
 from ..radio_map_solvers.radio_map_solver import RadioMapSolver
+from .edit_cache import EditCache
 from .retrace import RetraceSnapshot
 from .sites import expand_sites, sector_azimuths
 
@@ -36,7 +37,8 @@ class PowerSweep:
     """
 
     @torch.no_grad()
-    def __init__(self, scene, sites, editable, *, precoding_vec=None, memory_budget=None, **options):
+    def __init__(self, scene, sites, editable, *, precoding_vec=None, memory_budget=None,
+                 edit_cache_bytes=None, **options):
         self._sites = {name: site.names for name, site in sites.items()}
         self._names = tuple(scene.transmitters)
         active = set(expand_sites(self._sites, editable))
@@ -46,6 +48,10 @@ class PowerSweep:
         if "output" in options or "distributed" in options or "measurement_surface" in options:
             raise ValueError("Power sweeps require a single planar grid")
         options.setdefault("max_depth", 0)
+        if edit_cache_bytes is None:
+            edit_cache_bytes = 64 * 1024**2
+        if type(edit_cache_bytes) is not int or edit_cache_bytes < 0:
+            raise ValueError("edit_cache_bytes must be a nonnegative integer")
         if memory_budget is not None:
             if options["max_depth"] != 0:
                 raise ValueError("memory_budget supports direct coverage only")
@@ -54,6 +60,7 @@ class PowerSweep:
                                      tx_batch_size=options.get("tx_batch_size"),
                                      cell_batch_size=options.get("cell_batch_size"))
             options.update(tx_batch_size=plan.tx_batch_size, cell_batch_size=plan.cell_batch_size)
+            edit_cache_bytes = min(edit_cache_bytes, _bytes(memory_budget) - plan.estimated_bytes)
         options.setdefault("tx_batch_size", 16)
         options.setdefault("cell_batch_size", 4096)
         # Validate the complete beam specification before slicing by TX.
@@ -85,6 +92,7 @@ class PowerSweep:
                                 result.rss.flatten(), result.interference.flatten())
         part, beam = _subset(scene, self._names, rows, precoding_vec)
         self._grid = solver(part, precoding_vec=beam, output="full", **options)
+        self._cache = EditCache(self._grid, edit_cache_bytes)
         self._snapshot = None
         if options["max_depth"] > 0 or options.get("los", True):
             self._snapshot = RetraceSnapshot(part, beam, self._grid, options)
@@ -101,6 +109,15 @@ class PowerSweep:
         """Storage for the adjustable gain layers alone."""
         gain = self._grid.path_gain
         return gain.numel() * gain.element_size()
+
+    @property
+    def edit_cache_bytes(self) -> int:
+        """Bytes occupied by cached gain layers for edits, excluding the baseline."""
+        return self._cache.nbytes
+
+    def clear_edit_cache(self) -> None:
+        """Release cached edits while retaining the original prepared snapshot."""
+        self._cache.clear()
 
     def _expand(self, values, field):
         if values is None:
@@ -146,7 +163,7 @@ class PowerSweep:
                     yaw.update(zip(sectors, angles, strict=True))
             changed = self._snapshot.accumulate(
                 summary, grid, self._rows, locations, self._batch, self._tile,
-                moved=moved, yaw=yaw, tilt=tilt, beams=weights,
+                moved=moved, yaw=yaw, tilt=tilt, beams=weights, cache=self._cache,
             )
 
         # Read only contiguous runs of unchanged layers. Never duplicate a

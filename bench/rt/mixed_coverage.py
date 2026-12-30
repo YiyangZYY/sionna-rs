@@ -10,9 +10,11 @@ import torch
 import sionna_rs.rt as rt
 
 
-def measure(function, repeats, cuda):
+def measure(function, repeats, cuda, *, before=None):
     times = []
     for _ in range(repeats):
+        if before is not None:
+            before()
         if cuda:
             torch.cuda.synchronize()
         start = perf_counter()
@@ -50,11 +52,14 @@ def run(args):
         return sweep.solve(positions={"site0": position}, azimuth_deg={"site0": 10.})
 
     change()
-    partial, selective = measure(change, args.repeats, cuda)
-    for key in ("cell_ind", "tx_positions", "rss", "interference", "sinr"):
-        torch.testing.assert_close(getattr(full, key), getattr(partial, key), rtol=2e-5, atol=1e-14)
-    return dict(vars(args), torch=torch.__version__, prepare_ms=preparation,
-                full_ms=fresh, selective_ms=selective, cells=full.rss.numel())
+    partial, selective = measure(change, args.repeats, cuda, before=sweep.clear_edit_cache)
+    repeated, cached = measure(change, args.repeats, cuda)
+    for result in (partial, repeated):
+        for key in ("cell_ind", "tx_positions", "rss", "interference", "sinr"):
+            torch.testing.assert_close(getattr(full, key), getattr(result, key), rtol=2e-5, atol=1e-14)
+    return dict(vars(args), torch=torch.__version__, prepare_ms=preparation, full_ms=fresh,
+                selective_ms=selective, cached_ms=cached, edit_cache_bytes=sweep.edit_cache_bytes,
+                cells=full.rss.numel())
 
 
 if __name__ == "__main__":

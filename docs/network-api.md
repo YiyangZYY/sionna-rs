@@ -96,11 +96,35 @@ print(trial.explain([0., 0., 1.5]))
 
 Site azimuth sets the bearing of sector zero and spaces the other sectors
 equally. A sector angle applies to just that antenna. Power-only changes
-reuse cached gains. A position, angle or beam override retraces that
-sector on the original BVH with the prepared propagation settings. The
+reuse cached gains. The first time you use a new position, angle or beam, the solver
+retraces that sector on the original BVH with the prepared propagation settings. The
 solver reuses the remaining gain layers and the aggregate interference
 from fixed sites. Each trial starts from the prepared snapshot. Include
 all desired changes in one call.
+
+### Repeat a deployment with different powers
+
+Keep the same sweep and repeat the pose and beam settings in every call.
+Matching sectors reuse their path gains. Power, interference and serving
+indices are evaluated again. Omitted overrides revert to the prepared state.
+
+```python
+edit = dict(positions={"west": [-32., 0., 16.]}, azimuth_deg={"west": 15.})
+trial = sweep.solve({"west/1": 28.}, **edit)
+boosted = sweep.solve({"west/1": 33.}, **edit)
+print(sweep.edit_cache_bytes)  # additional retained gain storage
+sweep.clear_edit_cache()       # keep the prepared baseline
+```
+
+Each sweep retains up to 512 recently used sector gain layers on the grid
+device, with a default limit of 64 MiB. An explicit `memory_budget` also
+caps storage at the space left by the direct coverage estimate. The cache
+holds whole layers. `sweep.gain_bytes` counts the original editable layers
+separately. Set `edit_cache_bytes` in `net.prepare` to a byte limit, or to
+zero for a sequence of unique edits. On CUDA each lookup copies the
+sector pose and any explicit beam to the host to compare their values.
+
+### Override antenna weights
 
 For a beam override, supply a vector with one weight per antenna port.
 Here the second port lags the first by a quarter cycle.

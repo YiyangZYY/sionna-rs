@@ -83,9 +83,14 @@ class Network:
         return adaptive_coverage(self.scene, initial_samples=initial_samples,
                                  max_samples=max_samples, rtol=rtol, **options)
 
-    def prepare(self, editable, **options) -> PowerSweep:
-        """Cache selected gain layers and the remaining sites' coverage summary."""
-        return PowerSweep(self.scene, self._sites, editable, **options)
+    def prepare(self, editable, *, edit_cache_bytes=None, **options) -> PowerSweep:
+        """Cache selected gain layers and the remaining sites' coverage summary.
+
+        Repeated pose and beam edits reuse up to 512 recently traced sector
+        layers. The default storage limit is 64 MiB, reduced to the remaining
+        memory_budget when supplied. Set edit_cache_bytes=0 to disable reuse.
+        """
+        return PowerSweep(self.scene, self._sites, editable, edit_cache_bytes=edit_cache_bytes, **options)
 
     def simulate(self, positions, **options):
         """Simulate direct links, handovers and load along [steps, users, 3] tracks."""

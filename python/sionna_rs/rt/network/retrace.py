@@ -97,7 +97,7 @@ class RetraceSnapshot:
                     versions[i, key] = (id(tensor), tensor._version)
         return versions
 
-    def _sampled(self, summary, grid, global_rows, positions, batch, devices, beam, rows):
+    def _sampled(self, summary, grid, global_rows, positions, batch, devices, beam, rows, cache, keys):
         """The planar solver needs a whole grid per active sector batch."""
         solver = RadioMapSolver()
         names = list(devices)
@@ -111,16 +111,36 @@ class RetraceSnapshot:
             ids = global_rows.index_select(0, local)
             positions.index_copy_(0, ids, result.tx_positions)
             powers = grid.tx_powers.index_select(0, local)[:, None]
-            summary.add_ordered_tile(result.path_gain.flatten(1) * powers, ids, slice(None))
+            gain = result.path_gain.flatten(1)
+            summary.add_ordered_tile(gain * powers, ids, slice(None))
+            pending = cache.reserve(selected, keys)
+            cache.fill(pending, slice(None), gain)
+            cache.publish(pending)
+
+    @staticmethod
+    def _reuse(summary, grid, global_rows, positions, batch, step, cached):
+        """Merge hits in scene order. Only the temporary power tile may be mutated."""
+        cells = grid.path_gain[0].numel()
+        for start in range(0, len(cached), batch):
+            chunk = cached[start:start + batch]
+            local = global_rows.new_tensor([i for i, _, _ in chunk])
+            ids = global_rows.index_select(0, local)
+            positions.index_copy_(0, ids, torch.stack([pos for _, pos, _ in chunk]))
+            powers = grid.tx_powers.index_select(0, local)[:, None]
+            for offset in range(0, cells, step):
+                tile = slice(offset, offset + step)
+                gain = torch.stack([layer[tile] for _, _, layer in chunk])
+                summary.add_ordered_tile(gain.mul_(powers), ids, tile)
 
     def accumulate(self, summary, grid, global_rows, positions, batch, step, *,
-                   moved, yaw, tilt, beams):
+                   moved, yaw, tilt, beams, cache):
         """Merge changed rows in bounded tiles. Return their local row numbers."""
         if self._versions is not None and self._versions != self._bvh_versions(self.scene):
             raise RuntimeError("Prepared BVH changed in place. Rebuild the scene and sweep.")
         changed = moved.keys() | yaw.keys() | tilt.keys() | beams.keys()
         groups = {False: {}, True: {}}
         rows = {}
+        keys, cached = {}, []
         for i, name in enumerate(grid.tx_names):
             if name not in changed:
                 continue
@@ -139,8 +159,18 @@ class RetraceSnapshot:
                             raise ValueError("Each antenna angle must be a scalar in degrees")
                         angles[axis] = value.deg2rad()
                 device.orientation = angles
-            groups[name in beams][name] = device
             rows[name] = i
+            keys[name] = cache.key(self.scene, device, beams)
+            layer = cache.lookup(keys[name])
+            if layer is None:
+                groups[name in beams][name] = device
+            else:
+                cached.append((i, device.position, layer))
+
+        if cached:
+            self._reuse(summary, grid, global_rows, positions, batch, step, cached)
+            cached.clear()
+            del layer
 
         centers = grid.cell_centers.reshape(-1, 3)
         for override, devices in groups.items():
@@ -148,7 +178,7 @@ class RetraceSnapshot:
                 continue
             beam = beams if override else self.beam
             if self._options is not None:
-                self._sampled(summary, grid, global_rows, positions, batch, devices, beam, rows)
+                self._sampled(summary, grid, global_rows, positions, batch, devices, beam, rows, cache, keys)
                 continue
             part = copy(self.scene)
             part._transmitters = devices
@@ -162,6 +192,9 @@ class RetraceSnapshot:
                 origins = torch.stack([tx.position.to(centers) for tx in txs])
                 positions.index_copy_(0, ids, origins)
                 powers = grid.tx_powers.index_select(0, selected)[:, None]
+                pending = cache.reserve([tx.name for tx in txs], keys)
                 for tile, gain in _los_tiles(part, array, txs, origins, centers, weights, step):
                     summary.add_ordered_tile(gain * powers, ids, tile)
+                    cache.fill(pending, tile, gain)
+                cache.publish(pending)
         return list(rows.values())
