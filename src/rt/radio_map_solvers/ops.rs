@@ -271,3 +271,73 @@ pub unsafe fn project_planar_cells(
         )),
     }
 }
+
+/// Apply the XPD rotation and Lambertian gain to a batch of world fields.
+///
+/// # Safety
+/// The seven contiguous inputs are incident, outgoing and normal vectors
+/// [n,3], two fields [n,4,ports], scattering [n] and XPD [n,2,2].
+/// The disjoint output is [n,4,ports], padded to BLOCK rows on CUDA.
+/// All buffers must stay alive on the given device until completion.
+pub unsafe fn lambertian_field(
+    output: *mut f32,
+    inputs: [*const f32; 7],
+    n: usize,
+    ports: usize,
+    angle: f32,
+    device: Device,
+) -> Result<()> {
+    if !(1..=2).contains(&ports) || !angle.is_finite() || angle < 0. {
+        return Err(Error::Invalid(
+            "invalid polarizations or solid angle".into(),
+        ));
+    }
+    if n == 0 {
+        return Ok(());
+    }
+    match device {
+        Device::Cpu => {
+            let [ki, ko, normal, field, reflected, scattering, xpd] = inputs;
+            for i in 0..n {
+                for p in 0..ports {
+                    let offset = |j| (4 * i + j) * ports + p;
+                    let read =
+                        |a: *const f32| std::array::from_fn(|j| unsafe { *a.add(offset(j)) });
+                    let out = unsafe {
+                        super::lambertian::scatter(
+                            *ki.cast::<[f32; 3]>().add(i),
+                            *ko.cast::<[f32; 3]>().add(i),
+                            *normal.cast::<[f32; 3]>().add(i),
+                            read(field),
+                            read(reflected),
+                            *xpd.cast::<[f32; 4]>().add(i),
+                            *scattering.add(i) * angle.sqrt(),
+                        )
+                    };
+                    for (j, value) in out.into_iter().enumerate() {
+                        unsafe {
+                            *output.add(offset(j)) = value;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        #[cfg(feature = "cuda")]
+        Device::Cuda { index, stream } => unsafe {
+            super::cuda::lambertian_field(
+                output as u64,
+                inputs.map(|p| p as u64),
+                n,
+                ports,
+                angle,
+                index,
+                stream,
+            )
+        },
+        #[cfg(not(feature = "cuda"))]
+        Device::Cuda { .. } => Err(Error::Unsupported(
+            "this build of sionna-rs has no CUDA kernels".into(),
+        )),
+    }
+}

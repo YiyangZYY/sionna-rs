@@ -1,5 +1,6 @@
 //! Ray-tracing radio map solvers, mirroring `sionna.rt.radio_map_solvers`.
 
+mod lambertian;
 pub mod ops;
 pub mod planar;
 

@@ -1,6 +1,9 @@
 //! Launching the batched multi-TX planar radio-map cutile-rs kernel on PyTorch's memory and stream.
 
+mod lambertian;
 mod planar;
+
+use lambertian::lambertian_kernel;
 
 use crate::cuda::BLOCK;
 use crate::cuda::borrow::context_and_stream;
@@ -159,9 +162,68 @@ pub unsafe fn project_planar_cells(
     Ok(())
 }
 
+/// Queue Lambertian scattering for one or two polarizations per hit.
+///
+/// # Safety
+/// Buffers follow the contract of `ops::lambertian_field`.
+pub unsafe fn lambertian_field(
+    output: u64,
+    inputs: [u64; 7],
+    n: usize,
+    ports: usize,
+    angle: f32,
+    device: usize,
+    stream: u64,
+) -> Result<()> {
+    if !(1..=2).contains(&ports) || n > (i32::MAX as usize / (4 * ports)) - BLOCK {
+        return Err(Error::Unsupported(
+            "Lambertian field offsets exceed i32".into(),
+        ));
+    }
+    let (_ctx, stream) = context_and_stream(device, stream)?;
+    let [ki, ko, normal, field, reflected, scattering, xpd] = inputs.map(ptr::<f32>);
+    let _ = unsafe {
+        lambertian_kernel::lambertian_field(
+            ptr::<f32>(output),
+            ki,
+            ko,
+            normal,
+            field,
+            reflected,
+            scattering,
+            xpd,
+            dynamic_count(n)?,
+            dynamic_count(ports)?,
+            angle.sqrt(),
+        )
+        .grid(((n * ports).div_ceil(BLOCK) as u32, 1, 1))
+        .generics(vec![BLOCK.to_string()])
+        .async_on(&stream)
+    }
+    .map_err(|e| Error::Cuda(format!("lambertian_field launch failed: {e:?}")))?;
+    Ok(())
+}
+
 /// Every kernel this module launches, for filling the shipped kernel cache.
 pub(crate) fn variants() -> Vec<Variant> {
     vec![
+        Variant {
+            ast: lambertian_kernel::__module_ast_self,
+            module: "lambertian_kernel",
+            function: "lambertian_field",
+            generics: vec![BLOCK.to_string()],
+            params: Vec::new(),
+            scalars: vec![
+                "output",
+                "incident",
+                "outgoing",
+                "normals",
+                "field",
+                "reflected",
+                "scattering",
+                "xpd",
+            ],
+        },
         Variant {
             ast: planar_radio_map_kernel::__module_ast_self,
             module: "planar_radio_map_kernel",

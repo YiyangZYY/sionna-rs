@@ -3,12 +3,15 @@
 import argparse
 import json
 import math
+from contextlib import nullcontext
 from pathlib import Path
 from time import perf_counter
+from unittest.mock import patch
 
 import torch
 
 import sionna_rs.rt as rt
+from sionna_rs._ops.rt import lambertian
 
 
 @torch.no_grad()
@@ -36,17 +39,36 @@ def run(args):
                    reflection_model="jones", transmission=True, diffuse_reflection=True)
     solver = rt.RadioMapSolver()
     cuda = args.device == "cuda"
+    native_rays = 0
+    native = lambertian.lambertian_field
+
+    def counted(incident, *args, **kwargs):
+        nonlocal native_rays
+        native_rays += len(incident)
+        return native(incident, *args, **kwargs)
+
+    streamed_backend = nullcontext()
+    reference = nullcontext()
+    if args.tensor_diffuse_reference:
+        if not cuda or not lambertian.HAS_CUDA_LAMBERTIAN:
+            raise ValueError("A CUDA build with native Lambertian scattering is required for this comparison")
+        streamed_backend = patch.object(lambertian, "lambertian_field", counted)
+        reference = patch.object(lambertian, "HAS_CUDA_LAMBERTIAN", False)
     if cuda:
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         baseline = torch.cuda.memory_allocated()
     start = perf_counter()
-    streamed = solver(scene, output="coverage", tx_batch_size=args.batch, **options)
+    with streamed_backend:
+        streamed = solver(scene, output="coverage", tx_batch_size=args.batch, **options)
     if cuda:
         torch.cuda.synchronize()
     elapsed = perf_counter() - start
     peak = (torch.cuda.max_memory_allocated() - baseline) / 2**20 if cuda else None
-    dense = solver(scene, tx_batch_size=args.reference_batch, **options)
+    if args.tensor_diffuse_reference and not native_rays:
+        raise RuntimeError("The streamed solve did not exercise native Lambertian scattering")
+    with reference:
+        dense = solver(scene, tx_batch_size=args.reference_batch, **options)
     power = dense.rss
     rss, row = power.max(0)
     other = power.scatter_(0, row[None], 0.).sum(0)
@@ -62,6 +84,8 @@ def run(args):
     return dict(torch=torch.__version__, device=args.device, triangles=len(scene.bvh["tri_v0"]),
                 sites=args.sites, samples=args.samples, depth=args.depth, cells=rss.numel(),
                 batch=args.batch, reference_batch=args.reference_batch,
+                tensor_diffuse_reference=args.tensor_diffuse_reference,
+                native_diffuse_rays=native_rays if args.tensor_diffuse_reference else None,
                 stronger_cells=changed, covered_cells=(rss > 0).sum().item(),
                 streamed_seconds=elapsed, peak_mib=peak)
 
@@ -76,6 +100,8 @@ if __name__ == "__main__":
     parser.add_argument("--depth", type=int, default=1)
     parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--reference-batch", type=int, default=7)
+    parser.add_argument("--tensor-diffuse-reference", action="store_true",
+                        help="Use the PyTorch Lambertian field transfer for the dense reference only")
     args = parser.parse_args()
     if min(args.sites, args.depth, args.samples, args.batch, args.reference_batch) <= 0:
         parser.error("Sites, depth, samples and batch sizes must be positive")

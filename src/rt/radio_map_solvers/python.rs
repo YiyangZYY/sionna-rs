@@ -7,7 +7,8 @@ use pyo3::prelude::*;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(trace_radio_map_planar, m)?)?;
-    m.add_function(wrap_pyfunction!(project_planar_cells, m)?)
+    m.add_function(wrap_pyfunction!(project_planar_cells, m)?)?;
+    m.add_function(wrap_pyfunction!(lambertian_field, m)?)
 }
 
 /// Fused multi-TX multi-bounce planar radio-map ray tracing into `out_cells` and `out_contribs`.
@@ -130,6 +131,37 @@ fn project_planar_cells(
             ny,
             coefficient,
             polarized,
+            dev,
+        )
+    })
+    .map_err(py_err)
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn lambertian_field(
+    py: Python<'_>,
+    output: usize,
+    inputs: [usize; 7],
+    n: usize,
+    ports: usize,
+    angle: f32,
+    dtype: &str,
+    device_type: &str,
+    device_index: usize,
+    stream: u64,
+) -> PyResult<()> {
+    if dtype != "float32" {
+        return Err(PyValueError::new_err("lambertian_field requires float32"));
+    }
+    let dev = device(device_type, device_index, stream)?;
+    py.detach(|| unsafe {
+        ops::lambertian_field(
+            output as *mut f32,
+            inputs.map(|p| p as *const f32),
+            n,
+            ports,
+            angle,
             dev,
         )
     })

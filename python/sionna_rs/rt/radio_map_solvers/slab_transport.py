@@ -10,6 +10,8 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
+from sionna_rs._ops.rt import lambertian
+
 from ..constants import PI, SPEED_OF_LIGHT
 from ..radio_materials.itu_material import ITURadioMaterial
 from ..radio_materials.radio_material import (
@@ -108,5 +110,14 @@ def slab_fields(table, hit, events, outgoing):
         reduction = (1. - scattering.square()).clamp_min(0.).sqrt()
         fields["reflection"] = reflected * reduction[..., None, None]
     if "diffuse" in events:
-        fields["diffuse"] = _diffuse(hit, outgoing, reflected, scattering, table.xpd[rows])
+        xpd = table.xpd[rows]
+        if (hit.field.is_cuda and hit.field.dtype == torch.float32 and hit.field.shape[-1] in (1, 2)
+                and lambertian.HAS_CUDA_LAMBERTIAN):
+            n = len(hit.field)
+            fields["diffuse"] = lambertian.lambertian_field(
+                hit.dirs, outgoing, hit.normals, hit.field, reflected,
+                scattering.expand(n), xpd.expand(n, 2, 2), solid_angle=hit.solid_angle,
+            )
+        else:
+            fields["diffuse"] = _diffuse(hit, outgoing, reflected, scattering, xpd)
     return fields
