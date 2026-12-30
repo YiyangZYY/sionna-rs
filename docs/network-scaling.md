@@ -98,6 +98,25 @@ interference and SINR against their own full solves for all 960 cells.
 When the entire deployment fits in one GPU batch, updating one site
 saves little time in this example.
 
+### Repeating a position and bearing
+
+For a repeated edit, the [prepared sweep](network-api.md#repeat-a-deployment-with-different-powers)
+can reuse a sector's path gain. Run the same street benchmark with
+`--batch 8 --repeats 7`. The benchmark clears the edit cache before each
+retrace outside the timed interval, then times the identical edit with
+a populated cache. It checks both answers against a fresh solve.
+
+| Device | Full solve | One uncached edit | Repeated edit | Retained gain |
+| --- | ---: | ---: | ---: | ---: |
+| CPU, four threads | 183.14 ms | 49.60 ms | 0.22 ms | 3,840 bytes |
+| Shared RTX 3080 | 67.82 ms | 57.95 ms | 2.48 ms | 3,840 bytes |
+
+These are medians from a separate run on a shared machine. The repeated
+case avoids tracing that sector. It still merges all powers and computes
+the final coverage. A new position or beam requires another solve.
+
+### Batching surface interactions
+
 A separate test alternated the original transport from `907822d` with
 the batched implementation from `3444f53` in the same process. It used
 the initial positions, eight TXs per batch and one warm-up per version.
@@ -115,8 +134,15 @@ diffuse samples on the same device. The solver limits a launch to
 With standard Lambertian materials and transmission plus reflection or
 scattering, inference shares one Fresnel evaluation across branches.
 Custom materials and gradient calculations use the individual material
-methods. The implementation uses batched PyTorch operations and the
-existing native BVH tracer on CPU and CUDA.
+methods. In float32 CUDA inference with transmission and Lambertian
+scattering, a fused kernel rotates the polarizations and scales each
+field after the slab solve. It supports one or two incident polarizations.
+
+Run `python bench/rt/lambertian.py` to check 65,536 dual-polarized fields
+against the tensor implementation. On a shared RTX 3080, the synchronized
+medians of 101 alternating calls after five warmups were 6.09 ms for
+PyTorch and 0.326 ms for the fused kernel. This isolates field transfer
+and excludes Fresnel coefficients, traversal and coverage accumulation.
 
 ## Mixed propagation on a city mesh
 
@@ -195,6 +221,25 @@ on a shared machine.
 | Shared RTX 3080 | 1 | 4.62 s | 43.67 MiB | 4,090 |
 | Shared RTX 3080 | 2 | 10.03 s | 43.67 MiB | 4,095 |
 | Shared RTX 3080 | 3 | 32.99 s | 43.67 MiB | 4,096 |
+
+### Compare native and tensor scattering
+
+To check the CUDA Lambertian field kernel against the original PyTorch
+calculation, keep native scattering in the streamed solve and disable
+it for the dense reference. The benchmark counts rays entering the
+kernel and fails if none reach it.
+
+```bash
+python bench/rt/urban_coverage.py --device cuda --sites 10000 --depth 3 \
+    --batch 64 --reference-batch 48 --tensor-diffuse-reference
+```
+
+In this run the native kernel processed 39,056,904 ray hits across all
+branches and depths. The streamed solve took 28.86 s and added 43.56 MiB
+of peak PyTorch allocation. All 4,096 serving indices matched. RSS,
+interference and SINR passed `rtol=2e-5, atol=0`. The two solves share
+the same scene, launch lattice, slab coefficients and projection kernel.
+Timing varies with other work on the GPU.
 
 ### Planar projection on CUDA
 

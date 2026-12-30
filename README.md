@@ -29,8 +29,8 @@ The diagnostic runs native QPSK demapping and checks its gradients. See [CUDA bu
 
 ## Experiments
 
-- [Manage sites and sectors](docs/network-api.md) on one scene, retrace only changed sectors, plot SINR differences and simulate long routes in time blocks. Build from this checkout for `sionna_rs.Network`.
-- [Trace diffraction around corners](docs/diffraction.md) and [adapt the ray count per transmitter](docs/network-api.md#refine-sampling-independently-for-each-transmitter).
+- [Manage sites and sectors](docs/network-api.md) on one scene, [reuse repeated sector edits](docs/network-api.md#repeat-a-deployment-with-different-powers), plot SINR differences and simulate long routes in time blocks. Build from this checkout for `sionna_rs.Network`.
+- [Trace diffraction around corners](docs/diffraction.md), [search a city mesh](docs/diffraction.md#search-a-city-mesh) and [adapt the ray count per transmitter](docs/network-api.md#refine-sampling-independently-for-each-transmitter).
 - [Map power through walls](docs/transmission.md) with polarization-aware reflection, thin-slab transmission and diffuse scattering on one grid.
 - [Trace selected links](docs/sparse-paths.md) by transmitter and receiver name, including sites with different antenna arrays.
 - [Resume a Monte Carlo sweep](docs/validation.md#resume-a-monte-carlo-sweep) with saved batch counts and PyTorch random states.

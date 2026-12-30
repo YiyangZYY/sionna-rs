@@ -62,7 +62,7 @@ The first save precedes the first batch. A save occurs every `every` batches wit
 | PathSolver | [UTD diffraction](diffraction.md) supports single-edge paths, optional open edges and one specular bounce before or after the edge. The solver traces at most 4096 paths per receiver/transmitter pair. Moving surface interactions contribute to Doppler. |
 | CIR, CFR and taps | Solver-generated paths reference delay and phase to each link's first arrival by default. Use `normalize_delays=False` for absolute propagation phase. Power normalization averages across antenna pairs within a link. |
 | RadioMapSolver | Mesh maps support LoS only. The planar [Jones model](transmission.md) supports combinations of specular reflection, thin-slab transmission and diffuse scattering. Planar [diffraction](diffraction.md#map-the-contribution-of-reflected-diffraction) sums path powers at cell centers and optionally includes a single specular reflection before or after an edge. The scalar specular beam model assumes single polarization and 45° incidence. Use `refraction=False` for reflected beams without transmission. Ray hits and cell assignments are discrete. Coverage summaries are inference-only. Default weights are normalized across ports. Use `precoding_vec="element"` for element-only maps. |
-| [Network](network-api.md) | Single-carrier inference. Power changes reuse a fixed planar snapshot. Position and beam changes retrace selected sectors with the prepared planar propagation model. Automatic tile sizing and streaming user tracks cover direct paths only. [Sparse paths](sparse-paths.md) allow different TX arrays and a common RX array. |
+| [Network](network-api.md) | Single-carrier inference. Power changes reuse a fixed planar snapshot. New positions, angles and beams retrace the affected sectors. [Repeated edits](network-api.md#repeat-a-deployment-with-different-powers) reuse gains within the same sweep when the sector layer fits its cache. Automatic tile sizing and streaming user tracks cover direct paths only. [Sparse paths](sparse-paths.md) allow different TX arrays and a common RX array. |
 | [Mobile networks](mobile-network.md) | Scene queries evaluate LoS. Full planar maps supply cell-level samples with any solved reflections. SYS uses discrete handovers, fixed co-channel interference from all other transmitting sites, equal airtime and demand-capped Shannon rates. |
 | Sampling | PathSolver and the RadioMapSolver launch lattice are deterministic. On diffuse maps `seed` changes the outgoing scattering directions. Trials with the same seed share random numbers across transmitters on a device. CPU and CUDA use different random streams. [Adaptive sampling](network-api.md#refine-sampling-independently-for-each-transmitter) monitors whole-grid gain changes per TX. |
 
@@ -98,6 +98,17 @@ pytest -q python/tests
 ```
 
 Check the GPU cases actually ran. The suite exercises RT ray and bounce counts, SYS dimensions and signed ILLA fill values, convolutional and OSD codes and MIMO detection. A fixed random stream checks HARQ outcomes against the transport block error probability, including a high-SINR case where a code block can still fail. Repeat on each target architecture before claiming support.
+
+### RT regression checks for a development build
+
+The [Lambertian field tests](../python/tests/_ops/rt/test_lambertian.py)
+cover one and two incident polarizations, grazing angles, the pole basis,
+zero fields and CUDA Graph replay. The [city mesh comparison](network-scaling.md#compare-native-and-tensor-scattering)
+checks the final coverage with native scattering enabled only on the
+streaming side. The [mirror search benchmark](diffraction.md#search-a-city-mesh)
+checks each visible path in order. The [edit cache tests](../python/tests/rt/test_edit_cache.py)
+check both results and tracing work after repeated or partial edits,
+in-place input changes, eviction and interrupted solves.
 
 ### 0.2.0rc1 installed-wheel results
 

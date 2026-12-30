@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Reuse [repeated position, orientation and beam edits](docs/network-api.md#repeat-a-deployment-with-different-powers) in prepared sweeps. Use `edit_cache_bytes=0` to disable the additional gain storage.
+- [Index finite edges](docs/diffraction.md#search-a-city-mesh) for large reflected diffraction searches and stream groups of accepted paths into planar maps.
+- Fuse Lambertian polarization transfer in float32 CUDA inference for mixed transmission and diffuse scattering.
+
 - Fuse plane crossings, cell indices and power weighting for float32 CUDA inference. Retain the PyTorch implementation for gradients.
 - Cull finite mirror candidates before diffraction visibility queries.
 - Batch same-array transmitters for [mixed planar propagation](docs/network-scaling.md#mixed-propagation-on-a-city-mesh). Share the Fresnel calculation across reflection, transmission and Lambertian scattering during inference.
