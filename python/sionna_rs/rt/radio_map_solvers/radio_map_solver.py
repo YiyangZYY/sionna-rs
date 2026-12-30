@@ -25,7 +25,7 @@ from sionna_rs.rt.radio_map_solvers.coverage_map import CoverageMap
 from sionna_rs.rt.radio_map_solvers.precoding import element_gain, precoded_gain, tx_rotations
 from sionna_rs.rt.radio_map_solvers.specular import shoot_and_accumulate_planar
 from sionna_rs.rt.radio_map_solvers.transmitter_batches import transmitter_batches
-from sionna_rs.rt.utils.reflected_wedges import _TREE_THRESHOLD, _planes
+from sionna_rs.rt.utils.reflected_wedges import _planes
 from sionna_rs.rt.utils.wedges import wedges
 
 
@@ -298,8 +298,8 @@ class RadioMapSolver:
                     planes = getattr(scene, "_prepared_planes", None)
                     if planes is None:
                         planes = _planes(scene)
-                    if candidates * len(planes.equations) >= _TREE_THRESHOLD:
-                        # Shared tree queries benefit from nearby cells. Mirror
+                    if candidates * len(planes.equations) >= 16_384:
+                        # Both searches share work across nearby cells. Mirror
                         # paths stream separately from the single-edge terms.
                         cells = min(cells, 32)
                     else:

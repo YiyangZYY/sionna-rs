@@ -16,7 +16,7 @@ from .geometry import dot, normalize
 from .wedges import DiffractionPaths, Wedges, _point
 
 _PAIR_BATCH = 65_536
-_TREE_THRESHOLD = 16_384  # below this the flat vectorized search is cheaper
+_TREE_THRESHOLD = 16_384
 _RAY_OFFSET = 1e-4  # metres, smaller than the minimum physical segment
 
 
@@ -92,6 +92,13 @@ def _image_bounds(planes, lower, upper):
     return image - extent, image + extent
 
 
+def _use_tree(w, table):
+    # On CUDA each level requires compaction and more kernel launches.
+    # Keep a single batch of wedge/plane pairs in the flat search.
+    threshold = 4 * _TREE_THRESHOLD if w.length.is_cuda else _TREE_THRESHOLD
+    return len(w.length) * len(table.equations) >= threshold
+
+
 def _spatial_batches(w, table, source, targets, padding):
     """Separate the two orders so a distant TX never inflates the RX box."""
     from .wedge_tree import mirror_pairs
@@ -129,7 +136,7 @@ def _candidate_batches(w, table, source, targets):
     scale = torch.stack((lower.abs().amax(), upper.abs().amax(),
                          table.lower.abs().amax(), table.upper.abs().amax())).amax()
     padding = _RAY_OFFSET + 8 * EPSILON_FLOAT * scale
-    if count * len(w.length) >= _TREE_THRESHOLD:
+    if _use_tree(w, table):
         yield from _spatial_batches(w, table, source, targets, padding)
         return
     idx = torch.arange(len(w.length), device=source.device)
@@ -281,7 +288,7 @@ def _paths(w, table, source, targets, accepted):
     rows, objects = (torch.cat(parts) for parts in zip(*accepted, strict=True))
     # Different pair batches can contain the same target. Preserve the
     # original order even when the path budget truncates an individual link.
-    if len(accepted) > 1 or len(table.equations) * len(w.length) >= _TREE_THRESHOLD:
+    if len(accepted) > 1 or _use_tree(w, table):
         rows, order = rows.sort()
         objects = objects[order]
     planes = table.equations

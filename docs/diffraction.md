@@ -81,7 +81,8 @@ UTD spreading uses the full distance on each side of the wedge.
 For one TX, the upper bound on candidates is twice the product of target
 count, edge count and distinct plane count. The solver rejects impossible
 edge and plane pairs using the wedge faces and finite mirror bounds. It
-tests up to 65,536 candidates per batch and retains visible paths. In the original flat search on the
+tests up to 65,536 candidates per batch and retains visible paths.
+In the original flat search on the
 [street canyon](../python/tests/rt/test_wedge_pruning.py) with cars,
 16 receivers, 216 edges and 101 planes, this reduced the number of rays
 sent to the closest-hit query from 33,104 to 3,791 on CPU. All 709 visible
@@ -89,10 +90,11 @@ paths matched the exhaustive search, including their order.
 
 ### Search a city mesh
 
-For at least 16,384 wedge and plane pairs, the solver indexes bounding
-boxes of finite edges in a tree. It clips possible segments between a
-terminal image and each edge box against the mirror bounds, testing the
-two interaction orders separately. Each geometry snapshot builds the
+The solver indexes bounding boxes of finite edges in a tree when the
+number of wedge and plane pairs reaches 16,384 on CPU or 65,536 on CUDA.
+It clips possible segments between a terminal image and each edge box
+against the mirror bounds, testing the two interaction orders separately.
+Each geometry snapshot builds the
 index once. Planar maps stream accepted paths in groups of at most
 65,536. Channel queries restore the original order before truncating.
 
@@ -111,8 +113,14 @@ python bench/rt/reflected_diffraction.py
 python bench/rt/reflected_diffraction.py --scene munich
 ```
 
-Street times are medians of three runs. Munich uses the local Sionna RT
-scene in `refCode` and one run per mode, from (0, 0, 30) to (25, 5, 1.5) m.
+Street times are medians of three runs. On the shared RTX 3080 the same
+street test, run with `--device cuda`, took 44.15 ms for flat search and
+81.95 ms for the tree. The smaller candidate count did not offset the
+additional kernel launches. The default CUDA threshold keeps this scene
+on flat search. Both searches share work across nearby map cells.
+
+Munich uses the local Sionna RT scene in `refCode` and one run per mode,
+from (0, 0, 30) to (25, 5, 1.5) m.
 The first indexed solve includes tree construction. Both modes exclude
 edge and plane extraction. The Munich mesh has 29,737 edges and 34,342
 planes. The reduction depends on geometry. Overlapping mirror bounds

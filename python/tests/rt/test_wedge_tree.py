@@ -60,3 +60,22 @@ def test_spatial_culling_and_tiled_map_agree_with_flat_search(monkeypatch):
         reference = solver(scene, cell_batch_size=1, **opts)
     assert 0 < pruned < sum(counts)
     torch.testing.assert_close(result.path_gain, reference.path_gain, rtol=1e-5, atol=0.)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=gpu)])
+def test_street_search_dispatch_keeps_tiled_map_equivalence(device, monkeypatch):
+    scene = rt.load_scene(rt.scenes.simple_street_canyon_with_cars, merge_shapes=False, device=device)
+    w = wedges(scene)
+    planes = rw._planes(scene)
+    assert rw._use_tree(w, planes) == (device == "cpu")
+    scene.tx_array = rt.PlanarArray(1, 1, device=device)
+    scene.set_transmitters([[-21., 2., 10.]])
+    opts = dict(center=[-.5, 0., 1.5], size=[8., 4.], cell_size=[1., 4.], max_depth=2,
+                reflection_model="jones", los=False, samples_per_tx=0, diffraction=True,
+                reflected_diffraction=True, refraction=False)
+    with torch.no_grad():
+        solver = rt.RadioMapSolver()
+        default = solver(scene, **opts)
+        monkeypatch.setattr(rw, "_TREE_THRESHOLD", 0 if device == "cuda" else 10**6)
+        alternate = solver(scene, **opts)
+    torch.testing.assert_close(default.path_gain, alternate.path_gain, rtol=1e-5, atol=0.)
