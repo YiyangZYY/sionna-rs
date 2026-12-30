@@ -15,6 +15,7 @@ from sionna_rs.rt.constants import PI
 from sionna_rs.rt.radio_map_solvers.diffuse import hemisphere, scatter
 from sionna_rs.rt.radio_map_solvers.material_groups import material_groups
 from sionna_rs.rt.radio_map_solvers.precoding import array_weights, element_gain, tx_rotations
+from sionna_rs.rt.radio_map_solvers.slab_transport import slab_fields, slab_table
 from sionna_rs.rt.utils.fibonacci import fibonacci_lattice
 
 
@@ -96,7 +97,7 @@ def _surface(origins, dirs, distance, ids, normals, rows):
 
 
 def _trace(scene, rmap, layers, positions, rotations, array, weights, rays, max_depth, scale,
-           solid_angle, polarized, events, generators):
+           solid_angle, polarized, events, generators, slabs):
     # Launch in TX-major order. Carry the site along with each surviving ray.
     origins = positions[:, None].expand(-1, len(rays), -1).reshape(-1, 3)
     dirs = rays.expand(len(positions), -1, -1).reshape(-1, 3)
@@ -125,11 +126,15 @@ def _trace(scene, rmap, layers, positions, rotations, array, weights, rays, max_
     pending = [_Hit(sites, *surface, field, beam, solid_angle, 1)]
     while pending:
         hit = pending.pop()
-        groups = material_groups(scene._material_per_object, hit.objects)
+        scattered = hemisphere(hit.normals, generators, hit.sites) if generators else None
+        if slabs is None:
+            groups = material_groups(scene._material_per_object, hit.objects)
+        else:
+            fields = slab_fields(slabs, hit, events, scattered)
         for event in events:
             angle = hit.solid_angle
             if event == "diffuse":
-                directions = hemisphere(hit.normals, generators, hit.sites)
+                directions = scattered
                 angle = 2. * PI
             elif event == "reflection":
                 dot = (hit.dirs * hit.normals).sum(-1, keepdim=True)
@@ -137,7 +142,10 @@ def _trace(scene, rmap, layers, positions, rotations, array, weights, rays, max_
             else:
                 # A thin slab already incorporates the internal bounces.
                 directions = hit.dirs
-            field = _interact(scene, hit, directions, event, polarized, groups)
+            if slabs is None:
+                field = _interact(scene, hit, directions, event, polarized, groups)
+            else:
+                field = fields[event]
             power = _power(field, hit.beam, polarized)
             distance, _, ids, normals = scene.trace_closest(hit.points, directions, t_min=1e-3)
             _add_cells(rmap, layers, hit, directions, distance, power, scale * angle, polarized)
@@ -166,6 +174,7 @@ def accumulate_angular_specular(
     # both the launch lattice and the temporary steering matrix for wide arrays.
     budget = min(65536, max(1, (1 << 20) // tx_array.array_size)) if weights is not None else 65536
     batch = max(1, budget // samples_per_tx)
+    slabs = slab_table(scene) if transmission and len(events) > 1 else None
     for start in range(0, len(tx_list), batch):
         txs = tx_list[start:start + batch]
         positions = torch.stack([tx.position.detach().to(dirs) for tx in txs])
@@ -174,4 +183,4 @@ def accumulate_angular_specular(
         beams = weights[start:start + batch] if weights is not None else None
         for rays in dirs.split(budget):
             _trace(scene, rmap, layers[start:start + batch], positions, rotations, tx_array,
-                   beams, rays, max_depth, scale, solid_angle, polarized, events, generators)
+                   beams, rays, max_depth, scale, solid_angle, polarized, events, generators, slabs)

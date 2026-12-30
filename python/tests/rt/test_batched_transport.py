@@ -115,3 +115,26 @@ def test_mixed_gradients_match_serial_beams_angles_and_materials(device):
         assert torch.isfinite(expected).all() and expected.abs().max() > 0
         torch.testing.assert_close(actual, expected, rtol=1e-7, atol=1e-14)
     assert not joint[0][1].any() and not joint[1][1].any()
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=gpu)])
+@pytest.mark.parametrize("specular,diffuse", [(True, False), (False, True), (True, True)])
+def test_joint_slab_inference_matches_material_methods(device, specular, diffuse, monkeypatch):
+    from sionna_rs.rt.radio_map_solvers import slab_transport
+
+    scene, weights = _case(device)
+    options = dict(specular_reflection=specular, diffuse_reflection=diffuse)
+    expected = _solve(scene, weights, 4, **options).path_gain.detach()
+    original = slab_transport.itu_coefficients_single_layer_slab
+    calls = []
+
+    def count(*args):
+        calls.append(len(args[0]))
+        return original(*args)
+
+    monkeypatch.setattr(slab_transport, "itu_coefficients_single_layer_slab", count)
+    with torch.no_grad():
+        actual = _solve(scene, weights, 4, **options).path_gain
+    # One initial hit and at most one more hit per outgoing branch.
+    assert 0 < len(calls) <= 2 + int(specular) + int(diffuse)
+    torch.testing.assert_close(actual, expected, rtol=3e-5, atol=1e-16)
