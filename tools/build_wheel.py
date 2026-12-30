@@ -18,6 +18,17 @@ ROOT = Path(__file__).resolve().parents[1]
 PYTHON = ROOT / "python"
 
 
+def _package(command, stage):
+    # Both feature sets write target/release/libsionna_rs.so. Cargo releases
+    # its lock before maturin copies that file into the wheel. Serialize this
+    # step across builds in a checkout, leaving cache generation independent.
+    with Path(__file__).open("rb") as lock:
+        if os.name == "posix":
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        subprocess.run(command, cwd=stage, check=True)
+
+
 def check_wheel(path: Path, cuda: bool) -> None:
     """Catch missing notices, bytecode and CPU/CUDA packaging mixups."""
     with ZipFile(path) as wheel:
@@ -52,7 +63,7 @@ def build(cuda: bool, out: Path, arch: str | None) -> None:
         features = "python,cuda" if cuda else "python"
         command = ["maturin", "build", "--release", "--locked", "--features", features,
                    "--out", "wheels", "-i", sys.executable]
-        subprocess.run(command, cwd=stage, check=True)
+        _package(command, stage)
         wheel, = (stage / "wheels").glob("*.whl")
         if cuda:
             # A previous editable build can have different cutile keys even
@@ -64,7 +75,7 @@ def build(cuda: bool, out: Path, arch: str | None) -> None:
             if arch:
                 generate.extend(["--arch", arch])
             subprocess.run(generate, cwd=stage, check=True, env=dict(os.environ, PYTHONPATH=str(stage)))
-            subprocess.run(command, cwd=stage, check=True)
+            _package(command, stage)
             with ZipFile(wheel) as archive:
                 if archive.read(native) != extension.read_bytes():
                     raise ValueError("native extension changed while generating CUDA kernels")
