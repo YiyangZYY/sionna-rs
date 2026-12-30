@@ -1,5 +1,4 @@
-"""Batched multi-TX planar radio-map ray tracing as a PyTorch custom operation:
-`sionna_rs::rt_trace_radio_map_planar`.
+"""Batched multi-TX planar radio-map tracing and per-ray cell projection.
 
 Registered with `torch.library.custom_op`, so it works with `torch.compile`
 and CUDA graphs. PyTorch allocates every output; the engine
@@ -12,7 +11,7 @@ import torch
 from torch import Tensor
 
 from sionna_rs import _native
-from sionna_rs._ops.launch import aligned, raw
+from sionna_rs._ops.launch import aligned, block_rows, raw
 
 
 def _native_mod():
@@ -172,3 +171,67 @@ def trace_radio_map_planar(
         iso_power,
         coeff,
     )
+
+
+# An older extension can still use the tensor implementation of cell projection.
+HAS_PLANAR_PROJECTION = hasattr(_native_mod(), "project_planar_cells")
+HAS_CUDA_PLANAR_PROJECTION = HAS_PLANAR_PROJECTION and _native.HAS_CUDA
+
+
+@torch.library.custom_op("sionna_rs::rt_project_planar_cells", mutates_args=())
+def project_planar_cells(
+    origins: Tensor,
+    dirs: Tensor,
+    next_hit: Tensor,
+    power: Tensor,
+    sites: Tensor,
+    center: Tensor,
+    rotation: Tensor,
+    cell_size: Tensor,
+    *,
+    num_tx: int,
+    nx: int,
+    ny: int,
+    coefficient: float,
+    polarized: bool,
+) -> tuple[Tensor, Tensor]:
+    """Return one flat int64 cell index and float32 contribution per ray.
+
+    For inference only. Invalid intersections contribute zero to a valid cell,
+    so the caller can scatter all rows without compacting a mask on the host.
+    """
+    if origins.ndim != 2:
+        raise ValueError("Expected origins with shape [rays, 3]")
+    n = origins.shape[0]
+    device = origins.device
+    tensors = origins, dirs, next_hit, power, sites, center, rotation, cell_size
+    shapes = (n, 3), (n, 3), (n,), (n,), (n,), (3,), (3, 3), (2,)
+    for i, (tensor, shape) in enumerate(zip(tensors, shapes, strict=True)):
+        if tensor.device != device or tensor.shape != shape or tensor.layout != torch.strided:
+            raise ValueError(f"Expected strided input {i} on {device} with shape {shape}")
+        expected = torch.int64 if i == 4 else torch.float32
+        if tensor.dtype != expected:
+            raise TypeError(f"Expected {expected} for input {i}")
+    if min(nx, ny, num_tx) < 1:
+        raise ValueError("nx, ny and num_tx must be positive")
+
+    # The final CUDA block clamps reads and writes into the output padding.
+    block = block_rows(origins)
+    m = n + (-n % block)
+    indices = sites.new_empty(m)
+    contributions = power.new_empty(m)
+    if n:
+        inputs = [aligned(t) for t in tensors]
+        _native_mod().project_planar_cells(
+            indices.data_ptr(), contributions.data_ptr(), *(t.data_ptr() for t in inputs),
+            n, num_tx, nx, ny, coefficient, polarized, *raw(origins),
+        )
+    return indices[:n], contributions[:n]
+
+
+@project_planar_cells.register_fake
+def _(
+    origins, dirs, next_hit, power, sites, center, rotation, cell_size, *,
+    num_tx, nx, ny, coefficient, polarized,
+):
+    return sites.new_empty(sites.shape), power.new_empty(power.shape)

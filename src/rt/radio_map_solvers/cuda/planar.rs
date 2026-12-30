@@ -52,6 +52,29 @@ pub mod planar_radio_map_kernel {
         loaded.0
     }
 
+    unsafe fn load_i64_indexed<const BLOCK: i32>(
+        base: *const i64,
+        offs: Tile<i32, { [BLOCK] }>,
+    ) -> Tile<i64, { [BLOCK] }> {
+        let shape: Shape<{ [BLOCK] }> = shape![BLOCK];
+        let p: PointerTile<*const i64, { [] }> = pointer_to_tile(base);
+        let p: PointerTile<*const i64, { [1] }> = p.reshape(shape![1]);
+        let ptrs: PointerTile<*const i64, { [BLOCK] }> = p.broadcast(shape);
+        let ptrs: PointerTile<*const i64, { [BLOCK] }> = ptrs.offset_tile(offs);
+        let loaded: (Tile<i64, { [BLOCK] }>, Token) = unsafe {
+            load_ptr_tko(
+                ptrs,
+                ordering::Weak,
+                None::<scope::TileBlock>,
+                None,
+                None,
+                None,
+                Latency::<0>,
+            )
+        };
+        loaded.0
+    }
+
     unsafe fn store_f32_indexed<const BLOCK: i32>(
         base: *mut f32,
         offs: Tile<i32, { [BLOCK] }>,
@@ -85,6 +108,29 @@ pub mod planar_radio_map_kernel {
         let p: PointerTile<*mut i32, { [1] }> = p.reshape(shape![1]);
         let ptrs: PointerTile<*mut i32, { [BLOCK] }> = p.broadcast(shape);
         let ptrs: PointerTile<*mut i32, { [BLOCK] }> = ptrs.offset_tile(offs);
+        unsafe {
+            store_ptr_tko(
+                ptrs,
+                val,
+                ordering::Weak,
+                None::<scope::TileBlock>,
+                None,
+                None,
+                Latency::<0>,
+            )
+        };
+    }
+
+    unsafe fn store_i64_indexed<const BLOCK: i32>(
+        base: *mut i64,
+        offs: Tile<i32, { [BLOCK] }>,
+        val: Tile<i64, { [BLOCK] }>,
+    ) {
+        let shape: Shape<{ [BLOCK] }> = shape![BLOCK];
+        let p: PointerTile<*mut i64, { [] }> = pointer_to_tile(base);
+        let p: PointerTile<*mut i64, { [1] }> = p.reshape(shape![1]);
+        let ptrs: PointerTile<*mut i64, { [BLOCK] }> = p.broadcast(shape);
+        let ptrs: PointerTile<*mut i64, { [BLOCK] }> = ptrs.offset_tile(offs);
         unsafe {
             store_ptr_tko(
                 ptrs,
@@ -512,6 +558,110 @@ pub mod planar_radio_map_kernel {
             }
 
             depth = depth + 1i32;
+        }
+    }
+    /// One pass over compacted live rays. Clamp input rows in the final block
+    /// so unpadded inputs from PyTorch stay valid. Only outputs are padded.
+    #[cutile::entry(unchecked_accesses = true)]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn project_planar_cells<const BLOCK: i32>(
+        indices: *mut i64,
+        contributions: *mut f32,
+        origins: *const f32,
+        dirs: *const f32,
+        next_hit: *const f32,
+        power: *const f32,
+        sites: *const i64,
+        center: *const f32,
+        rotation: *const f32,
+        cell_size: *const f32,
+        encoded_rays: i32,
+        encoded_num_tx: i32,
+        encoded_nx: i32,
+        encoded_ny: i32,
+        encoded_buckets: i32,
+        coefficient: f32,
+        min_cos: f32,
+    ) {
+        let shape: Shape<{ [BLOCK] }> = shape![BLOCK];
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let lanes: Tile<i32, { [BLOCK] }> = iota(shape);
+        let row: Tile<i32, { [BLOCK] }> = (pid.0 * BLOCK).broadcast(shape) + lanes;
+        let zero: Tile<i32, { [BLOCK] }> = 0i32.broadcast(shape);
+        let one: Tile<i32, { [BLOCK] }> = 1i32.broadcast(shape);
+        let two: Tile<i32, { [BLOCK] }> = 2i32.broadcast(shape);
+        let zero_f: Tile<f32, { [BLOCK] }> = 0.0f32.broadcast(shape);
+        let false_b: Tile<bool, { [BLOCK] }> = lt_tile(zero, zero);
+        let n: Tile<i32, { [BLOCK] }> = (encoded_rays / 2i32).broadcast(shape);
+        let tx: Tile<i32, { [BLOCK] }> = (encoded_num_tx / 2i32).broadcast(shape);
+        let nx: Tile<i32, { [BLOCK] }> = (encoded_nx / 2i32).broadcast(shape);
+        let ny: Tile<i32, { [BLOCK] }> = (encoded_ny / 2i32).broadcast(shape);
+        let buckets: Tile<i32, { [BLOCK] }> = (encoded_buckets / 2i32).broadcast(shape);
+        let safe: Tile<i32, { [BLOCK] }> = min_tile(row, n - one);
+        let offset: Tile<i32, { [BLOCK] }> = safe * 3i32.broadcast(shape);
+        let ox = unsafe { load_f32_indexed::<BLOCK>(origins, offset) };
+        let oy = unsafe { load_f32_indexed::<BLOCK>(origins, offset + one) };
+        let oz = unsafe { load_f32_indexed::<BLOCK>(origins, offset + two) };
+        let dx = unsafe { load_f32_indexed::<BLOCK>(dirs, offset) };
+        let dy = unsafe { load_f32_indexed::<BLOCK>(dirs, offset + one) };
+        let dz = unsafe { load_f32_indexed::<BLOCK>(dirs, offset + two) };
+        let cx = unsafe { load_f32_indexed::<BLOCK>(center, zero) };
+        let cy = unsafe { load_f32_indexed::<BLOCK>(center, one) };
+        let cz = unsafe { load_f32_indexed::<BLOCK>(center, two) };
+        let normal_x = unsafe { load_f32_indexed::<BLOCK>(rotation, two) };
+        let normal_y = unsafe { load_f32_indexed::<BLOCK>(rotation, 5i32.broadcast(shape)) };
+        let normal_z = unsafe { load_f32_indexed::<BLOCK>(rotation, 8i32.broadcast(shape)) };
+        let cosine = dx * normal_x + dy * normal_y + dz * normal_z;
+        let incidence = absf(cosine);
+        let nonparallel = gt_tile(incidence, 1e-6f32.broadcast(shape));
+        let denom = select(nonparallel, cosine, 1.0f32.broadcast(shape));
+        let distance = ((cx - ox) * normal_x + (cy - oy) * normal_y + (cz - oz) * normal_z) / denom;
+        let stop = unsafe { load_f32_indexed::<BLOCK>(next_hit, safe) };
+        let segment = and_b::<BLOCK>(
+            gt_tile(distance, 1e-3f32.broadcast(shape)),
+            lt_tile(distance, stop),
+            false_b,
+        );
+        let crosses = and_b::<BLOCK>(nonparallel, segment, false_b);
+
+        let px = ox + distance * dx - cx;
+        let py = oy + distance * dy - cy;
+        let pz = oz + distance * dz - cz;
+        let ux = unsafe { load_f32_indexed::<BLOCK>(rotation, zero) };
+        let uy = unsafe { load_f32_indexed::<BLOCK>(rotation, 3i32.broadcast(shape)) };
+        let uz = unsafe { load_f32_indexed::<BLOCK>(rotation, 6i32.broadcast(shape)) };
+        let vx = unsafe { load_f32_indexed::<BLOCK>(rotation, one) };
+        let vy = unsafe { load_f32_indexed::<BLOCK>(rotation, 4i32.broadcast(shape)) };
+        let vz = unsafe { load_f32_indexed::<BLOCK>(rotation, 7i32.broadcast(shape)) };
+        let sx = unsafe { load_f32_indexed::<BLOCK>(cell_size, zero) };
+        let sy = unsafe { load_f32_indexed::<BLOCK>(cell_size, one) };
+        let width: Tile<f32, { [BLOCK] }> = convert_tile(nx);
+        let height: Tile<f32, { [BLOCK] }> = convert_tile(ny);
+        let x = (px * ux + py * uy + pz * uz) / sx + width * 0.5f32.broadcast(shape);
+        let y = (px * vx + py * vy + pz * vz) / sy + height * 0.5f32.broadcast(shape);
+        let in_x = and_b::<BLOCK>(ge_tile(x, zero_f), lt_tile(x, width), false_b);
+        let in_y = and_b::<BLOCK>(ge_tile(y, zero_f), lt_tile(y, height), false_b);
+        let inside = and_b::<BLOCK>(in_x, in_y, false_b);
+        let ix: Tile<i32, { [BLOCK] }> = convert_tile(floor(select(in_x, x, zero_f)));
+        let iy: Tile<i32, { [BLOCK] }> = convert_tile(floor(select(in_y, y, zero_f)));
+
+        let site = unsafe { load_i64_indexed::<BLOCK>(sites, safe) };
+        let num_tx: Tile<i64, { [BLOCK] }> = exti(tx);
+        let zero64: Tile<i64, { [BLOCK] }> = exti(zero);
+        let valid_tx = and_b::<BLOCK>(ge_tile(site, zero64), lt_tile(site, num_tx), false_b);
+        let valid = and_b::<BLOCK>(and_b::<BLOCK>(crosses, inside, false_b), valid_tx, false_b);
+        let nx64: Tile<i64, { [BLOCK] }> = exti(nx);
+        let ny64: Tile<i64, { [BLOCK] }> = exti(ny);
+        let ix64: Tile<i64, { [BLOCK] }> = exti(ix);
+        let iy64: Tile<i64, { [BLOCK] }> = exti(iy);
+        let cell = (select(valid_tx, site, zero64) * ny64 + iy64) * nx64 + ix64;
+        let sink: Tile<i64, { [BLOCK] }> = exti(row - (row / buckets) * buckets);
+        let value = unsafe { load_f32_indexed::<BLOCK>(power, safe) };
+        let contribution =
+            coefficient.broadcast(shape) * value / max_tile(incidence, min_cos.broadcast(shape));
+        unsafe {
+            store_i64_indexed::<BLOCK>(indices, row, select(valid, cell, sink));
+            store_f32_indexed::<BLOCK>(contributions, row, select(valid, contribution, zero_f));
         }
     }
 }

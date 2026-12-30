@@ -166,3 +166,108 @@ pub unsafe fn trace_radio_map_planar(
         }
     }
 }
+
+/// One flat TX/cell index and one contribution per ray, for scatter-add.
+///
+/// # Safety
+/// All inputs must be live on `device` and contiguous. Origins and directions
+/// have shape [rays, 3], next_hit, power and sites [rays], center [3], rotation
+/// [3, 3] and cell_size [2]. Outputs must be disjoint, writable [rays] buffers
+/// padded to the next multiple of BLOCK on CUDA and live until stream completion.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn project_planar_cells(
+    indices: *mut i64,
+    contributions: *mut f32,
+    origins: *const f32,
+    dirs: *const f32,
+    next_hit: *const f32,
+    power: *const f32,
+    sites: *const i64,
+    center: *const f32,
+    rotation: *const f32,
+    cell_size: *const f32,
+    rays: usize,
+    num_tx: i32,
+    nx: i32,
+    ny: i32,
+    coefficient: f32,
+    polarized: bool,
+    device: Device,
+) -> Result<()> {
+    if rays == 0 {
+        return Ok(());
+    }
+    if num_tx <= 0 || nx <= 0 || ny <= 0 {
+        return Err(Error::Invalid(
+            "grid dimensions and num_tx must be positive".into(),
+        ));
+    }
+    let cells = (i64::from(nx) * i64::from(ny))
+        .checked_mul(i64::from(num_tx))
+        .ok_or_else(|| Error::Unsupported("planar indices exceed i64".into()))?;
+    // Spread zero contributions over many valid cells to avoid an atomic hotspot.
+    let buckets = cells.min(4096) as i32;
+    let min_cos = if polarized { 1e-6 } else { 1e-2 };
+    match device {
+        Device::Cpu => {
+            use std::slice::{from_raw_parts, from_raw_parts_mut};
+            let grid = unsafe {
+                super::planar::Projection {
+                    center: &*center.cast(),
+                    rotation: &*rotation.cast(),
+                    cell_size: &*cell_size.cast(),
+                    num_tx: num_tx.into(),
+                    nx: nx.into(),
+                    ny: ny.into(),
+                    coefficient,
+                    min_cos,
+                }
+            };
+            let (origins, dirs, next_hit, power, sites, indices, contributions) = unsafe {
+                (
+                    from_raw_parts(origins.cast::<[f32; 3]>(), rays),
+                    from_raw_parts(dirs.cast::<[f32; 3]>(), rays),
+                    from_raw_parts(next_hit, rays),
+                    from_raw_parts(power, rays),
+                    from_raw_parts(sites, rays),
+                    from_raw_parts_mut(indices, rays),
+                    from_raw_parts_mut(contributions, rays),
+                )
+            };
+            for i in 0..rays {
+                (indices[i], contributions[i]) = grid
+                    .project(&origins[i], &dirs[i], next_hit[i], power[i], sites[i])
+                    .unwrap_or(((i % buckets as usize) as i64, 0.));
+            }
+            Ok(())
+        }
+        #[cfg(feature = "cuda")]
+        Device::Cuda { index, stream } => unsafe {
+            super::cuda::project_planar_cells(
+                indices as u64,
+                contributions as u64,
+                origins as u64,
+                dirs as u64,
+                next_hit as u64,
+                power as u64,
+                sites as u64,
+                center as u64,
+                rotation as u64,
+                cell_size as u64,
+                rays,
+                num_tx,
+                nx,
+                ny,
+                buckets,
+                coefficient,
+                min_cos,
+                index,
+                stream,
+            )
+        },
+        #[cfg(not(feature = "cuda"))]
+        Device::Cuda { .. } => Err(Error::Unsupported(
+            "this build of sionna-rs has no CUDA kernels".into(),
+        )),
+    }
+}

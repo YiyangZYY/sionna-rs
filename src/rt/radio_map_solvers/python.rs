@@ -6,7 +6,8 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(trace_radio_map_planar, m)?)
+    m.add_function(wrap_pyfunction!(trace_radio_map_planar, m)?)?;
+    m.add_function(wrap_pyfunction!(project_planar_cells, m)?)
 }
 
 /// Fused multi-TX multi-bounce planar radio-map ray tracing into `out_cells` and `out_contribs`.
@@ -73,6 +74,62 @@ fn trace_radio_map_planar(
             max_obj_id,
             iso_power,
             coeff,
+            dev,
+        )
+    })
+    .map_err(py_err)
+}
+
+/// Project ray segments into flat per-site cell indices and power contributions.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn project_planar_cells(
+    py: Python<'_>,
+    indices: usize,
+    contributions: usize,
+    origins: usize,
+    dirs: usize,
+    next_hit: usize,
+    power: usize,
+    sites: usize,
+    center: usize,
+    rotation: usize,
+    cell_size: usize,
+    rays: usize,
+    num_tx: i32,
+    nx: i32,
+    ny: i32,
+    coefficient: f32,
+    polarized: bool,
+    dtype: &str,
+    device_type: &str,
+    device_index: usize,
+    stream: u64,
+) -> PyResult<()> {
+    if dtype != "float32" {
+        return Err(PyValueError::new_err(
+            "project_planar_cells requires float32",
+        ));
+    }
+    let dev = device(device_type, device_index, stream)?;
+    py.detach(|| unsafe {
+        ops::project_planar_cells(
+            indices as *mut i64,
+            contributions as *mut f32,
+            origins as *const f32,
+            dirs as *const f32,
+            next_hit as *const f32,
+            power as *const f32,
+            sites as *const i64,
+            center as *const f32,
+            rotation as *const f32,
+            cell_size as *const f32,
+            rays,
+            num_tx,
+            nx,
+            ny,
+            coefficient,
+            polarized,
             dev,
         )
     })

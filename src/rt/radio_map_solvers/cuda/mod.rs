@@ -101,28 +101,107 @@ pub unsafe fn trace_radio_map_planar(
     Ok(())
 }
 
+/// Queues an independent projection for each surviving ray segment.
+///
+/// # Safety
+/// The device buffers must satisfy the contract in `ops::project_planar_cells`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn project_planar_cells(
+    indices: u64,
+    contributions: u64,
+    origins: u64,
+    dirs: u64,
+    next_hit: u64,
+    power: u64,
+    sites: u64,
+    center: u64,
+    rotation: u64,
+    cell_size: u64,
+    rays: usize,
+    num_tx: i32,
+    nx: i32,
+    ny: i32,
+    buckets: i32,
+    coefficient: f32,
+    min_cos: f32,
+    device: usize,
+    stream: u64,
+) -> Result<()> {
+    if rays > i32::MAX as usize / 3 {
+        return Err(Error::Unsupported("ray offsets exceed i32".into()));
+    }
+    let (_ctx, stream) = context_and_stream(device, stream)?;
+    let _ = unsafe {
+        planar_radio_map_kernel::project_planar_cells(
+            ptr::<i64>(indices),
+            ptr::<f32>(contributions),
+            ptr::<f32>(origins),
+            ptr::<f32>(dirs),
+            ptr::<f32>(next_hit),
+            ptr::<f32>(power),
+            ptr::<i64>(sites),
+            ptr::<f32>(center),
+            ptr::<f32>(rotation),
+            ptr::<f32>(cell_size),
+            dynamic_count(rays)?,
+            dynamic_count(num_tx)?,
+            dynamic_count(nx)?,
+            dynamic_count(ny)?,
+            dynamic_count(buckets)?,
+            coefficient,
+            min_cos,
+        )
+        .grid((rays.div_ceil(BLOCK) as u32, 1, 1))
+        .generics(vec![BLOCK.to_string()])
+        .async_on(&stream)
+    }
+    .map_err(|e| Error::Cuda(format!("project_planar_cells launch failed: {e:?}")))?;
+    Ok(())
+}
+
 /// Every kernel this module launches, for filling the shipped kernel cache.
 pub(crate) fn variants() -> Vec<Variant> {
-    vec![Variant {
-        ast: planar_radio_map_kernel::__module_ast_self,
-        module: "planar_radio_map_kernel",
-        function: "trace_radio_map_planar",
-        generics: vec![BLOCK.to_string()],
-        params: Vec::new(),
-        scalars: vec![
-            "num_rays_padded",
-            "out_cells",
-            "out_contribs",
-            "tx_positions",
-            "ray_power",
-            "obj_refl",
-            "node_bounds",
-            "node_meta",
-            "tri_v0",
-            "tri_e1",
-            "tri_e2",
-            "tri_ids",
-            "plane_params",
-        ],
-    }]
+    vec![
+        Variant {
+            ast: planar_radio_map_kernel::__module_ast_self,
+            module: "planar_radio_map_kernel",
+            function: "trace_radio_map_planar",
+            generics: vec![BLOCK.to_string()],
+            params: Vec::new(),
+            scalars: vec![
+                "num_rays_padded",
+                "out_cells",
+                "out_contribs",
+                "tx_positions",
+                "ray_power",
+                "obj_refl",
+                "node_bounds",
+                "node_meta",
+                "tri_v0",
+                "tri_e1",
+                "tri_e2",
+                "tri_ids",
+                "plane_params",
+            ],
+        },
+        Variant {
+            ast: planar_radio_map_kernel::__module_ast_self,
+            module: "planar_radio_map_kernel",
+            function: "project_planar_cells",
+            generics: vec![BLOCK.to_string()],
+            params: Vec::new(),
+            scalars: vec![
+                "indices",
+                "contributions",
+                "origins",
+                "dirs",
+                "next_hit",
+                "power",
+                "sites",
+                "center",
+                "rotation",
+                "cell_size",
+            ],
+        },
+    ]
 }

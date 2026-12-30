@@ -132,3 +132,52 @@ pub fn trace_planar_ray(
         ];
     }
 }
+
+/// Project a ray segment onto a rotated measurement grid. This follows
+/// `angular_specular._add_cells`, including its half-open cell boundaries.
+pub(super) struct Projection<'a> {
+    pub center: &'a [f32; 3],
+    pub rotation: &'a [f32; 9],
+    pub cell_size: &'a [f32; 2],
+    pub num_tx: i64,
+    pub nx: i64,
+    pub ny: i64,
+    pub coefficient: f32,
+    pub min_cos: f32,
+}
+
+impl Projection<'_> {
+    pub fn project(
+        &self,
+        origin: &[f32; 3],
+        direction: &[f32; 3],
+        next_hit: f32,
+        power: f32,
+        site: i64,
+    ) -> Option<(i64, f32)> {
+        let dot = |v: &[f32; 3], column: usize| {
+            let r = self.rotation;
+            v[0] * r[column] + v[1] * r[3 + column] + v[2] * r[6 + column]
+        };
+        let cosine = dot(direction, 2);
+        if cosine.abs() <= 1e-6 || !(0..self.num_tx).contains(&site) {
+            return None;
+        }
+        let delta = std::array::from_fn(|i| self.center[i] - origin[i]);
+        let distance = dot(&delta, 2) / cosine;
+        if !(distance > 1e-3 && distance < next_hit) {
+            return None;
+        }
+        let point = std::array::from_fn(|i| origin[i] + distance * direction[i] - self.center[i]);
+        let x = dot(&point, 0) / self.cell_size[0] + self.nx as f32 * 0.5;
+        let y = dot(&point, 1) / self.cell_size[1] + self.ny as f32 * 0.5;
+        if !(0.0..self.nx as f32).contains(&x) || !(0.0..self.ny as f32).contains(&y) {
+            return None;
+        }
+        let index = (site * self.ny + y.floor() as i64) * self.nx + x.floor() as i64;
+        Some((
+            index,
+            self.coefficient * power / cosine.abs().max(self.min_cos),
+        ))
+    }
+}

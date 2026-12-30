@@ -10,6 +10,7 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
+from sionna_rs._ops.rt import radio_map_solvers as _radio_map_ops
 from sionna_rs.rt.antenna_pattern import antenna_pattern_to_world_implicit
 from sionna_rs.rt.constants import PI
 from sionna_rs.rt.radio_map_solvers.diffuse import hemisphere, scatter
@@ -68,6 +69,16 @@ def _power(field, beam, polarized):
 def _add_cells(rmap, layers, hit, dirs, next_hit, power, coefficient, polarized):
     """Sum rays crossing the finite measurement plane before the next hit."""
     origins = hit.points
+    ny, nx = rmap.cells_per_dim
+    if (origins.is_cuda and origins.dtype == torch.float32 and not torch.is_grad_enabled()
+            and _radio_map_ops.HAS_CUDA_PLANAR_PROJECTION):
+        indices, contributions = _radio_map_ops.project_planar_cells(
+            origins, dirs, next_hit, power, hit.sites, rmap.center, rmap.to_world, rmap.cell_size,
+            num_tx=len(layers), nx=nx, ny=ny, coefficient=coefficient, polarized=polarized,
+        )
+        layers.view(-1).scatter_add_(0, indices, contributions)
+        return
+
     rotation = rmap.to_world.detach()
     normal = rotation[:, 2]
     cosine = dirs @ normal
@@ -77,7 +88,6 @@ def _add_cells(rmap, layers, hit, dirs, next_hit, power, coefficient, polarized)
     crosses = ~near_parallel & (distance > 1e-3) & (distance < next_hit)
     points = origins + distance[:, None] * dirs
     local = (points - center) @ rotation[:, :2]
-    ny, nx = rmap.cells_per_dim
     ix = (local[:, 0] / rmap.cell_size[0].detach() + nx * .5).floor().long()
     iy = (local[:, 1] / rmap.cell_size[1].detach() + ny * .5).floor().long()
     inside = (ix >= 0) & (ix < nx) & (iy >= 0) & (iy < ny)
