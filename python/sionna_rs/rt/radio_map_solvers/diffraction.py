@@ -6,7 +6,7 @@ from ..antenna_pattern import antenna_pattern_to_world_implicit
 from ..constants import PI
 from ..radio_materials.diffraction import diffraction_matrix
 from ..utils.geometry import rotation_matrix
-from ..utils.reflected_wedges import ReflectedDiffractionPaths, reflected_diffraction_paths
+from ..utils.reflected_wedges import ReflectedDiffractionPaths, _path_batches
 from ..utils.wedges import diffraction_paths
 from .angular_specular import _power
 from .material_groups import material_groups
@@ -77,13 +77,14 @@ def _ray_power(scene, paths, array, tx, targets, weights):
 def diffraction_gain(scene, geometry, array, sites, targets, weights, planes=None):
     """Sum powers of separate visible paths, including optional mirror interactions."""
     gain = targets.new_zeros((len(sites), len(targets)))
-    finders = [(diffraction_paths, {})]
-    if planes is not None:
-        finders.append((reflected_diffraction_paths, {"planes": planes}))
+    def path_groups(tx):
+        yield diffraction_paths(scene, tx.position, targets, geometry=geometry)
+        if planes is not None:
+            yield from _path_batches(scene, tx.position, targets, geometry, planes, stream=True)
+
     for t, tx in enumerate(sites):
         beam = weights[t:t + 1] if weights is not None else None
-        for finder, options in finders:
-            paths = finder(scene, tx.position, targets, geometry=geometry, **options)
+        for paths in path_groups(tx):
             if len(paths.target):
                 power = _ray_power(scene, paths, array, tx, targets, beam)
                 gain[t].scatter_add_(0, paths.target, power)

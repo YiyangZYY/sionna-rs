@@ -81,11 +81,42 @@ UTD spreading uses the full distance on each side of the wedge.
 For one TX, the upper bound on candidates is twice the product of target
 count, edge count and distinct plane count. The solver rejects impossible
 edge and plane pairs using the wedge faces and finite mirror bounds. It
-tests up to 65,536 candidates per batch and retains visible paths. In the
-[street canyon test](../python/tests/rt/test_wedge_pruning.py) with cars,
+tests up to 65,536 candidates per batch and retains visible paths. In the original flat search on the
+[street canyon](../python/tests/rt/test_wedge_pruning.py) with cars,
 16 receivers, 216 edges and 101 planes, this reduced the number of rays
 sent to the closest-hit query from 33,104 to 3,791 on CPU. All 709 visible
 paths matched the exhaustive search, including their order.
+
+### Search a city mesh
+
+For at least 16,384 wedge and plane pairs, the solver indexes bounding
+boxes of finite edges in a tree. It clips possible segments between a
+terminal image and each edge box against the mirror bounds, testing the
+two interaction orders separately. Each geometry snapshot builds the
+index once. Planar maps stream accepted paths in groups of at most
+65,536. Channel queries restore the original order before truncating.
+
+The [search benchmark](../bench/rt/reflected_diffraction.py) compares
+this index with the flat search above on CPU with four threads. Both
+use the same edges and planes. Every returned field, including vertex
+coordinates and path order, matched exactly in each case.
+
+| Scene | Targets | Flat candidates | Tree candidates | Visible paths | Flat time | Tree time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Street with cars | 16 | 204,448 | 82,368 | 709 | 58.85 ms | 36.96 ms |
+| Munich | 1 | 187,383,106 | 6,089,406 | 2 | 81.96 s | 9.60 s |
+
+```bash
+python bench/rt/reflected_diffraction.py
+python bench/rt/reflected_diffraction.py --scene munich
+```
+
+Street times are medians of three runs. Munich uses the local Sionna RT
+scene in `refCode` and one run per mode, from (0, 0, 30) to (25, 5, 1.5) m.
+The first indexed solve includes tree construction. Both modes exclude
+edge and plane extraction. The Munich mesh has 29,737 edges and 34,342
+planes. The reduction depends on geometry. Overlapping mirror bounds
+can still require testing nearly all pairs.
 
 Start with selected links or small grids. Under the channel path limit,
 ordinary paths take priority, followed by single-edge paths and then

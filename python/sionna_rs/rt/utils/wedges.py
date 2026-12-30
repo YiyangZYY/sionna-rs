@@ -6,6 +6,7 @@ edges deterministically and solve the Keller cone in axial coordinates.
 """
 
 from dataclasses import dataclass, fields
+from functools import cached_property
 
 import torch
 from torch import Tensor
@@ -26,6 +27,14 @@ class Wedges:
     n0: Tensor         # [W, 3]
     nn: Tensor         # [W, 3]
     object_id: Tensor  # [W], BVH object ID
+
+    @cached_property
+    @torch.no_grad()
+    def _edge_tree(self):
+        """Reuse the spatial index across all links of this geometry snapshot."""
+        from .wedge_tree import edge_tree
+
+        return edge_tree(self)
 
 
 @dataclass

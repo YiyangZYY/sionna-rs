@@ -16,6 +16,7 @@ from .geometry import dot, normalize
 from .wedges import DiffractionPaths, Wedges, _point
 
 _PAIR_BATCH = 65_536
+_TREE_THRESHOLD = 16_384  # below this the flat vectorized search is cheaper
 _RAY_OFFSET = 1e-4  # metres, smaller than the minimum physical segment
 
 
@@ -91,6 +92,31 @@ def _image_bounds(planes, lower, upper):
     return image - extent, image + extent
 
 
+def _spatial_batches(w, table, source, targets, padding):
+    """Separate the two orders so a distant TX never inflates the RX box."""
+    from .wedge_tree import mirror_pairs
+
+    tree = w._edge_tree
+    lower, upper = targets.amin(0), targets.amax(0)
+    count = len(table.equations)
+    for order, (a, b, c, d) in enumerate(((source, source, lower, upper),
+                                          (lower, upper, source, source))):
+        image_min, image_max = _image_bounds(table.equations, a, b)
+        idx = torch.arange(len(w.length), device=source.device)
+        exterior = _exterior(w, idx, c, d, padding)
+        for edge, plane in mirror_pairs(tree, table.lower - padding, table.upper + padding,
+                                        image_min, image_max, _PAIR_BATCH):
+            valid = exterior[edge] & _exterior(w, edge, table.lower[plane], table.upper[plane], padding)
+            pairs = (edge * count + plane)[valid]
+            if not len(pairs):
+                continue
+            size = len(targets) * len(pairs)
+            for start in range(0, size, _PAIR_BATCH):
+                tile = torch.arange(start, min(start + _PAIR_BATCH, size), device=source.device)
+                index = 2 * (tile // len(pairs)) + order
+                yield index * (len(w.length) * count) + pairs[tile % len(pairs)]
+
+
 @torch.no_grad()
 def _candidate_batches(w, table, source, targets):
     """Cull wedge/plane pairs once, then expand over targets in bounded chunks."""
@@ -103,6 +129,9 @@ def _candidate_batches(w, table, source, targets):
     scale = torch.stack((lower.abs().amax(), upper.abs().amax(),
                          table.lower.abs().amax(), table.upper.abs().amax())).amax()
     padding = _RAY_OFFSET + 8 * EPSILON_FLOAT * scale
+    if count * len(w.length) >= _TREE_THRESHOLD:
+        yield from _spatial_batches(w, table, source, targets, padding)
+        return
     idx = torch.arange(len(w.length), device=source.device)
     # One of the physical endpoints must see the wedge directly.
     idx = idx[_exterior(w, idx, lower, upper, padding)]
@@ -218,6 +247,11 @@ def reflected_diffraction_paths(
     accepted paths for autograd. The BVH and mirror planes stay fixed.
     Pass `planes=_planes(scene)` to reuse the plane table across TXs.
     """
+    return next(_path_batches(scene, tx_position, targets, geometry, planes))
+
+
+def _path_batches(scene, tx_position, targets, geometry, planes, *, stream=False):
+    """Release accepted paths in bounded groups for map power accumulation."""
     source = torch.as_tensor(tx_position, dtype=scene.dtype, device=scene.device)
     targets = torch.as_tensor(targets, dtype=scene.dtype, device=scene.device)
     if source.shape != (3,) or targets.ndim != 2 or targets.shape[1] != 3:
@@ -225,18 +259,29 @@ def reflected_diffraction_paths(
     w = geometry
     table = _planes(scene) if planes is None else planes
     accepted = []
+    pending = 0
     for rows in _candidate_batches(w, table, source, targets):
         ids, objects = _visible(scene, w, table, rows, source, targets)
-        if len(ids):
-            accepted.append((ids, objects))
-    if not accepted:
+        if not len(ids):
+            continue
+        if stream and pending + len(ids) > _PAIR_BATCH:
+            yield _paths(w, table, source, targets, accepted)
+            accepted = []
+            pending = 0
+        accepted.append((ids, objects))
+        pending += len(ids)
+    if accepted:
+        yield _paths(w, table, source, targets, accepted)
+    elif not stream:
         ids, xyz = w.object_id[:0], w.origin[:0]
-        return ReflectedDiffractionPaths(ids, xyz, xyz, xyz, xyz, ids, xyz, xyz, ids, ids.bool())
+        yield ReflectedDiffractionPaths(ids, xyz, xyz, xyz, xyz, ids, xyz, xyz, ids, ids.bool())
 
+
+def _paths(w, table, source, targets, accepted):
     rows, objects = (torch.cat(parts) for parts in zip(*accepted, strict=True))
     # Different pair batches can contain the same target. Preserve the
     # original order even when the path budget truncates an individual link.
-    if len(accepted) > 1:
+    if len(accepted) > 1 or len(table.equations) * len(w.length) >= _TREE_THRESHOLD:
         rows, order = rows.sort()
         objects = objects[order]
     planes = table.equations
