@@ -78,13 +78,19 @@ stationary point on the edge, and checks the mirror hit against the
 actual mesh. It tests all three physical segments for obstructions.
 UTD spreading uses the full distance on each side of the wedge.
 
-For one TX, the candidate count is twice the product of receiver count,
-edge count and distinct plane count. The solver processes up to 65,536
-candidates at a time, retaining visible paths. Start with selected links
-on a small mesh. The ordinary paths take priority under the path limit,
-followed by single-edge paths and then the two-interaction paths.
-Higher depths do not add more reflections on diffracted paths. The
-planar map solver supports single-edge power only.
+For one TX, the upper bound on candidates is twice the product of target
+count, edge count and distinct plane count. The solver rejects impossible
+edge and plane pairs using the wedge faces and finite mirror bounds. It
+tests up to 65,536 candidates per batch and retains visible paths. In the
+[street canyon test](../python/tests/rt/test_wedge_pruning.py) with cars,
+16 receivers, 216 edges and 101 planes, this reduced the number of rays
+sent to the closest-hit query from 33,104 to 3,791 on CPU. All 709 visible
+paths matched the exhaustive search, including their order.
+
+Start with selected links or small grids. Under the channel path limit,
+ordinary paths take priority, followed by single-edge paths and then
+two-interaction paths. Higher depths do not add more reflections on
+diffracted paths.
 
 The [Sionna RT 2.2.1 fixture](../tools/fixtures/rt/reflected_diffraction.py)
 covers 38 paths across four links. The [comparison](../python/tests/rt/test_reflected_diffraction.py)
@@ -94,6 +100,42 @@ phase removed. Sionna applies a 1 mm ray offset at the edge. The analytic
 solver uses the exact edge. The test allows 1.1 mm coordinate differences,
 a relative delay tolerance of 10⁻⁶ and a relative field tolerance of 1%
 with an absolute tolerance of 10⁻¹⁰.
+
+## Map the contribution of reflected diffraction
+
+![Power at 1.5 m from an edge alone, both orders of mirror and edge, and their sum](reflected-diffraction-maps.png)
+
+The white triangle marks a 20 dBm transmitter in the enclosed knife-edge
+scene at 3.5 GHz. Grey cells have zero computed power. Subtract the two
+maps in watts before converting to dBm to isolate the extra paths in the
+middle panel. Run `python tools/reflected_diffraction_maps.py` to draw it.
+
+```python
+import sionna_rs.rt as rt
+
+scene = rt.load_scene(rt.scenes.box_knife, merge_shapes=False)
+scene.frequency = 3.5e9
+scene.tx_array = rt.PlanarArray(1, 1, polarization="V")
+scene.set_transmitters([[4., 1., 4.]], powers_dbm=20.)
+grid = dict(center=[0., 0., 1.5], size=[10., 10.], cell_size=[.125, .125],
+            max_depth=2, los=False, refraction=False, samples_per_tx=0,
+            diffraction=True, specular_reflection=True, reflection_model="jones")
+solver = rt.RadioMapSolver()
+single = solver(scene, **grid)
+combined = solver(scene, reflected_diffraction=True, **grid)
+extra_watts = combined.rss - single.rss
+```
+
+With zero launches the solver evaluates the requested diffraction paths
+analytically. Increase `samples_per_tx` to add sampled specular rays.
+`Network.coverage` accepts the same flags. A prepared sweep retains its
+original edges and mirrors when a transmitter moves. Adaptive coverage
+evaluates the deterministic terms once and refines the sampled terms only.
+
+[Map tests](../python/tests/rt/test_reflected_diffraction_map.py) compare
+the extra power with the Sionna RT 2.2.1 path fixture at its receiver
+locations, allowing 1% relative error. They also compare complex beam
+gradients with those from the per-link fields.
 
 ## Single-edge model and verification
 

@@ -2,8 +2,10 @@
 
 ## Unreleased
 
+- Fuse plane crossings, cell indices and power weighting for float32 CUDA inference. Retain the PyTorch implementation for gradients.
+- Cull finite mirror candidates before diffraction visibility queries.
 - Batch same-array transmitters for [mixed planar propagation](docs/network-scaling.md#mixed-propagation-on-a-city-mesh). Share the Fresnel calculation across reflection, transmission and Lambertian scattering during inference.
-- Enable [reflection before or after a diffraction](docs/diffraction.md#combine-a-reflection-with-a-diffraction) in dense and selected path queries with `reflected_diffraction=True`.
+- Enable [reflection before or after a diffraction](docs/diffraction.md#combine-a-reflection-with-a-diffraction) in dense and selected path queries and on planar maps with `reflected_diffraction=True`.
 - Trace [single-wedge diffraction](docs/diffraction.md) on selected links, dense channels and planar maps, including optional open edges.
 - Add [per-sector adaptive sampling](docs/network-api.md#refine-sampling-independently-for-each-transmitter) for planar coverage. Share Jones calculations across objects with the same material and batch diffuse polarizations.
 - Retrace only the edited sectors when changing positions, bearings, downtilts or beams on planar maps. Use [time blocks](docs/mobile-network.md#process-a-long-route-in-time-blocks) to bound handover history storage.

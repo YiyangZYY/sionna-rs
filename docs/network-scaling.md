@@ -159,8 +159,7 @@ Compare absolute times only for the listed batch sizes and hardware.
 All six comparisons passed on their respective devices with PyTorch 2.15.0.
 The 10,000-TX solve launches 10,240,000 primary rays and the full reference
 stores 40,960,000 site-cell gains. These checks establish agreement between
-the two reductions at a fixed sample count. They do not assess convergence,
-multiple interactions on one ray or reflection combined with diffraction.
+the two reductions at a fixed sample count and one surface interaction.
 
 The CPU and CUDA generators produce different diffuse directions at the
 same seed. At 100 TXs, 156 cells differed in zero versus nonzero power.
@@ -170,6 +169,47 @@ hemisphere samples to both. For comparisons across devices or predictions
 near a threshold, check multiple seeds and increase the ray budget.
 See [per-sector refinement](network-api.md#refine-sampling-independently-for-each-transmitter)
 for a way to inspect sampling changes.
+
+### Multiple interactions per ray
+
+Keep the same synthetic deployment and raise the depth limit. Each
+surface can generate reflected, transmitted and diffuse rays. For each
+row below, all 4,096 serving indices matched the full map on the same
+device. RSS, interference and SINR passed the same elementwise tolerance
+as the one-hit check. This tests the streaming reduction. It does not
+establish sampling convergence or include [diffracted paths](diffraction.md).
+
+```bash
+python bench/rt/urban_coverage.py --sites 10000 --depth 2 --batch 64 --reference-batch 48
+python bench/rt/urban_coverage.py --sites 10000 --depth 3 --batch 64 --reference-batch 48 --device cuda
+```
+
+The GPU rows use the fused projection kernel. Depth one was rerun to
+provide a baseline with the same kernel. Times are single observations
+on a shared machine.
+
+| Device | Depth limit | Streaming time | GPU peak increment | Cells with nonzero RSS |
+| --- | ---: | ---: | ---: | ---: |
+| CPU, four threads | 2 | 54.82 s | — | 4,096 |
+| CPU, four threads | 3 | 115.53 s | — | 4,096 |
+| Shared RTX 3080 | 1 | 4.62 s | 43.67 MiB | 4,090 |
+| Shared RTX 3080 | 2 | 10.03 s | 43.67 MiB | 4,095 |
+| Shared RTX 3080 | 3 | 32.99 s | 43.67 MiB | 4,096 |
+
+### Planar projection on CUDA
+
+For float32 inference the CUDA kernel checks whether a ray crosses the
+grid before its next hit and returns a flat transmitter and cell index
+with the incidence-weighted power. PyTorch accumulates these contributions.
+Gradient-enabled execution and float64 keep the tensor implementation.
+
+Run `python bench/rt/planar_projection.py` to isolate projection and
+accumulation. The benchmark alternates both implementations, synchronizes
+the GPU, excludes five warmups and checks every output cell. With 65,536
+rays, 64 TXs and 64 × 64 cells on the RTX 3080, median times over 101
+repetitions were 644.6 µs for the tensor path and 123.8 µs for the fused
+path. This measurement excludes traversal, material evaluation and
+coverage reduction.
 
 ## Memory over longer tracks
 
