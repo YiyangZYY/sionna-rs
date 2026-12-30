@@ -2,7 +2,7 @@
 
 On one RTX 3080, the [street benchmark](../bench/rt/network.py) evaluated 10,000 four-element transmitters over 512 × 512 cells in **5.06 s** with **76.7 MiB** of incremental peak PyTorch allocation. The solver tested 2,621,440,000 transmitter–cell pairs per solve. Every serving index agreed with a reference that retained all transmitters over one strip at a time.
 
-These are synthetic line-of-sight (LoS) inference measurements. All sites transmit on the same channel. They measure computational capacity only. The street is 128 m across, so this placement is far denser than a real deployment. See [power changes and mobility](#power-changes-and-mobility) for the separate user-track benchmark. Reflections, gradients and multi-GPU performance require separate measurements.
+These are synthetic line-of-sight (LoS) inference measurements. All sites transmit on the same channel. They measure computational capacity only. The street is 128 m across, so this placement is far denser than a real deployment. See [power changes and mobility](#power-changes-and-mobility) for the separate user-track benchmark. For a separate 10,000-site check with specular reflection, transmission and diffuse scattering, see [mixed propagation on a city mesh](#mixed-propagation-on-a-city-mesh). Neither benchmark includes gradients or multi-GPU execution.
 
 ## Run a large coverage map
 
@@ -75,33 +75,48 @@ of eight transmitters and changes its bearing. It traces direct paths,
 specular reflection, thin-slab transmission and diffuse scattering on a
 48 × 20 grid. The synthetic street uses the same dielectric on every object,
 dual-polarized two-element panels, 4,096 launch samples per TX, two
-interactions, two TXs per batch and seed 42. These settings test solver
-consistency. Check sampling convergence for physical studies.
+interactions and seed 42. Vary `--batch` to control the maximum number
+of transmitters processed together. These settings test solver consistency.
+Check sampling convergence for physical studies.
 
 ```bash
 python bench/rt/mixed_coverage.py --device cpu
-python bench/rt/mixed_coverage.py --device cuda
+python bench/rt/mixed_coverage.py --device cuda --batch 2
+python bench/rt/mixed_coverage.py --device cuda --batch 8
 ```
 
-| Device | Prepare once | Full solve | Retrace one site |
-| --- | ---: | ---: | ---: |
-| CPU, four threads | 485 ms | 427 ms | 67 ms |
-| Shared RTX 3080 | 2,174 ms | 2,904 ms | 397 ms |
+| Device | TX batch | Prepare once | Full solve | Retrace one site |
+| --- | ---: | ---: | ---: | ---: |
+| CPU, four threads | 2 | 283 ms | 263 ms | 41 ms |
+| CPU, four threads | 8 | 145 ms | 114 ms | 37 ms |
+| Shared RTX 3080 | 2 | 236 ms | 188 ms | 49 ms |
+| Shared RTX 3080 | 8 | 99 ms | 50 ms | 47 ms |
 
 Times use PyTorch 2.15.0 and the median of three warm updates after
 preparation. Both devices checked serving rows, positions, RSS,
 interference and SINR against their own full solves for all 960 cells.
-The solver now groups hits by material identity and evaluates both
-diffuse polarizations together. In separate two-repeat GPU measurements
-with the same command and `--repeats 2`, the median full solve went
-from 7,007 ms to 914 ms. Selective retracing went from 912 ms to 124 ms.
-GPU load varied between runs. The differences between the two- and
-three-repeat timings show why these figures should be treated as local
-measurements.
-The CPU was faster in this small workload. The Jones implementation
-processes transmitters individually and uses many small tensor operations
-and host decisions. Measure the intended scene before selecting a device.
-The 10,000-site direct-path measurements above do not cover this model.
+When the entire deployment fits in one GPU batch, updating one site
+saves little time in this example.
+
+A separate test alternated the original transport from `907822d` with
+the batched implementation from `3444f53` in the same process. It used
+the initial positions, eight TXs per batch and one warm-up per version.
+The medians of four synchronized full solves were 483 ms and 164 ms on
+CPU, and 743 ms and 56.6 ms on the shared RTX 3080. Each run checked
+serving rows, RSS, interference and SINR against the original transport.
+These timings apply to this street and ray budget.
+
+Transmitters sharing an array now launch rays together. Each ray carries
+its source index through the traversal. Each TX keeps its own random
+generator, so moving another TX or changing batch size preserves its
+diffuse samples on the same device. The solver limits a launch to
+65,536 primary rays and bounds the steering calculation to about
+2²⁰ ray-element pairs. A large lattice can fill a launch with one TX.
+With standard Lambertian materials and transmission plus reflection or
+scattering, inference shares one Fresnel evaluation across branches.
+Custom materials and gradient calculations use the individual material
+methods. The implementation uses batched PyTorch operations and the
+existing native BVH tracer on CPU and CUDA.
 
 ## Mixed propagation on a city mesh
 
@@ -117,28 +132,35 @@ test with synthetic deployments.
 ```bash
 python bench/rt/urban_coverage.py --sites 100
 python bench/rt/urban_coverage.py --sites 1000 --device cuda
+python bench/rt/urban_coverage.py --sites 10000 --batch 64 --reference-batch 48 --device cuda
 ```
 
 The 64 × 64 grid has 10 m cells at 1.5 m. Each site launches 1,024 rays
 at 3.5 GHz with seed 42. The model includes direct power and one hit
 from each of the specular, transmission and diffuse branches. The test
-checks streaming in batches of 16 against a full map computed in batches
-of seven. It compares the serving index exactly and serving power,
+uses batches of 16 for streaming and seven for full maps at 100 and
+1,000 TXs. At 10,000 TXs those batches contain 64 and 48 sites. It compares the serving index exactly and serving power,
 interference and SINR with `rtol=2e-5` and zero absolute tolerance.
 Each row times one streaming solve, excluding scene preparation and the
-full reference. Peak memory counts additional live PyTorch GPU allocations.
+full reference. Peak memory counts additional live PyTorch GPU allocations
+during streaming, excluding the loaded scene, driver and allocator reserves.
+Timing includes the first calls to the solver on a shared machine.
+Compare absolute times only for the listed batch sizes and hardware.
 
 | Device | TXs | Time | GPU peak increment | Cells with nonzero RSS |
 | --- | ---: | ---: | ---: | ---: |
-| CPU, four threads | 100 | 1.56 s | — | 3,272 |
-| CPU, four threads | 1,000 | 16.40 s | — | 4,067 |
-| Shared RTX 3080 | 100 | 9.13 s | 14.55 MiB | 3,258 |
-| Shared RTX 3080 | 1,000 | 90.76 s | 14.57 MiB | 4,062 |
+| CPU, four threads | 100 | 0.30 s | — | 3,272 |
+| CPU, four threads | 1,000 | 3.64 s | — | 4,067 |
+| CPU, four threads | 10,000 | 23.51 s | — | 4,091 |
+| Shared RTX 3080 | 100 | 1.02 s | 16.89 MiB | 3,258 |
+| Shared RTX 3080 | 1,000 | 2.84 s | 17.16 MiB | 4,062 |
+| Shared RTX 3080 | 10,000 | 6.23 s | 43.67 MiB | 4,090 |
 
-All four checks passed on their respective devices. For the 1,000-TX
-GPU check we saved the streaming result and ran the dense reference in
-a separate process, verifying identical transmitter positions before
-comparison. The shared GPU also ran regression tests during this check.
+All six comparisons passed on their respective devices with PyTorch 2.15.0.
+The 10,000-TX solve launches 10,240,000 primary rays and the full reference
+stores 40,960,000 site-cell gains. These checks establish agreement between
+the two reductions at a fixed sample count. They do not assess convergence,
+multiple interactions on one ray or reflection combined with diffraction.
 
 The CPU and CUDA generators produce different diffuse directions at the
 same seed. At 100 TXs, 156 cells differed in zero versus nonzero power.

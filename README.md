@@ -35,7 +35,7 @@ The diagnostic runs native QPSK demapping and checks its gradients. See [CUDA bu
 - [Trace selected links](docs/sparse-paths.md) by transmitter and receiver name, including sites with different antenna arrays.
 - [Resume a Monte Carlo sweep](docs/validation.md#resume-a-monte-carlo-sweep) with saved batch counts and PyTorch random states.
 - [Compare multi-transmitter coverage](docs/multi-tx.md) by changing sites on one scene, mixing arrays and streaming serving power and interference across TX batches.
-- [Run 10,000 transmitters on one GPU](docs/network-scaling.md) with tiled LoS coverage and a memory-bounded reference. Build from this checkout for the new tiling behavior.
+- [Run 10,000 transmitters on one GPU](docs/network-scaling.md) with tiled LoS coverage or [one-hit mixed propagation on a city mesh](docs/network-scaling.md#mixed-propagation-on-a-city-mesh). Build from this checkout for the new tiling behavior.
 - [Plot scenes on Matplotlib axes](docs/visualization.md) or inspect propagation in 3D with the optional Rerun viewer.
 - [Simulate moving users](docs/mobile-network.md) with per-step transmit powers, delayed handovers and traffic-dependent cell load.
 - [Decode official Sionna LDPC transmissions](docs/ldpc-interop.md) through a PyTorch tensor boundary.
