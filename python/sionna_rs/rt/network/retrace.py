@@ -10,6 +10,7 @@ from copy import copy, deepcopy
 import torch
 
 from ..radio_devices.transmitter_config import _tensor
+from ..utils.reflected_wedges import _planes
 from ..utils.wedges import wedges
 from ..radio_map_solvers.precoding import _complex_weights
 from ..radio_map_solvers.radio_map_solver import RadioMapSolver, _los_tiles
@@ -59,6 +60,8 @@ class RetraceSnapshot:
             if options.get("diffraction"):
                 # Freeze the same world-space edges as the retained BVH.
                 frozen._prepared_wedges = wedges(scene, edge_diffraction=options.get("edge_diffraction", False))
+            if options.get("reflected_diffraction"):
+                frozen._prepared_planes = _planes(scene)
             self._options = dict(options)
             for key in ("center", "orientation", "size", "cell_size"):
                 self._options[key] = getattr(grid, key).detach().clone()

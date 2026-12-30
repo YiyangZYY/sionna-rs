@@ -31,11 +31,12 @@ def _refine(scene, txs, weights, options, initial, limit, tolerance, stats):
     beam = weights if weights is not None else "element"
     # Exact components cannot inform sampling convergence. Evaluate them once.
     gain = None
-    if options.get("los", True) or options.get("diffraction", False):
-        exact = options | dict(specular_reflection=False, diffuse_reflection=False,
+    if (options.get("los", True) or options.get("diffraction", False)
+            or options.get("edge_diffraction") or options.get("reflected_diffraction")):
+        exact = options | dict(samples_per_tx=0, diffuse_reflection=False,
                                refraction=False, transmission=False)
         gain = solver(part, precoding_vec=beam, **exact).path_gain.flatten(1)
-    sampled = options | dict(los=False, diffraction=False, edge_diffraction=False)
+    sampled = options | dict(los=False, diffraction=False, edge_diffraction=False, reflected_diffraction=False)
     previous = None
     active = list(range(len(txs)))
     samples, launched = initial, 0
