@@ -229,6 +229,14 @@ def compute_fields(
         if "wedge_nn" in traced:
             wedge_nn = traced["wedge_nn"].to(vertices)[r_idx, t_idx, p_idx]
             wedge_edge = traced["wedge_edge"].to(vertices)[r_idx, t_idx, p_idx]
+            # At most one wedge per path. Each range includes all legs on
+            # that side of the wedge, including a possible specular bounce.
+            wedge = i_act == int(InteractionType.DIFFRACTION)
+            diffracted = wedge.any(1)
+            depth = wedge.long().argmax(1)
+            before = seg_idx_grid <= depth[:, None]
+            s_prime = (seg_lens * before).sum(1)
+            s = (seg_lens * ~before).sum(1)
         i_act_cpu = i_act.detach().cpu().numpy()
         o_act_cpu = o_act.detach().cpu().numpy()
         dop_act = dop_act + _interaction_speed(scene, o_act_cpu, i_act_cpu, seg_dirs) / wavelength
@@ -315,7 +323,11 @@ def compute_fields(
                 k_s_sub = seg_dirs[sub, d + 1, :]
                 n_sub = n_act[sub, d, :]
 
-                if ity == int(InteractionType.SPECULAR):
+                if mat is None:
+                    # An unassigned surface blocks rays but returns no field.
+                    for tp in range(num_tx_pol):
+                        e_rx_pols[tp] = e_rx_pols[tp].index_fill(0, sub, 0.)
+                elif ity == int(InteractionType.SPECULAR):
                     j_mat = mat.eval_reflection(k_i_sub, n_sub, frequency=frequency).to(
                         dtype=dtype, device=device
                     )
@@ -324,7 +336,7 @@ def compute_fields(
                 elif ity == int(InteractionType.DIFFRACTION):
                     j_mat = diffraction_matrix(
                         mat, k_i_sub, k_s_sub, n_sub, wedge_nn[sub], wedge_edge[sub],
-                        seg_lens[sub, 0], seg_lens[sub, 1], frequency,
+                        s_prime[sub], s[sub], frequency,
                     )
                     for tp in range(num_tx_pol):
                         e_rx_pols[tp] = _scatter_matmul(e_rx_pols[tp], sub, j_mat)
@@ -352,8 +364,7 @@ def compute_fields(
     spread = torch.where(is_diffuse & (num_bounces >= 1), spread_diff, spread_spec)  # [N]
 
     if "wedge_nn" in traced:
-        diffracted = i_act[:, 0] == int(InteractionType.DIFFRACTION)
-        utd_range = (first_len * last_len * total_dist).sqrt()
+        utd_range = torch.where(diffracted, s_prime * s * total_dist, 1.).sqrt()
         spread = torch.where(diffracted, wavelength / (4.0 * PI * utd_range), spread)
 
     # Propagation phase + synthetic array phase offsets: [N, Ra, Ta]

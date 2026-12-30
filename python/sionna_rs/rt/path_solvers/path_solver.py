@@ -77,6 +77,7 @@ class PathSolver:
         seed: int = 42,
         *,
         edge_diffraction: bool = False,
+        reflected_diffraction: bool = False,
     ) -> Paths:
         """Compute propagation paths for `scene`.
 
@@ -103,9 +104,12 @@ class PathSolver:
             Include transmission/refraction paths through thin slabs.
         diffraction : bool, default False
             Include direct TX to wedge to RX paths when max_depth is positive.
-            Diffraction does not chain with other surface interactions.
+            Use reflected_diffraction to include a specular bounce.
         edge_diffraction : bool, default False
             Also include open mesh boundaries. Requires diffraction=True.
+        reflected_diffraction : bool, default False
+            Include one specular reflection before or after a wedge. Requires
+            diffraction, specular reflection and a depth of at least two.
         seed : int, default 42
             Reserved for compatibility. The current solver is deterministic.
         """
@@ -118,7 +122,7 @@ class PathSolver:
             max_num_paths_per_src=max_num_paths_per_src, samples_per_src=samples_per_src,
             synthetic_array=synthetic_array, los=los, specular_reflection=specular_reflection,
             diffuse_reflection=diffuse_reflection, refraction=refraction, diffraction=diffraction,
-            seed=seed, edge_diffraction=edge_diffraction,
+            seed=seed, edge_diffraction=edge_diffraction, reflected_diffraction=reflected_diffraction,
         )
 
     @staticmethod
@@ -126,11 +130,17 @@ class PathSolver:
         scene, txs, rxs, tx_array, *, max_depth=3, max_num_paths_per_src=1_000_000,
         samples_per_src=100_000, synthetic_array=True, los=True, specular_reflection=True,
         diffuse_reflection=False, refraction=True, diffraction=False, seed=42, edge_diffraction=False,
+        reflected_diffraction=False,
     ) -> Paths:
         if not isinstance(diffraction, bool) or not isinstance(edge_diffraction, bool):
             raise TypeError("diffraction and edge_diffraction must be bools")
         if edge_diffraction and not diffraction:
             raise ValueError("edge_diffraction requires diffraction=True")
+        if not isinstance(reflected_diffraction, bool):
+            raise TypeError("reflected_diffraction must be a bool")
+        if reflected_diffraction and not (diffraction and specular_reflection and max_depth >= 2):
+            raise ValueError("reflected_diffraction requires diffraction=True, "
+                             "specular_reflection=True and max_depth >= 2")
         if not synthetic_array:
             raise NotImplementedError("synthetic_array=False requires per-element ray tracing")
         if not txs or not rxs:
@@ -190,7 +200,9 @@ class PathSolver:
                 refraction=refraction,
             )
         if diffraction and max_depth > 0:
-            traced = append_diffraction(scene, traced, txs, rxs, max_paths_per_pair, edge_diffraction)
+            traced = append_diffraction(
+                scene, traced, txs, rxs, max_paths_per_pair, edge_diffraction, reflected_diffraction,
+            )
         return compute_fields(
             scene, traced, tx_list=txs, rx_list=rxs, tx_array=tx_array,
             synthetic_array=synthetic_array, num_samples=samples_per_src,
