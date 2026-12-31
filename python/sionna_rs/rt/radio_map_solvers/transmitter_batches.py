@@ -7,9 +7,9 @@ import torch
 from sionna_rs.rt.radio_map_solvers.precoding import default_beam, named_weights, precoding_weights
 
 
-def transmitter_batches(scene, arrays, precoding_vec, batch_size, distributed):
+def transmitter_batches(scene, arrays, precoding_vec, batch_size, distributed, *, shard=(0, 1)):
     """Group by array identity, retaining global indices for maps and ties."""
-    rank, world = 0, 1
+    rank, world = shard
     if distributed:
         import torch.distributed as dist
 

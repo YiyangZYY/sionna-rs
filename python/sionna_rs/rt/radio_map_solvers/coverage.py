@@ -60,10 +60,25 @@ class CoverageAccumulator:
             powers.scatter_(0, row[None, :], 0.)
             other = other + powers.sum(dim=0)
 
+        return self._combine(winner, previous, other, index, best)
+
+    @staticmethod
+    def _combine(winner, previous, other, index, best):
         # The weaker of the two winners becomes an interferer.
         wins = (best > previous) | ((best == previous) & (index < winner))
         other = other + torch.where(wins, previous, best)
         return torch.where(wins, index, winner), torch.where(wins, best, previous), other
+
+    @torch.no_grad()
+    def merge_shard(self, shard: "CoverageAccumulator") -> None:
+        """Gather one disjoint device's summary without overwriting its replay buffers."""
+        device = self._best.device
+        index = shard._index.to(device, non_blocking=True)
+        best = shard._best.to(device, non_blocking=True)
+        other = shard._other.to(device, non_blocking=True)
+        self._index, self._best, self._other = self._combine(
+            self._index, self._best, self._other + other, index, best,
+        )
 
     @torch.no_grad()
     def _reduce(self) -> tuple[Tensor, Tensor, Tensor]:

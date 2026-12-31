@@ -65,6 +65,17 @@ def test_empty_coverage():
     assert all(torch.equal(x, torch.zeros_like(x)) for x in powers)
 
 
+def test_merge_shards_preserves_global_ties_and_weak_interference():
+    rss = _powers()
+    acc = _accumulate(rss, [])
+    for rows in ([2, 4], [], [1, 3], [0]):
+        partial = _accumulate(rss, [rows] if rows else [])
+        before = tuple(t.clone() for t in partial.finish(1e-14))
+        acc.merge_shard(partial)
+        torch.testing.assert_close(partial.finish(1e-14), before)
+    torch.testing.assert_close(acc.finish(1e-14), _reference(rss), rtol=1e-6, atol=0.)
+
+
 def _gloo_worker(rank, url, rt_path):
     assert rt.__file__ == rt_path
     torch.set_num_threads(1)
@@ -97,6 +108,16 @@ def _gloo_worker(rank, url, rt_path):
         actual = (summary.cell_ind, summary.rss, summary.interference, summary.sinr)
         for value, reference in zip(actual, expected, strict=True):
             torch.testing.assert_close(value.flatten(), reference, rtol=1e-5, atol=1e-14)
+        grid = {k: v for k, v in options.items() if k != "max_depth"}
+        with rt.Engine(scene, **grid, distributed=True) as engine:
+            resident = engine.solve()
+            for name in ("cell_ind", "rss", "interference", "sinr"):
+                torch.testing.assert_close(getattr(resident, name), getattr(summary, name))
+        # An empty rank still participates in every reduction.
+        scene.set_transmitters([[0., 0., 8.]])
+        del grid["precoding_vec"]
+        with rt.Engine(scene, **grid, distributed=True) as engine:
+            torch.testing.assert_close(engine.solve().rss, solver(scene, **grid, max_depth=0).rss[0])
         # Finish the checks on both ranks before either tears down Gloo.
         dist.barrier()
     finally:
