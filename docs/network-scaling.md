@@ -322,7 +322,7 @@ All seven configurations passed. At 512², 120,338 cells had coverage. All 262,1
 
 ## Resident coverage
 
-Build from this checkout for `rt.Engine`. Prepare the scene once and supply one row per transmitter in the original scene order. This inference path handles direct paths on a fixed planar grid. Use `RadioMapSolver` for reflected paths, per-TX layers or gradients.
+Build from this checkout for `rt.Engine`. Prepare the scene once and supply one row per transmitter in the original scene order. The default computes direct coverage on a fixed planar grid. Enable [sampled Jones paths](#mixed-coverage-profiles) with a positive `max_depth`. Use `RadioMapSolver` for diffraction, per-TX layers or gradients.
 
 ```python
 import torch
@@ -346,7 +346,7 @@ with rt.Engine(scene, size=[64., 32.], center=[0., 0., 1.5], cell_size=[1., 1.],
 - Each GPU holds the BVH, grid and TX state. It traces its own TX rows. In one process the first device gathers the per-cell winners, best powers and interference and returns a complete map. To reuse a torchrun process group, omit `devices`, bind the local GPU before creating the scene and pass `distributed=True`. All ranks must call the same operations in the same order with identical scenes and inputs. Each rank receives a complete map. The group remains caller-owned.
 - For a live feed, call `solve(positions, powers_dbm=...)` per frame. Positions are metres with shape `[TX, 3]`. Omitted fields revert to the prepared values. Powers may be scalar or `[TX]`, with `-torch.inf` for muted sites. `simulate` takes `[frames, TX, 3]` positions and also accepts `[frames, TX]` powers. The iterator stages the supplied input block on the primary device and yields independent results. Supply bounded blocks for long runs. Keep inputs unchanged during iteration.
 - A session freezes geometry, orientation, frequency, arrays and beams. Prepare another session to change them. Use a single caller and a consistent CUDA stream per device. Call `close()` or exit the context to release buffers. Returned maps remain valid.
-- CUDA Graph capture amortizes setup over repeated solves. Pass `cuda_graph=False` for eager execution. The CPU runs the same tiles eagerly. `engine.estimate` reports the tile plan. Choose `memory_budget="512MiB"` or use `gpu_memory_utilization` to take a fraction of the least free device memory at setup. This is a tile sizing estimate. Allow separate space for geometry, graph pools, input frames and retained results. The fraction has no effect on CPU.
+- Direct coverage uses CUDA Graph capture to amortize setup over repeated solves. Pass `cuda_graph=False` for eager execution. The CPU runs the same tiles eagerly. `engine.estimate` reports the tile plan. Choose `memory_budget="512MiB"` or use `gpu_memory_utilization` to take a fraction of the least free device memory at setup. This is a tile sizing estimate. Allow separate space for geometry, graph pools, input frames and retained results. The fraction has no effect on CPU.
 
 ### Moving-TX benchmark
 
@@ -373,7 +373,7 @@ The table runs checked the first, middle and last frames. A separate four-GPU ru
 
 ## Independent coverage requests
 
-Use `rt.EnginePool` when multiple callers need maps for the same planar LoS scene and grid. For example, keep the scene and tensors from [resident coverage](#resident-coverage) and submit two different deployments.
+Use `rt.EnginePool` when multiple callers need coverage maps. The simplest setup shares one planar grid. For example, keep the scene and tensors from [resident coverage](#resident-coverage) and submit two different deployments.
 
 ```python
 from concurrent.futures import as_completed
@@ -395,9 +395,69 @@ For a single producer, `pool.simulate(frames, powers_dbm=powers)` yields maps in
 - **Admission and delivery.** `max_pending` limits waiting jobs. A full queue raises `queue.Full`. A waiting future can be cancelled. Execution errors propagate through `result()`. Returned tensors live on the group's first device and are ready for use when the future completes. Use `.cpu()` or `.to(device)` before stacking tensors from different groups. Retrieve results outside worker callbacks. Closing stops admission and waits for accepted work. Retaining results consumes additional memory.
 - **Counters.** `completed` counts successful frames and `batches` counts successful dispatches per group. Compare them to see how often waiting frames shared a launch.
 
+### Mixed coverage profiles
+
+A request can select a prepared grid, deployment or propagation model by name.
+The following example reuses the street scene and `xyz` from [resident coverage](#resident-coverage).
+
+```python
+for material in scene.radio_materials.values():
+    material.scattering_coefficient = .35
+
+profiles = {
+    "coarse": dict(cell_size=[4., 4.]),
+    "street": dict(max_depth=2, samples_per_tx=1024, transmission=True,
+                   diffuse_reflection=True, seed=42),
+}
+with rt.EnginePool(scene, devices="auto", profiles=profiles, adaptive=True,
+                   max_batch_size=4, size=[64., 32.], center=[0., 0., 1.5],
+                   cell_size=[1., 1.]) as pool:
+    jobs = [pool.submit(xyz, profile=name) for name in ("default", "street", "coarse")]
+    maps = [job.result() for job in jobs]
+    print(pool.stats["street"])
+```
+
+- Profiles inherit the default options. Pass `scene=other_scene` in a profile for another TX count or layout. Use that scene's TX order in `submit` and `simulate`. Each device holds one geometry snapshot per distinct scene object. Profiles share the snapshot and frozen materials. Grids, beams and replay buffers are prepared up front. Reopen the pool to change the snapshots. Allow memory for every profile.
+- The same propagation options work on `rt.Engine`. A positive `max_depth` enables Jones specular reflection with 1,024 rays per TX by default. Set `transmission=True` for thin slabs, `diffuse_reflection=True` for scattering, `specular_reflection=False` to omit specular paths or `los=False` to omit direct paths. The seed controls diffuse directions. Direct and sampled powers from a given TX contribute to the same serving candidate. For a reference use `Network.coverage` with `reflection_model="jones"` and `refraction` equal to `transmission`.
+- Sampled profiles trace one frame per group at a time, with concurrent launches across its GPUs. The surviving ray count varies, so these profiles run eagerly. Budget estimates cover direct tiles. Reserve extra memory for rays and a full grid of gains per active TX in the batch. Reduce `tx_batch_size` (default 16 for sampled profiles) or `samples_per_tx` to reduce this cost.
+- Each dispatch starts with the oldest live request. Only requests on its profile can join it. With `adaptive=True`, the pool tries unseen idle groups, then favors the group with the lowest smoothed single-frame time and periodically probes other groups. Group membership stays fixed. A partial batch runs as singles. A full batch that costs over 5% more per frame than singles triggers eight single dispatches before the next batch probe. After 16 successive full batches the worker samples a single again.
+- `pool.stats[name]` gives a snapshot in device group order. Each entry includes the effective capacity, completed frames, dispatch count and smoothed per-frame times in ms for singles and full batches. Times include staging and device synchronization and exclude queueing. An unmeasured mode has value `None`. The newest measurement receives a weight of 0.25 after the first sample.
+
+#### Shared four-GPU check
+
+The [benchmark](../bench/rt/engine_pool.py) interleaves five direct 64 × 64 maps,
+two direct 32 × 32 maps and one 64 × 64 Jones map per eight submissions. The
+Jones map includes reflection, transmission and diffuse scattering at depth two
+with 256 rays per TX. Each run used 32 moving four-port TXs, one worker per
+RTX 4090 D, PyTorch 2.15.0+cu132 and 16 outstanding requests on a shared host.
+
+```bash
+for frames in 64 512; do
+    CUDA_VISIBLE_DEVICES=0,1,2,3 python bench/rt/engine_pool.py --profiles --cuda --shared \
+        --num-tx 32 --frames "$frames" --concurrency 16 --batch-size 4 --verify-all --output "fixed-$frames.json"
+    CUDA_VISIBLE_DEVICES=0,1,2,3 python bench/rt/engine_pool.py --profiles --cuda --shared --adaptive \
+        --num-tx 32 --frames "$frames" --concurrency 16 --batch-size 4 --verify-all --output "adaptive-$frames.json"
+done
+```
+
+| Frames | Dispatch | Maps/s | P50 (ms) | P95 (ms) |
+| ---: | :--- | ---: | ---: | ---: |
+| 64 | Fixed | 217.4 | 11.3 | 155.0 |
+| 64 | Adaptive | 232.5 | 12.5 | 138.8 |
+| 512 | Adaptive | 217.6 | 28.2 | 163.5 |
+| 512 | Fixed | 222.2 | 28.1 | 238.2 |
+
+These are single warm runs in table order, with setup and verification outside
+the timer. All 1,152 serving maps matched ordinary single-device coverage
+exactly in serving indices. RSS, interference and SINR passed `rtol=2e-5,
+atol=1e-14`. Adaptive dispatch had lower P95 in both runs. Throughput changed
+direction between runs. Measure the actual workload before enabling it.
+Separate regression tests compared a seven-TX Jones solve sharded across
+one, two and four GPUs against the single-device solver.
+
 ### Choose a schedule by measurement
 
-Use `EnginePool.tune` for a recurring workload when the best device layout is unknown. Set `concurrency` to the number of independent requests you expect to have outstanding. For example, with the street scene above, run
+Use `EnginePool.tune` for a single recurring workload when the best device layout is unknown. Sampled workloads probe only batch size one. Prepare multiple profiles with the ordinary constructor. Set `concurrency` to the number of independent requests you expect to have outstanding. For example, with the street scene above, run
 
 ```python
 with rt.EnginePool.tune(scene, devices="auto", concurrency=8, max_batch_size=4,
