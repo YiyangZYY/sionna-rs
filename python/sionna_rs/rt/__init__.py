@@ -62,11 +62,13 @@ from sionna_rs.rt.radio_map_solvers import (
 from sionna_rs.rt.scene import Scene, load_scene, load_scene_from_string
 from sionna_rs.rt.network import Network
 from sionna_rs.rt.network.engine import Engine
+from sionna_rs.rt.network.engine_pool import EnginePool
 from sionna_rs.rt.scene_object import SceneObject
 from sionna_rs.rt import rcs, scenes, utils
 
 __all__ = [
     "Engine",
+    "EnginePool",
     "Network",
     # constants
     "InteractionType",

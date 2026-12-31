@@ -5,7 +5,7 @@ stable buffers before replay and cross-device reductions follow it.
 """
 
 from contextlib import nullcontext
-from copy import deepcopy
+from copy import copy, deepcopy
 
 import torch
 
@@ -41,6 +41,7 @@ class CoverageShard:
     def __init__(self, scene, grid, batches, device, tile, capture):
         self.device = device
         self.tile = tile
+        self.frames = 1
         self.graph = None
         self.scene = _geometry(scene, device)
         self.centers = grid.cell_centers.reshape(-1, 3).to(device)
@@ -59,15 +60,35 @@ class CoverageShard:
             with torch.cuda.device(device):
                 self._capture()
 
+    def for_batch(self, frames):
+        """Reuse the BVH and grid with a separate fixed-size replay buffer."""
+        batch = copy(self)
+        batch.frames = frames
+        batch.positions = self.positions.repeat(frames, 1, 1)
+        batch.powers = self.powers.repeat(frames, 1)
+        batch.batches = [
+            (array, indices, rotations.repeat(frames, 1, 1),
+             None if weights is None else weights.repeat(frames, 1))
+            for array, indices, rotations, weights in self.batches
+        ]
+        if self.graph is not None:
+            with torch.cuda.device(self.device):
+                batch._capture()
+        return batch
+
     def _trace(self):
-        acc = CoverageAccumulator(len(self.centers), dtype=self.scene.dtype, device=self.device)
+        acc = CoverageAccumulator(len(self.centers) * self.frames, dtype=self.scene.dtype, device=self.device)
         for array, indices, rotations, weights in self.batches:
-            positions = self.positions.index_select(0, indices)
-            powers = self.powers.index_select(0, indices)[:, None]
+            positions = self.positions.index_select(-2, indices).reshape(-1, 3)
+            powers = self.powers.index_select(-1, indices).reshape(-1, 1)
             for start in range(0, len(self.centers), self.tile):
-                tile = slice(start, start + self.tile)
-                gain = _los_gain(self.scene, array, rotations, positions, self.centers[tile], weights)
-                acc.add_ordered_tile(gain * powers, indices, tile)
+                cells = self.centers[start:start + self.tile]
+                rss = _los_gain(self.scene, array, rotations, positions, cells, weights) * powers
+                if self.frames > 1:
+                    # Trace [frame * TX, cell], reduce TX for each (cell, frame).
+                    rss = rss.view(self.frames, len(indices), len(cells)).permute(1, 2, 0).reshape(len(indices), -1)
+                offset = start * self.frames
+                acc.add_ordered_tile(rss, indices, slice(offset, offset + rss.shape[1]))
         return acc
 
     def _capture(self):

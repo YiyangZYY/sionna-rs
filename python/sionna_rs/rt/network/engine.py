@@ -17,7 +17,7 @@ from ..utils.misc import dbm_to_watt
 from .coverage_shard import CoverageShard
 
 
-def _devices(scene, devices, distributed):
+def _devices(scene, devices, distributed, *, limit_by_tx=True):
     if distributed and devices is not None:
         raise ValueError("distributed=True uses the scene device on each rank. Omit devices.")
     if devices is None:
@@ -31,7 +31,7 @@ def _devices(scene, devices, distributed):
         count = torch.cuda.device_count() if _native.HAS_CUDA and torch.cuda.is_available() else 0
         if not count:
             return (torch.device("cpu"),)
-        devices = list(range(min(count, len(scene.transmitters))))
+        devices = list(range(min(count, len(scene.transmitters)) if limit_by_tx else count))
     if not isinstance(devices, (list, tuple)) or not devices or any(
         type(i) is not int or i < 0 for i in devices
     ) or len(set(devices)) != len(devices):
@@ -52,6 +52,25 @@ def _tile_budget(devices, memory_budget, fraction):
         return None
     free = min(torch.cuda.mem_get_info(device)[0] for device in devices)
     return int(free * fraction)
+
+
+@torch.no_grad()
+def _frame_inputs(scene, default_pos, default_power, positions, powers_dbm, *, sequence):
+    pos = default_pos if positions is None else _tensor(scene, positions, "positions")
+    count = len(default_pos)
+    if sequence:
+        if pos.ndim != 3 or pos.shape[1:] != (count, 3):
+            raise ValueError(f"positions must have shape [frames, {count}, 3]")
+    elif pos.shape != (count, 3):
+        raise ValueError(f"positions must have shape [{count}, 3]")
+    powers = default_power
+    if powers_dbm is not None:
+        powers = dbm_to_watt(_tensor(scene, powers_dbm, "powers_dbm"))
+        if powers.ndim == 0:
+            powers = powers.expand(count)
+        if powers.shape != (count,) and not (sequence and powers.shape == pos.shape[:2]):
+            raise ValueError("powers_dbm must be scalar, [TX] or one [TX] row per frame")
+    return pos, powers
 
 
 class Engine:
@@ -104,46 +123,39 @@ class Engine:
             raise RuntimeError("Engine is closed")
 
     @torch.no_grad()
-    def _frame(self, positions, powers):
+    def _metrics(self, positions, powers, shards):
         self._check_open()
         # Stage all peer copies before queueing work on the primary GPU.
-        for shard in self._shards:
+        for shard in shards:
             shard.stage(positions, powers)
-        partial = [shard.trace() for shard in self._shards]
-        shape = self._centers.shape[:-1]
+        partial = [shard.trace() for shard in shards]
+        cells = self._centers.shape[:-1].numel() * shards[0].frames
         if len(partial) == 1:
             acc = partial[0]
         else:
-            acc = CoverageAccumulator(shape.numel(), dtype=positions.dtype, device=self.devices[0])
+            acc = CoverageAccumulator(cells, dtype=positions.dtype, device=self.devices[0])
             for summary in partial:
                 acc.merge_shard(summary)
         index, rss, other, sinr = acc.finish(self._noise, distributed=self._distributed)
         # Local finish can return aliases of the captured best and interference.
-        if len(partial) == 1 and self._shards[0].graph is not None and not self._distributed:
+        if len(partial) == 1 and shards[0].graph is not None and not self._distributed:
             rss, other = rss.clone(), other.clone()
+        return index, rss, other, sinr
+
+    def _map(self, positions, metrics):
+        shape = self._centers.shape[:-1]
         return CoverageMap(self.tx_names, positions.clone(), self._centers.clone(),
-                           *(x.reshape(shape) for x in (index, rss, other, sinr)),
+                           *(x.reshape(shape) for x in metrics),
                            cell_vectors=self._vectors.clone(), thermal_noise_power=self._noise)
 
     @torch.no_grad()
+    def _frame(self, positions, powers):
+        return self._map(positions, self._metrics(positions, powers, self._shards))
+
     def _inputs(self, positions, powers_dbm, *, sequence):
         self._check_open()
-        scene = self._shards[0].scene
-        pos = self._positions if positions is None else _tensor(scene, positions, "positions")
-        count = len(self.tx_names)
-        if sequence:
-            if pos.ndim != 3 or pos.shape[1:] != (count, 3):
-                raise ValueError(f"positions must have shape [frames, {count}, 3]")
-        elif pos.shape != (count, 3):
-            raise ValueError(f"positions must have shape [{count}, 3]")
-        powers = self._powers
-        if powers_dbm is not None:
-            powers = dbm_to_watt(_tensor(scene, powers_dbm, "powers_dbm"))
-            if powers.ndim == 0:
-                powers = powers.expand(count)
-            if powers.shape != (count,) and not (sequence and powers.shape == pos.shape[:2]):
-                raise ValueError("powers_dbm must be scalar, [TX] or one [TX] row per frame")
-        return pos, powers
+        return _frame_inputs(self._shards[0].scene, self._positions, self._powers,
+                             positions, powers_dbm, sequence=sequence)
 
     def solve(self, positions=None, *, powers_dbm=None) -> CoverageMap:
         """Solve one frame in scene order. Omitted values use the initial snapshot."""
