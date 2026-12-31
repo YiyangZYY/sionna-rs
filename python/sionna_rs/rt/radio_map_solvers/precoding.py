@@ -93,7 +93,12 @@ def tx_rotations(tx_list, like: Tensor) -> Tensor:
 
 def precoded_gain(tx_array, rotations: Tensor, dirs: Tensor, weights: Tensor) -> Tensor:
     """Power gain per TX and cell for world-frame unit directions [T, C, 3]."""
-    local = torch.bmm(dirs, rotations)
+    # CUDA dispatches a singleton bmm to a different GEMM kernel. Its rounding
+    # can break an exact tie between a full batch and a one-site tail shard.
+    if dirs.is_cuda and len(dirs) == 1:
+        local = torch.bmm(dirs.expand(2, -1, -1), rotations.expand(2, -1, -1))[:1]
+    else:
+        local = torch.bmm(dirs, rotations)
     patterns = tx_array.antenna_pattern.patterns
     fields = array_weights(tx_array, local, weights)
     if isinstance(tx_array.antenna_pattern, IsoPattern) and len(patterns) == 1:
