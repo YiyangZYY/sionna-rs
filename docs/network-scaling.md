@@ -369,7 +369,49 @@ On one host with four RTX 4090 D GPUs, driver 580.126.09 and PyTorch 2.15.0+cu13
 | 2 | 4.90 | 15.68 | 1.99× |
 | 4 | 5.70 | 31.21 | 3.96× |
 
-The table runs checked the first, middle and last frames. A separate four-GPU run checked all 64 frames at 31.02 maps/s. Two runs with four processes and NCCL 2.30.7 checked all 256 frames at 31.07 and 30.87 maps/s, splitting the independent reference solves across ranks. All serving indices agreed exactly. RSS, interference and SINR passed `rtol=2e-5, atol=1e-14`. These runs use a fixed grid and preloaded inputs. Online scheduling and mixed propagation require separate measurements.
+The table runs checked the first, middle and last frames. A separate four-GPU run checked all 64 frames at 31.02 maps/s. Two runs with four processes and NCCL 2.30.7 checked all 256 frames at 31.07 and 30.87 maps/s, splitting the independent reference solves across ranks. All serving indices agreed exactly. RSS, interference and SINR passed `rtol=2e-5, atol=1e-14`. These runs use a fixed grid and preloaded inputs. See the separate [independent request measurements](#independent-coverage-requests) for queueing and dispatch.
+
+## Independent coverage requests
+
+Use `rt.EnginePool` when multiple callers need maps for the same planar LoS scene and grid. For example, keep the scene and tensors from [resident coverage](#resident-coverage) and submit two different deployments.
+
+```python
+from concurrent.futures import as_completed
+
+with rt.EnginePool(scene, devices="auto", max_pending=32, max_batch_size=4,
+                   size=[64., 32.], center=[0., 0., 1.5], cell_size=[1., 1.]) as pool:
+    jobs = {pool.submit(pos, powers_dbm=power): i
+            for i, (pos, power) in enumerate(zip(frames, powers, strict=True))}
+    for job in as_completed(jobs):
+        result = job.result()
+        print(jobs[job], result.rss.device, result.sinr.mean().item())
+    print(pool.groups, pool.completed, pool.batches)
+```
+
+For a single producer, `pool.simulate(frames, powers_dbm=powers)` yields maps in input order. It keeps at most `max_pending` outstanding results. Keep the input block unchanged while iterating. For live traffic, `submit` copies a frame to CPU and returns a standard Python future. Workers move that snapshot to the selected group. Positions and powers are optional and default to the prepared deployment.
+
+- **Group size.** Omit `devices` to stay on the scene device. `"auto"` selects all visible GPUs with a CUDA build and falls back to one CPU worker. Restrict visibility on shared machines. By default each GPU handles independent requests. With `devices=[0, 1, 2, 3]` and `devices_per_worker=2`, two groups split each assigned frame across two GPUs. The group size must divide the device count. A pool runs in one process.
+- **Dispatch.** Free groups take the oldest waiting requests. `max_batch_size` defaults to 1. Larger settings prepare an additional fixed-size graph per GPU. A singleton starts immediately on its own graph. When several jobs are waiting, the worker traces them together and reduces interference separately for each frame. Partial batches repeat the last frame to fill unused slots and discard the extra outputs. A supplied tile budget is divided among the single-frame and batched buffers. Each group has its own copy of the scene.
+- **Admission and delivery.** `max_pending` limits waiting jobs. A full queue raises `queue.Full`. A waiting future can be cancelled. Execution errors propagate through `result()`. Returned tensors live on the group's first device and are ready for use when the future completes. Use `.cpu()` or `.to(device)` before stacking tensors from different groups. Retrieve results outside worker callbacks. Closing stops admission and waits for accepted work. Retaining results consumes additional memory.
+- **Counters.** `completed` counts successful frames and `batches` counts successful dispatches per group. Compare them to see how often waiting frames shared a launch.
+
+### Shared GPU measurements
+
+The [queue benchmark](../bench/rt/engine_pool.py) used four shared RTX 4090 D GPUs, PyTorch 2.15.0+cu132, 64 moving four-port transmitters and a 64 × 64 street grid. With up to 64 outstanding requests, each configuration processed 2,048 frames. Latency runs from the start of submission to completion and includes queueing and transfers. Timing excludes preparation, warm-up and reference checks.
+
+| GPUs per group | Max frames per batch | Maps/s | P50 ms | P95 ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 1 | 552 | 120.03 | 153.37 |
+| 1 | 1 | 1,569 | 5.25 | 20.89 |
+| 1 | 4 | 1,743 | 4.58 | 11.32 |
+
+Other jobs shared the devices throughout these short sequential measurements. The long run checked the first, middle and last frame of each configuration. A second 128-frame workload with up to 16 outstanding jobs checked every frame of all three configurations against ordinary one-GPU coverage. It measured 1,786 maps/s with one GPU per group and single-frame dispatch, and 1,617 maps/s with up to four frames per batch. Start with single-frame dispatch and measure batching at the expected request rate.
+
+```bash
+python bench/rt/engine_pool.py --num-tx 7 --side 16 --frames 12 --verify-all
+CUDA_VISIBLE_DEVICES=0,1,2,3 python bench/rt/engine_pool.py --cuda --shared --verify-all --frames 128
+CUDA_VISIBLE_DEVICES=0,1,2,3 python bench/rt/engine_pool.py --cuda --shared --frames 2048 --concurrency 64
+```
 
 ## Multi-GPU validation protocol
 

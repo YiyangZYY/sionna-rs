@@ -1,0 +1,111 @@
+"""Compare TX sharding with concurrent and batched moving-TX LoS requests.
+
+Use CUDA_VISIBLE_DEVICES to select GPUs. Includes input staging, queue time,
+device work and delivery of a ready CoverageMap. Checks run outside timing.
+"""
+
+import argparse
+import json
+import math
+from pathlib import Path
+from queue import SimpleQueue
+from time import perf_counter
+
+import torch
+
+import sionna_rs.rt as rt
+
+
+def _run(pool, frames, concurrency):
+    done = SimpleQueue()
+    outputs = [None] * len(frames)
+    latencies = []
+    sent = 0
+    t0 = perf_counter()
+    for received in range(len(frames)):
+        while sent < min(received + concurrency, len(frames)):
+            started = perf_counter()
+            future = pool.submit(frames[sent])
+            future.add_done_callback(
+                lambda f, i=sent, start=started: done.put((i, f, perf_counter() - start))
+            )
+            sent += 1
+        i, ready, seconds = done.get(timeout=120)
+        outputs[i] = ready.result()
+        latencies.append(seconds * 1000)
+    elapsed = perf_counter() - t0
+    latencies.sort()
+    return outputs, dict(maps_s=len(frames) / elapsed, seconds=elapsed,
+                         p50_ms=latencies[math.ceil(.50 * len(frames)) - 1],
+                         p95_ms=latencies[math.ceil(.95 * len(frames)) - 1])
+
+
+@torch.no_grad()
+def benchmark(args):
+    scene = rt.load_scene(rt.scenes.simple_street_canyon, device="cuda:0" if args.cuda else "cpu")
+    scene.tx_array = rt.PlanarArray(1, 4, device=scene.device)
+    scene.frequency = 3.5e9
+    points = torch.rand(args.num_tx, 3, generator=torch.Generator().manual_seed(42))
+    base = points * torch.tensor([116., 14., 8.]) + torch.tensor([-58., -7., 6.])
+    scene.set_transmitters(base, powers_dbm=30.)
+    frames = base.expand(args.frames, -1, -1).clone()
+    frames[:, :, 0] += torch.arange(args.frames)[:, None] * .03125
+    grid = dict(center=[0., 0., 1.5], size=[128., 128.], cell_size=[128. / args.side] * 2,
+                tx_batch_size=128, cell_batch_size=min(16384, args.side ** 2))
+    count = torch.cuda.device_count() if args.cuda else 1
+    if not count:
+        raise RuntimeError("--cuda requires visible GPUs")
+    devices = list(range(count)) if args.cuda else None
+    report = dict(torch=torch.__version__, devices=count, frames=args.frames, side=args.side,
+                  num_tx=args.num_tx, concurrency=args.concurrency, shared=args.shared, runs=[])
+    references = {}
+    for width, batch in dict.fromkeys([(count, 1), (1, 1), (1, args.batch_size)]):
+        start = perf_counter()
+        with rt.EnginePool(scene, **grid, devices=devices, devices_per_worker=width,
+                           max_batch_size=batch, max_pending=args.concurrency) as pool:
+            _run(pool, frames[:min(len(frames), 2 * count * batch)], args.concurrency)
+            setup = perf_counter() - start
+            before, batches = pool.completed, pool.batches
+            outputs, stats = _run(pool, frames, args.concurrency)
+            completed = [a - b for a, b in zip(pool.completed, before, strict=True)]
+            dispatches = [a - b for a, b in zip(pool.batches, batches, strict=True)]
+        assert sum(completed) == len(frames)
+        checks = range(args.frames) if args.verify_all else sorted({0, args.frames // 2, args.frames - 1})
+        for i in checks:
+            if i not in references:
+                with scene.temporary_transmitters(positions=frames[i]):
+                    references[i] = rt.Network(scene).coverage(**grid)
+            for name in ("cell_ind", "rss", "interference", "sinr", "tx_positions"):
+                expected = getattr(references[i], name).cpu()
+                actual = getattr(outputs[i], name).cpu()
+                torch.testing.assert_close(actual, expected, rtol=2e-5 if actual.is_floating_point() else 0,
+                                           atol=1e-14 if actual.is_floating_point() else 0)
+        del outputs
+        stats.update(devices_per_worker=width, max_batch_size=batch, setup_s=setup, verified=len(checks),
+                     completed=completed, dispatches=dispatches)
+        report["runs"].append(stats)
+        print(json.dumps(stats), flush=True)
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--cuda", action="store_true")
+    parser.add_argument("--shared", action="store_true", help="Record that other jobs share the GPUs")
+    parser.add_argument("--verify-all", action="store_true")
+    parser.add_argument("--num-tx", type=int, default=64)
+    parser.add_argument("--frames", type=int, default=128)
+    parser.add_argument("--side", type=int, default=64)
+    parser.add_argument("--concurrency", type=int, default=16)
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    if min(args.frames, args.num_tx, args.side, args.concurrency, args.batch_size) <= 0:
+        parser.error("Workload dimensions must be positive")
+    report = benchmark(args)
+    if args.output:
+        args.output.write_text(json.dumps(report, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    main()

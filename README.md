@@ -30,6 +30,7 @@ The diagnostic runs native QPSK demapping and checks its gradients. See [CUDA bu
 ## Experiments
 
 - [Run moving transmitters on one or more GPUs](docs/network-scaling.md#resident-coverage) with `rt.Engine` from this checkout. Reuse a scene, change positions and powers, and stream planar LoS coverage maps.
+- [Queue independent coverage requests](docs/network-scaling.md#independent-coverage-requests) with `rt.EnginePool`, choose GPUs per group and batch waiting frames.
 - [Manage sites and sectors](docs/network-api.md) on one scene, [reuse repeated sector edits](docs/network-api.md#repeat-a-deployment-with-different-powers), plot SINR differences and simulate long routes in time blocks. Build from this checkout for `sionna_rs.Network`.
 - [Trace diffraction around corners](docs/diffraction.md), [search a city mesh](docs/diffraction.md#search-a-city-mesh) and [adapt the ray count per transmitter](docs/network-api.md#refine-sampling-independently-for-each-transmitter).
 - [Map power through walls](docs/transmission.md) with polarization-aware reflection, thin-slab transmission and diffuse scattering on one grid.
