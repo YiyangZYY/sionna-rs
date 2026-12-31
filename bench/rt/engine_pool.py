@@ -5,6 +5,7 @@ device work and delivery of a ready CoverageMap. Checks run outside timing.
 """
 
 import argparse
+from dataclasses import asdict
 import json
 import math
 from pathlib import Path
@@ -59,10 +60,18 @@ def benchmark(args):
     report = dict(torch=torch.__version__, devices=count, frames=args.frames, side=args.side,
                   num_tx=args.num_tx, concurrency=args.concurrency, shared=args.shared, runs=[])
     references = {}
-    for width, batch in dict.fromkeys([(count, 1), (1, 1), (1, args.batch_size)]):
+    configs = [(None, args.batch_size)] if args.tune else [(count, 1), (1, 1), (1, args.batch_size)]
+    for width, batch in dict.fromkeys(configs):
         start = perf_counter()
-        with rt.EnginePool(scene, **grid, devices=devices, devices_per_worker=width,
-                           max_batch_size=batch, max_pending=args.concurrency) as pool:
+        options = dict(**grid, devices=devices, max_batch_size=batch, max_pending=args.concurrency)
+        if args.tune:
+            pool = rt.EnginePool.tune(scene, **options, concurrency=args.concurrency)
+        else:
+            pool = rt.EnginePool(scene, **options, devices_per_worker=width)
+        with pool:
+            if args.tune:
+                report["tuning"] = [asdict(row) for row in pool.tuning]
+                width, batch = len(pool.groups[0]), pool.max_batch_size
             _run(pool, frames[:min(len(frames), 2 * count * batch)], args.concurrency)
             setup = perf_counter() - start
             before, batches = pool.completed, pool.batches
@@ -91,6 +100,7 @@ def benchmark(args):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--cuda", action="store_true")
+    parser.add_argument("--tune", action="store_true", help="Calibrate first, then time the selected configuration")
     parser.add_argument("--shared", action="store_true", help="Record that other jobs share the GPUs")
     parser.add_argument("--verify-all", action="store_true")
     parser.add_argument("--num-tx", type=int, default=64)

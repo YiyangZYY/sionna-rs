@@ -395,6 +395,39 @@ For a single producer, `pool.simulate(frames, powers_dbm=powers)` yields maps in
 - **Admission and delivery.** `max_pending` limits waiting jobs. A full queue raises `queue.Full`. A waiting future can be cancelled. Execution errors propagate through `result()`. Returned tensors live on the group's first device and are ready for use when the future completes. Use `.cpu()` or `.to(device)` before stacking tensors from different groups. Retrieve results outside worker callbacks. Closing stops admission and waits for accepted work. Retaining results consumes additional memory.
 - **Counters.** `completed` counts successful frames and `batches` counts successful dispatches per group. Compare them to see how often waiting frames shared a launch.
 
+### Choose a schedule by measurement
+
+Use `EnginePool.tune` for a recurring workload when the best device layout is unknown. Set `concurrency` to the number of independent requests you expect to have outstanding. For example, with the street scene above, run
+
+```python
+with rt.EnginePool.tune(scene, devices="auto", concurrency=8, max_batch_size=4,
+                        size=[64., 32.], center=[0., 0., 1.5], cell_size=[1., 1.]) as pool:
+    print(pool.groups, pool.max_batch_size)
+    for trial in pool.tuning:
+        print(trial.devices_per_worker, trial.max_batch_size, trial.maps_s, trial.p95_ms, trial.skipped)
+    results = list(pool.simulate(frames, powers_dbm=powers))
+```
+
+- Calibration uses the prepared scene's initial TX positions and powers. It tries all equal group sizes that divide the visible device count and fit the number of transmitters. For each layout it tries powers of two from 1 through the smaller of `max_batch_size` and `concurrency`, including that upper bound. Set `max_pending` at least as high as `concurrency`.
+- Each candidate runs alone. After warm-up, every repeat submits twice the larger of device count and target concurrency, replacing completed requests as they finish. The highest median throughput wins, with lower P95 latency breaking ties. The default is three repeats. Very short probes can be noisy. Check `pool.tuning` and increase `repeats` if needed.
+- The tuner takes a single budget snapshot before the trials. A supplied `memory_budget` or `gpu_memory_utilization` applies across candidates. Otherwise CUDA uses the least free device memory for the tile estimate. A candidate exceeding its tile budget or reporting CUDA out of memory records a skip reason. Other solver errors propagate. A worker reuses pinned host buffers to stage inputs directly into its GPU buffers.
+- The winner starts with clean counters. Group membership stays fixed for the session. Tuned workers launch a multi-frame graph only for a full batch. With fewer requests they dispatch immediately on the single-frame path. Calibration can be expensive for large scenes. Use the ordinary constructor for a known fixed layout or to avoid startup trials. Retune when the grid, station count or traffic level changes substantially.
+
+To record calibration separately from a new stream of requests, run the [pool benchmark](../bench/rt/engine_pool.py) with `--tune`. The JSON includes the trial table, setup time and independent verification results.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3 python bench/rt/engine_pool.py --cuda --shared --tune --concurrency 16 --frames 512 --verify-all --output pool.json
+```
+
+The following short runs used a shared host with four RTX 4090 D GPUs, PyTorch 2.15.0+cu132 and 64 four-port transmitters on a 64 × 64 street grid. Each row used a new process. Setup includes calibration, rebuilding the selected pool and warming it up. Each timed run used 512 new moving-TX frames. All 1,024 maps matched ordinary single-device coverage under the tolerances below.
+
+| Outstanding requests | Candidates | GPUs per group | Batch capacity | Setup (s) | Maps/s | P95 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 3 | 1 | 1 | 5.64 | 2,180 | 0.53 |
+| 16 | 9 | 2 | 4 | 6.63 | 3,531 | 5.36 |
+
+These are separate workload observations. The timed intervals lasted under a quarter second each. Use longer trials on the target hardware before deciding how to deploy a pool.
+
 ### Shared GPU measurements
 
 The [queue benchmark](../bench/rt/engine_pool.py) used four shared RTX 4090 D GPUs, PyTorch 2.15.0+cu132, 64 moving four-port transmitters and a 64 × 64 street grid. With up to 64 outstanding requests, each configuration processed 2,048 frames. Latency runs from the start of submission to completion and includes queueing and transfers. Timing excludes preparation, warm-up and reference checks.
