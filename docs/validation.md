@@ -120,7 +120,7 @@ Local Linux x86-64 checks used CPython 3.12.16 and PyTorch 2.15.0+cu132. Both CP
 | CPU without Sionna, Mitsuba, Dr.Jit or Rerun | 778 | 304 | 0 |
 | CUDA `sm_86` with reference packages, CPU and GPU tests | 1,513 | 0 | 0 |
 
-The [network benchmark](multi-tx.md#choosing-a-batch-size) checked 1,024 transmitters against full maps on two CPU processes with Gloo (64 × 64 grid) and on one RTX 3080 (128 × 128 grid). Serving indices matched exactly. RSS, interference and SINR matched within `rtol=2e-5, atol=1e-14`. At 128 sites per batch on the GPU, incremental peak PyTorch allocation was 352.4 MiB for full maps and 75.0 MiB for streaming coverage. These checks do not cover NCCL or other GPU architectures.
+The [network benchmark](multi-tx.md#choosing-a-batch-size) checked 1,024 transmitters against full maps on two CPU processes with Gloo (64 × 64 grid) and on one RTX 3080 (128 × 128 grid). Serving indices matched exactly. RSS, interference and SINR matched within `rtol=2e-5, atol=1e-14`. At 128 sites per batch on the GPU, incremental peak PyTorch allocation was 352.4 MiB for full maps and 75.0 MiB for streaming coverage. For separate RTX 4090 D and NCCL checks, see [resident coverage](network-scaling.md#resident-coverage).
 
 ## Timing a PUSCH slot
 

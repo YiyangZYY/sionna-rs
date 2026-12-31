@@ -114,7 +114,7 @@ An earlier 0.2.0rc1 RTX 3080 run used PyTorch 2.15.0+cu132, seed 42, 1,024 four-
 | 128 | 352.4 | 75.0 | 61.7 | 55.9 |
 | 256 | 352.4 | 149.5 | 57.3 | 50.1 |
 
-All serving indices matched, including uncovered cells. RSS, interference and SINR matched within `rtol=2e-5, atol=1e-14`. Smaller batches saved memory and incurred more launches. For this grid, 128 sites per batch used about half the memory of 256 with similar latency. Timings vary across runs. The two-process check used CPU Gloo. Multi-GPU NCCL remains unverified. See the [10,000-site measurements and multi-GPU plan](network-scaling.md).
+All serving indices matched, including uncovered cells. RSS, interference and SINR matched within `rtol=2e-5, atol=1e-14`. Smaller batches saved memory and incurred more launches. For this grid, 128 sites per batch used about half the memory of 256 with similar latency. Timings vary across runs. The two-process check used CPU Gloo. See [resident coverage](network-scaling.md#resident-coverage) for the separate moving-TX benchmark on one, two and four GPUs, including a four-rank NCCL run.
 
 ## Reproduce the checks
 

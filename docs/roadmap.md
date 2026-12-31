@@ -8,7 +8,8 @@ Focus on reproducible CPU and single-GPU installs, correct power and interferenc
 
 ## 0.3 · Multi-GPU simulation
 
-- Start with inference across transmitter shards on one host. Explicitly assign one GPU per process and check scene consistency before collective operations.
+- [Resident direct coverage](network-scaling.md#resident-coverage) supports single-process GPU sharding and one device per process in an existing group. Add cross-rank checks for scene and request consistency before collective operations.
+- Compare scheduling many independent requests with partitioning a single large map. Measure queueing delay, throughput and tail latency under mixed workloads.
 - Compare NCCL results against the full single-device reference on uneven shards, ties, uncovered cells and weak interference. Record latency and peak memory per device.
 - Use the [10,000-site single-GPU baseline](network-scaling.md) to validate multi-GPU coverage and measure scaling at fixed work.
 

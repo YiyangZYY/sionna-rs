@@ -320,7 +320,58 @@ The 128² reference uses a full map. At 512², pass `--reference-rows 32` to avo
 
 All seven configurations passed. At 512², 120,338 cells had coverage. All 262,144 serving rows matched exactly, including `-1` for uncovered cells. Maximum absolute differences were 0 W for best RSS, 1.86 × 10⁻⁹ W for interference and 5.96 × 10⁻⁸ for linear SINR. Each element passed `rtol=2e-5, atol=1e-14`. [CPU checks](../python/tests/rt/test_network_scale.py) exercise 10,000 co-located sites, a weak-interference sum in float64, ties, muting, BVH reuse and an allocation-size limit on a smaller grid.
 
-## Deferred multi-GPU validation
+## Resident coverage
+
+Build from this checkout for `rt.Engine`. Prepare the scene once and supply one row per transmitter in the original scene order. This inference path handles direct paths on a fixed planar grid. Use `RadioMapSolver` for reflected paths, per-TX layers or gradients.
+
+```python
+import torch
+import sionna_rs.rt as rt
+
+scene = rt.load_scene(rt.scenes.simple_street_canyon)
+scene.tx_array = rt.PlanarArray(1, 4)
+xyz = torch.tensor([[-8., 0., 6.], [8., 0., 6.]])
+scene.set_transmitters(xyz, powers_dbm=30.)
+frames = torch.stack([xyz, xyz + torch.tensor([1., 0., 0.])])
+powers = torch.tensor([[30., 30.], [28., -torch.inf]])
+
+with rt.Engine(scene, size=[64., 32.], center=[0., 0., 1.5], cell_size=[1., 1.],
+               devices="auto", gpu_memory_utilization=.85) as engine:
+    baseline = engine.solve()
+    for coverage in engine.simulate(frames, powers_dbm=powers):
+        print(coverage.tx_names, coverage.sinr.mean().item())
+```
+
+- Omit `devices` for the scene device. With a CUDA build, `"auto"` takes visible GPUs in order, up to the TX count. It falls back to CPU when CUDA is unavailable. On shared machines set `CUDA_VISIBLE_DEVICES` or select local indices explicitly, e.g. `devices=[1, 2]`. Auto selection does not check other users' workloads.
+- Each GPU holds the BVH, grid and TX state. It traces its own TX rows. In one process the first device gathers the per-cell winners, best powers and interference and returns a complete map. To reuse a torchrun process group, omit `devices`, bind the local GPU before creating the scene and pass `distributed=True`. All ranks must call the same operations in the same order with identical scenes and inputs. Each rank receives a complete map. The group remains caller-owned.
+- For a live feed, call `solve(positions, powers_dbm=...)` per frame. Positions are metres with shape `[TX, 3]`. Omitted fields revert to the prepared values. Powers may be scalar or `[TX]`, with `-torch.inf` for muted sites. `simulate` takes `[frames, TX, 3]` positions and also accepts `[frames, TX]` powers. The iterator stages the supplied input block on the primary device and yields independent results. Supply bounded blocks for long runs. Keep inputs unchanged during iteration.
+- A session freezes geometry, orientation, frequency, arrays and beams. Prepare another session to change them. Use a single caller and a consistent CUDA stream per device. Call `close()` or exit the context to release buffers. Returned maps remain valid.
+- CUDA Graph capture amortizes setup over repeated solves. Pass `cuda_graph=False` for eager execution. The CPU runs the same tiles eagerly. `engine.estimate` reports the tile plan. Choose `memory_budget="512MiB"` or use `gpu_memory_utilization` to take a fraction of the least free device memory at setup. This is a tile sizing estimate. Allow separate space for geometry, graph pools, input frames and retained results. The fraction has no effect on CPU.
+
+### Moving-TX benchmark
+
+[The benchmark](../bench/rt/engine.py) reuses the four-port street setup above at 128 × 128 cells and moves every transmitter 0.03125 m along x per frame. Each batch covers up to 128 sites and the entire grid. It retains all maps across graph replays and session shutdown, then compares them with independent calls to the ordinary single-device streaming solver using 4,096-cell tiles.
+
+```bash
+python bench/rt/engine.py --num-tx 8 --frames 3 --verify-all
+for cards in 1 1,2 0,1,2,3; do
+    CUDA_VISIBLE_DEVICES=$cards python bench/rt/engine.py --cuda --frames 64
+done
+CUDA_VISIBLE_DEVICES=0,1,2,3 python bench/rt/engine.py --cuda --frames 64 --verify-all
+CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc-per-node=4 bench/rt/engine.py --cuda --distributed --frames 256 --verify-all
+```
+
+On one host with four RTX 4090 D GPUs, driver 580.126.09 and PyTorch 2.15.0+cu132, the following single-process runs used 10,000 sites and 64 frames each. These are individual warm throughput runs. The timed section includes input validation, device copies, recomputation, merging and output retention. It excludes scene loading, staging frames on the primary GPU, engine setup, warm-up, reference checks and plotting.
+
+| GPUs | Setup with capture (s) | Maps/s | Speedup |
+| ---: | ---: | ---: | ---: |
+| 1 | 4.02 | 7.88 | 1.00× |
+| 2 | 4.90 | 15.68 | 1.99× |
+| 4 | 5.70 | 31.21 | 3.96× |
+
+The table runs checked the first, middle and last frames. A separate four-GPU run checked all 64 frames at 31.02 maps/s. Two runs with four processes and NCCL 2.30.7 checked all 256 frames at 31.07 and 30.87 maps/s, splitting the independent reference solves across ranks. All serving indices agreed exactly. RSS, interference and SINR passed `rtol=2e-5, atol=1e-14`. These runs use a fixed grid and preloaded inputs. Online scheduling and mixed propagation require separate measurements.
+
+## Multi-GPU validation protocol
 
 Use one process per GPU on one host. Bind the device by local rank before scene creation. Check that all ranks agree on ordered TX names, positions, powers, arrays, beams, geometry, grid and thermal noise. Each device must fit the replicated scene. Set a finite process-group timeout and retain the failing rank's logs if a collective stalls.
 
