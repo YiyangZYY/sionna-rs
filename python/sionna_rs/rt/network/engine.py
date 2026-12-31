@@ -2,6 +2,7 @@
 
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import nullcontext
 from numbers import Real
 
 import torch
@@ -16,6 +17,7 @@ from ..radio_map_solvers.transmitter_batches import transmitter_batches
 from ..scene import Scene
 from ..utils.misc import dbm_to_watt
 from .coverage_shard import CoverageShard
+from .rank_check import rank_check, scene_fields
 from .sampled_coverage import Propagation, trace_on_stream
 
 
@@ -81,6 +83,8 @@ class Engine:
     The default uses the scene device. Pass devices=[0, 1] or "auto" for
     single-process GPU sharding, or distributed=True on every rank of an
     existing process group. All ranks must supply the same scene and frames.
+    Distributed engines compare input digests at preparation and once per
+    solve or simulation block. Every rank must enter each call in order.
     Grids, beams, orientations and default TX state are frozen at preparation.
     gpu_memory_utilization sizes tiles from a fraction of the least free
     GPU memory at startup. This estimate excludes geometry, CUDA graph pools,
@@ -100,36 +104,42 @@ class Engine:
                  seed=42, _geometry_cache=None):
         if not isinstance(scene, Scene):
             raise TypeError("Expected a Scene")
-        if not isinstance(distributed, bool) or not isinstance(cuda_graph, bool):
-            raise TypeError("distributed and cuda_graph must be bools")
-        if not scene.transmitters:
-            raise ValueError("Scene must contain at least one transmitter")
-        propagation = Propagation(max_depth, samples_per_tx, los, specular_reflection,
-                                  transmission, diffuse_reflection, seed)
-        self.devices = _devices(scene, devices, distributed)
-        if max_depth and tx_batch_size is None:
-            tx_batch_size = 16
-        budget = _tile_budget(self.devices, memory_budget, gpu_memory_utilization)
-        plan = estimate_coverage(scene, size=size, cell_size=cell_size, memory_budget=budget,
-                                 tx_batch_size=tx_batch_size, cell_batch_size=cell_batch_size)
-        self.estimate = plan
-        self._distributed = distributed
-        grid = _measurement_grid(scene, None, center, orientation, size, cell_size)
-        self.tx_names = grid.tx_names
-        primary = self.devices[0]
-        self._positions = grid.tx_positions.to(primary)
-        self._powers = grid.tx_powers.to(primary)
-        self._centers = grid.cell_centers.to(primary)
-        self._vectors = (grid.to_world[:, :2].T * grid.cell_size[:, None]).to(primary)
-        self._noise = scene.thermal_noise_power
-        arrays = [tx.array if tx.array is not None else scene.tx_array for tx in scene.transmitters.values()]
-        self._shards = []
-        cache = {} if _geometry_cache is None else _geometry_cache
-        for rank, device in enumerate(self.devices):
-            batches = transmitter_batches(scene, arrays, precoding_vec, plan.tx_batch_size,
-                                           distributed, shard=(rank, len(self.devices)))
-            self._shards.append(CoverageShard(scene, grid, batches, device, plan.cell_batch_size,
-                                              cuda_graph, propagation, cache))
+        if not isinstance(distributed, bool):
+            raise TypeError("distributed must be a bool")
+        with rank_check(scene.device, "prepare") if distributed else nullcontext() as fields:
+            if not isinstance(cuda_graph, bool):
+                raise TypeError("cuda_graph must be a bool")
+            if not scene.transmitters:
+                raise ValueError("Scene must contain at least one transmitter")
+            propagation = Propagation(max_depth, samples_per_tx, los, specular_reflection,
+                                      transmission, diffuse_reflection, seed)
+            self.devices = _devices(scene, devices, distributed)
+            if max_depth and tx_batch_size is None:
+                tx_batch_size = 16
+            budget = _tile_budget(self.devices, memory_budget, gpu_memory_utilization)
+            plan = estimate_coverage(scene, size=size, cell_size=cell_size, memory_budget=budget,
+                                     tx_batch_size=tx_batch_size, cell_batch_size=cell_batch_size)
+            self.estimate = plan
+            self._distributed = distributed
+            grid = _measurement_grid(scene, None, center, orientation, size, cell_size)
+            self.tx_names = grid.tx_names
+            primary = self.devices[0]
+            self._positions = grid.tx_positions.to(primary)
+            self._powers = grid.tx_powers.to(primary)
+            self._centers = grid.cell_centers.to(primary)
+            self._vectors = (grid.to_world[:, :2].T * grid.cell_size[:, None]).to(primary)
+            self._noise = scene.thermal_noise_power
+            arrays = [tx.array if tx.array is not None else scene.tx_array for tx in scene.transmitters.values()]
+            self._shards = []
+            cache = {} if _geometry_cache is None else _geometry_cache
+            for rank, device in enumerate(self.devices):
+                batches = transmitter_batches(scene, arrays, precoding_vec, plan.tx_batch_size,
+                                               distributed, shard=(rank, len(self.devices)))
+                self._shards.append(CoverageShard(scene, grid, batches, device, plan.cell_batch_size,
+                                                  cuda_graph, propagation, cache))
+            if distributed:
+                fields.update(scene_fields(scene, grid, arrays, precoding_vec, propagation))
+        self._signature = fields["signature"] if distributed else None
         self._launchers = None
         if max_depth and len(self.devices) > 1:
             self._launchers = ThreadPoolExecutor(max_workers=len(self.devices), thread_name_prefix="rays")
@@ -177,8 +187,14 @@ class Engine:
 
     def _inputs(self, positions, powers_dbm, *, sequence):
         self._check_open()
-        return _frame_inputs(self._shards[0].scene, self._positions, self._powers,
-                             positions, powers_dbm, sequence=sequence)
+        scene = self._shards[0].scene
+        operation = "simulate" if sequence else "solve"
+        with rank_check(scene.device, operation) if self._distributed else nullcontext() as fields:
+            pos, powers = _frame_inputs(scene, self._positions, self._powers, positions, powers_dbm,
+                                        sequence=sequence)
+            if self._distributed:
+                fields.update(engine=self._signature, positions=pos, powers=powers)
+        return pos, powers
 
     def solve(self, positions=None, *, powers_dbm=None) -> CoverageMap:
         """Solve one frame in scene order. Omitted values use the initial snapshot."""

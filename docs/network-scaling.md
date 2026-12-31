@@ -348,6 +348,39 @@ with rt.Engine(scene, size=[64., 32.], center=[0., 0., 1.5], cell_size=[1., 1.],
 - A session freezes geometry, orientation, frequency, arrays and beams. Prepare another session to change them. Use a single caller and a consistent CUDA stream per device. Call `close()` or exit the context to release buffers. Returned maps remain valid.
 - Direct coverage uses CUDA Graph capture to amortize setup over repeated solves. Pass `cuda_graph=False` for eager execution. The CPU runs the same tiles eagerly. `engine.estimate` reports the tile plan. Choose `memory_budget="512MiB"` or use `gpu_memory_utilization` to take a fraction of the least free device memory at setup. This is a tile sizing estimate. Allow separate space for geometry, graph pools, input frames and retained results. The fraction has no effect on CPU.
 
+### Distributed input checks
+
+With `distributed=True`, `rt.Engine` checks that the ranks prepared the same
+grid, BVH, ordered TX state, arrays, beam inputs and propagation settings.
+Sampled maps include material parameters. Each `solve` or `simulate` call
+also checks the prepared configuration, operation, positions and powers. A simulation checks the whole input block once, including its length.
+Keep it unchanged and consume the iterator in lockstep on every rank.
+
+Each rank computes local digests on the CPU and exchanges one fixed-size
+146-byte record per check. This requires a device-to-host read for CUDA inputs.
+Use bounded simulation blocks for repeated frames. The check compares exact
+representations, including beam formats and tensor dtypes. Use identical
+inputs and custom pattern implementations on all ranks. It cannot verify
+arbitrary Python callbacks or recover an absent rank. Every rank must enter
+the operation with a valid scene and initialized process group on the correct
+device. Mismatched inputs raise `ValueError` on every participating rank before
+the coverage reductions. Correct the inputs and retry together.
+
+The two-process Gloo test runs in the ordinary CPU suite. To exercise the
+NCCL test explicitly on a CUDA build, run
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc-per-node=4 -m pytest -q python/tests/rt/test_coverage.py -k nccl_engine
+```
+
+The test deliberately changes geometry, materials, grid, beams, TX state,
+frame count and call order on different ranks. It then compares a mixed
+three-TX map with the ordinary single-device solver. Four ranks give one
+empty shard. On a shared host with four RTX 4090 D GPUs, the moving-TX
+benchmark below verified all 32 frames at 10,000 sites with input checks
+enabled. With `--distributed --frames 32 --verify-all`, the benchmark
+measured 31.33 maps/s over 1.02 s after warm-up on PyTorch 2.15.0+cu132.
+
 ### Moving-TX benchmark
 
 [The benchmark](../bench/rt/engine.py) reuses the four-port street setup above at 128 × 128 cells and moves every transmitter 0.03125 m along x per frame. Each batch covers up to 128 sites and the entire grid. It retains all maps across graph replays and session shutdown, then compares them with independent calls to the ordinary single-device streaming solver using 4,096-cell tiles.
@@ -369,7 +402,7 @@ On one host with four RTX 4090 D GPUs, driver 580.126.09 and PyTorch 2.15.0+cu13
 | 2 | 4.90 | 15.68 | 1.99× |
 | 4 | 5.70 | 31.21 | 3.96× |
 
-The table runs checked the first, middle and last frames. A separate four-GPU run checked all 64 frames at 31.02 maps/s. Two runs with four processes and NCCL 2.30.7 checked all 256 frames at 31.07 and 30.87 maps/s, splitting the independent reference solves across ranks. All serving indices agreed exactly. RSS, interference and SINR passed `rtol=2e-5, atol=1e-14`. These runs use a fixed grid and preloaded inputs. See the separate [independent request measurements](#independent-coverage-requests) for queueing and dispatch.
+The table runs checked the first, middle and last frames. A separate four-GPU run checked all 64 frames at 31.02 maps/s. Before distributed input checks were added, two runs with four processes and NCCL 2.30.7 checked all 256 frames at 31.07 and 30.87 maps/s, splitting the independent reference solves across ranks. All serving indices agreed exactly. RSS, interference and SINR passed `rtol=2e-5, atol=1e-14`. These runs use a fixed grid and preloaded inputs. See the separate [independent request measurements](#independent-coverage-requests) for queueing and dispatch.
 
 ## Independent coverage requests
 
@@ -432,12 +465,14 @@ with 256 rays per TX. Each run used 32 moving four-port TXs, one worker per
 RTX 4090 D, PyTorch 2.15.0+cu132 and 16 outstanding requests on a shared host.
 
 ```bash
-for frames in 64 512; do
+run_profile_benchmark() {
     CUDA_VISIBLE_DEVICES=0,1,2,3 python bench/rt/engine_pool.py --profiles --cuda --shared \
-        --num-tx 32 --frames "$frames" --concurrency 16 --batch-size 4 --verify-all --output "fixed-$frames.json"
-    CUDA_VISIBLE_DEVICES=0,1,2,3 python bench/rt/engine_pool.py --profiles --cuda --shared --adaptive \
-        --num-tx 32 --frames "$frames" --concurrency 16 --batch-size 4 --verify-all --output "adaptive-$frames.json"
-done
+        --num-tx 32 --frames "$1" --concurrency 16 --batch-size 4 --verify-all --output "$2-$1.json" ${3:+"$3"}
+}
+run_profile_benchmark 64 fixed
+run_profile_benchmark 64 adaptive --adaptive
+run_profile_benchmark 512 adaptive --adaptive
+run_profile_benchmark 512 fixed
 ```
 
 | Frames | Dispatch | Maps/s | P50 (ms) | P95 (ms) |
