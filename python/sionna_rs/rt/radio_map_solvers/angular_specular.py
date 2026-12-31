@@ -169,28 +169,47 @@ def _trace(scene, rmap, layers, positions, rotations, array, weights, rays, max_
                 pending.append(_Hit(hit.sites[rows], *surface, field[rows], beam, angle, hit.depth + 1))
 
 
+class AngularLaunch:
+    """Fibonacci rays and per-material coefficients for one fixed planar map."""
+
+    def __init__(self, scene, rmap, samples_per_tx, max_depth, *, polarized, reflection,
+                 transmission, diffuse, seed):
+        self.dirs = fibonacci_lattice(samples_per_tx, dtype=scene.dtype, device=scene.device)
+        area = float(rmap.cell_size.detach().prod())
+        self.scale = (scene.wavelength / (4. * PI)) ** 2 / area
+        self.solid_angle = 4. * PI / samples_per_tx
+        self.events = [name for name, enabled in (("reflection", reflection), ("transmission", transmission),
+                                                  ("diffuse", diffuse)) if enabled]
+        self.slabs = slab_table(scene) if transmission and len(self.events) > 1 else None
+        self.max_depth = max_depth
+        self.polarized = polarized
+        self.seed = seed
+
+    def add(self, scene, rmap, layers, tx_array, weights, *, tx_list=None, positions=None, rotations=None):
+        # Keep the original per-TX chunk boundaries for diffuse RNG replay.
+        budget = min(65536, max(1, (1 << 20) // tx_array.array_size)) if weights is not None else 65536
+        batch = max(1, budget // len(self.dirs))
+        for start in range(0, len(layers), batch):
+            rows = slice(start, start + batch)
+            if tx_list is None:
+                xyz, rot = positions[rows], rotations[rows]
+            else:
+                xyz = torch.stack([tx.position.detach().to(self.dirs) for tx in tx_list[rows]])
+                rot = tx_rotations(tx_list[rows], self.dirs)
+            generators = None
+            if "diffuse" in self.events:
+                generators = [torch.Generator(device=scene.device).manual_seed(self.seed) for _ in range(len(xyz))]
+            beams = weights[rows] if weights is not None else None
+            for rays in self.dirs.split(budget):
+                _trace(scene, rmap, layers[rows], xyz, rot, tx_array, beams, rays, self.max_depth, self.scale,
+                       self.solid_angle, self.polarized, self.events, generators, self.slabs)
+
+
 def accumulate_angular_specular(
     scene, rmap, layers, tx_list, tx_array, weights, samples_per_tx, max_depth, *, polarized,
     reflection=True, transmission=False, diffuse=False, seed=42,
 ):
     """Trace a Fibonacci launch lattice, splitting rays at each enabled event."""
-    dirs = fibonacci_lattice(samples_per_tx, dtype=scene.dtype, device=scene.device)
-    area = float(rmap.cell_size.detach().prod())
-    scale = (scene.wavelength / (4. * PI)) ** 2 / area
-    solid_angle = 4. * PI / samples_per_tx
-    events = [name for name, enabled in (("reflection", reflection), ("transmission", transmission),
-                                         ("diffuse", diffuse)) if enabled]
-    # Keep the original per-TX chunk boundaries for diffuse RNG replay. Limit
-    # both the launch lattice and the temporary steering matrix for wide arrays.
-    budget = min(65536, max(1, (1 << 20) // tx_array.array_size)) if weights is not None else 65536
-    batch = max(1, budget // samples_per_tx)
-    slabs = slab_table(scene) if transmission and len(events) > 1 else None
-    for start in range(0, len(tx_list), batch):
-        txs = tx_list[start:start + batch]
-        positions = torch.stack([tx.position.detach().to(dirs) for tx in txs])
-        rotations = tx_rotations(txs, dirs)
-        generators = [torch.Generator(device=scene.device).manual_seed(seed) for _ in txs] if diffuse else None
-        beams = weights[start:start + batch] if weights is not None else None
-        for rays in dirs.split(budget):
-            _trace(scene, rmap, layers[start:start + batch], positions, rotations, tx_array,
-                   beams, rays, max_depth, scale, solid_angle, polarized, events, generators, slabs)
+    launch = AngularLaunch(scene, rmap, samples_per_tx, max_depth, polarized=polarized, reflection=reflection,
+                           transmission=transmission, diffuse=diffuse, seed=seed)
+    launch.add(scene, rmap, layers, tx_array, weights, tx_list=tx_list)

@@ -17,6 +17,8 @@ class CoverageWorker:
     @torch.no_grad()
     def __init__(self, scene, devices, batch_size, *, memory_budget=None, gpu_memory_utilization=None,
                  **options):
+        if options.get("max_depth", 0):
+            batch_size = 1  # Surviving rays vary by frame and cannot replay a fixed batch.
         budget = _tile_budget(devices, memory_budget, gpu_memory_utilization)
         if budget is not None and batch_size > 1:
             # Both replay buffers live for the session. Conservatively budget

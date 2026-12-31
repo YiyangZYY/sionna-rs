@@ -1,6 +1,6 @@
-"""Resident LoS tiles using Sionna RT 2.2.1 radio_map_solver.py conventions.
+"""Resident direct and sampled tiles using Sionna RT 2.2.1 radio_map_solver.py conventions.
 
-Only the device-local trace is captured. Positions and power are copied into
+Only the direct device-local trace is captured. Positions and power are copied into
 stable buffers before replay and cross-device reductions follow it.
 """
 
@@ -38,12 +38,19 @@ def _geometry(source, device):
 class CoverageShard:
     """One disjoint set of global transmitter rows on a fixed planar grid."""
 
-    def __init__(self, scene, grid, batches, device, tile, capture):
+    def __init__(self, scene, grid, batches, device, tile, capture, propagation, cache):
         self.device = device
         self.tile = tile
         self.frames = 1
         self.graph = None
-        self.scene = _geometry(scene, device)
+        key = (id(scene), device)
+        if key not in cache:
+            cache[key] = _geometry(scene, device)
+        self.scene = cache[key]
+        self.los = propagation.los
+        self.sampled = None
+        if propagation.max_depth and self.scene._num_bvh_faces:
+            self.sampled = propagation.prepare(scene, self.scene, grid)
         self.centers = grid.cell_centers.reshape(-1, 3).to(device)
         self.positions = grid.tx_positions.to(device, copy=True)
         self.powers = grid.tx_powers.to(device, copy=True)
@@ -56,7 +63,7 @@ class CoverageShard:
             if weights is not None:
                 weights = weights.detach().to(device, copy=True)
             self.batches.append((arrays[array], indices.to(device), rotations, weights))
-        if capture and device.type == "cuda" and self.batches:
+        if capture and not propagation.max_depth and device.type == "cuda" and self.batches:
             with torch.cuda.device(device):
                 self._capture()
 
@@ -81,6 +88,19 @@ class CoverageShard:
         for array, indices, rotations, weights in self.batches:
             positions = self.positions.index_select(-2, indices).reshape(-1, 3)
             powers = self.powers.index_select(-1, indices).reshape(-1, 1)
+            if self.sampled is not None or not self.los:
+                # Hit cells are data-dependent. Keep one TX batch of gains until
+                # all branches have contributed, then reduce the powers once.
+                gain = self.centers.new_zeros((len(indices), len(self.centers)))
+                if self.los:
+                    for start in range(0, len(self.centers), self.tile):
+                        tile = slice(start, start + self.tile)
+                        gain[:, tile] = _los_gain(self.scene, array, rotations, positions, self.centers[tile], weights)
+                if self.sampled is not None:
+                    plane, launch = self.sampled
+                    launch.add(self.scene, plane, gain, array, weights, positions=positions, rotations=rotations)
+                acc.add_ordered_tile(gain * powers, indices, slice(None))
+                continue
             for start in range(0, len(self.centers), self.tile):
                 cells = self.centers[start:start + self.tile]
                 rss = _los_gain(self.scene, array, rotations, positions, cells, weights) * powers

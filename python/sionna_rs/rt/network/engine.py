@@ -1,6 +1,7 @@
-"""Repeated planar LoS coverage following Sionna RT 2.2.1 radio_map_solver.py."""
+"""Repeated planar coverage following Sionna RT 2.2.1 radio_map_solver.py."""
 
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor, wait
 from numbers import Real
 
 import torch
@@ -15,6 +16,7 @@ from ..radio_map_solvers.transmitter_batches import transmitter_batches
 from ..scene import Scene
 from ..utils.misc import dbm_to_watt
 from .coverage_shard import CoverageShard
+from .sampled_coverage import Propagation, trace_on_stream
 
 
 def _devices(scene, devices, distributed, *, limit_by_tx=True):
@@ -74,7 +76,7 @@ def _frame_inputs(scene, default_pos, default_power, positions, powers_dbm, *, s
 
 
 class Engine:
-    """Prepare a fixed scene for repeated direct coverage with moving transmitters.
+    """Prepare a fixed scene for repeated coverage with moving transmitters.
 
     The default uses the scene device. Pass devices=[0, 1] or "auto" for
     single-process GPU sharding, or distributed=True on every rank of an
@@ -83,6 +85,9 @@ class Engine:
     gpu_memory_utilization sizes tiles from a fraction of the least free
     GPU memory at startup. This estimate excludes geometry, CUDA graph pools,
     inputs and retained outputs. It has no effect on CPU.
+    A positive max_depth enables eager Jones tracing with optional slab
+    transmission and diffuse reflection. Budget estimates cover direct
+    tiles only. Sampled rays require additional memory.
     Use one caller and one stream per device. Close after the last frame.
     """
 
@@ -90,14 +95,20 @@ class Engine:
     def __init__(self, scene: Scene, *, size, center=None, orientation=None, cell_size=(10., 10.),
                  devices=None, distributed=False, cuda_graph=True, precoding_vec=None,
                  tx_batch_size=None, cell_batch_size=None, memory_budget=None,
-                 gpu_memory_utilization=None):
+                 gpu_memory_utilization=None, max_depth=0, samples_per_tx=1024, los=True,
+                 specular_reflection=True, transmission=False, diffuse_reflection=False,
+                 seed=42, _geometry_cache=None):
         if not isinstance(scene, Scene):
             raise TypeError("Expected a Scene")
         if not isinstance(distributed, bool) or not isinstance(cuda_graph, bool):
             raise TypeError("distributed and cuda_graph must be bools")
         if not scene.transmitters:
             raise ValueError("Scene must contain at least one transmitter")
+        propagation = Propagation(max_depth, samples_per_tx, los, specular_reflection,
+                                  transmission, diffuse_reflection, seed)
         self.devices = _devices(scene, devices, distributed)
+        if max_depth and tx_batch_size is None:
+            tx_batch_size = 16
         budget = _tile_budget(self.devices, memory_budget, gpu_memory_utilization)
         plan = estimate_coverage(scene, size=size, cell_size=cell_size, memory_budget=budget,
                                  tx_batch_size=tx_batch_size, cell_batch_size=cell_batch_size)
@@ -113,10 +124,15 @@ class Engine:
         self._noise = scene.thermal_noise_power
         arrays = [tx.array if tx.array is not None else scene.tx_array for tx in scene.transmitters.values()]
         self._shards = []
+        cache = {} if _geometry_cache is None else _geometry_cache
         for rank, device in enumerate(self.devices):
             batches = transmitter_batches(scene, arrays, precoding_vec, plan.tx_batch_size,
                                            distributed, shard=(rank, len(self.devices)))
-            self._shards.append(CoverageShard(scene, grid, batches, device, plan.cell_batch_size, cuda_graph))
+            self._shards.append(CoverageShard(scene, grid, batches, device, plan.cell_batch_size,
+                                              cuda_graph, propagation, cache))
+        self._launchers = None
+        if max_depth and len(self.devices) > 1:
+            self._launchers = ThreadPoolExecutor(max_workers=len(self.devices), thread_name_prefix="rays")
 
     def _check_open(self):
         if not self._shards:
@@ -128,7 +144,14 @@ class Engine:
         # Stage all peer copies before queueing work on the primary GPU.
         for shard in shards:
             shard.stage(positions, powers)
-        partial = [shard.trace() for shard in shards]
+        if self._launchers is None:
+            partial = [shard.trace() for shard in shards]
+        else:
+            # Host-side hit compaction on one device must not stall the others.
+            jobs = [self._launchers.submit(trace_on_stream, shard, torch.cuda.current_stream(shard.device))
+                    for shard in shards]
+            wait(jobs)
+            partial = [job.result() for job in jobs]
         cells = self._centers.shape[:-1].numel() * shards[0].frames
         if len(partial) == 1:
             acc = partial[0]
@@ -173,6 +196,8 @@ class Engine:
 
     def close(self):
         """Release the snapshot and graph buffers. Caller-owned process groups stay alive."""
+        if self._launchers is not None:
+            self._launchers.shutdown()
         self._shards.clear()
         self._positions = self._powers = self._centers = self._vectors = None
 

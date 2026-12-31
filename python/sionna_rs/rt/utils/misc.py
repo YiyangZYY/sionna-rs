@@ -33,6 +33,10 @@ def _as_float_tensor(
             return x
         return x.to(dtype=target_dtype, device=target_device)
     target_dtype = dtype if dtype is not None else torch.float32
+    # Build scalar constants (e.g. polarization angles) on the device.
+    # A copy from pageable host memory is illegal during CUDA Graph capture.
+    if isinstance(x, (int, float)) and device is not None and torch.device(device).type == "cuda":
+        return torch.full((), x, dtype=target_dtype, device=device)
     return torch.as_tensor(x, dtype=target_dtype, device=device)
 
 
@@ -66,9 +70,9 @@ def isclose(
 ) -> torch.Tensor:
     r"""Element-wise closeness test matching Sionna RT's ``isclose``."""
     if isinstance(a, torch.Tensor) and not isinstance(b, torch.Tensor):
-        b = torch.as_tensor(b, dtype=a.dtype, device=a.device)
+        b = _as_float_tensor(b, dtype=a.dtype, device=a.device)
     elif isinstance(b, torch.Tensor) and not isinstance(a, torch.Tensor):
-        a = torch.as_tensor(a, dtype=b.dtype, device=b.device)
+        a = _as_float_tensor(a, dtype=b.dtype, device=b.device)
     else:
         a = _as_float_tensor(a)
         b = _as_float_tensor(b, dtype=a.dtype, device=a.device)
