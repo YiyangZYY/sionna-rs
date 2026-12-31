@@ -7,6 +7,10 @@ import re
 import torch
 
 
+class CoverageBudgetError(ValueError):
+    """The requested coverage tile cannot fit the working-set estimate."""
+
+
 @dataclass(frozen=True)
 class CoverageEstimate:
     num_cells: int
@@ -60,12 +64,12 @@ def estimate_coverage(scene, *, size, cell_size=(10., 10.), memory_budget=None,
     if memory_budget is not None:
         pairs = (_bytes(memory_budget) - fixed) // pair_bytes
         if pairs < 1:
-            raise ValueError("memory_budget cannot cover the grid and site state. Reduce the grid or cache.")
+            raise CoverageBudgetError("memory_budget cannot cover the grid and site state. Reduce the grid or cache.")
         if cell_batch_size is None:
             tile = min(tile, max(1, pairs // sites))
         if tx_batch_size is None:
             sites = min(sites, max(1, pairs // tile))
         if sites * tile > pairs:
-            raise ValueError("Explicit batch sizes exceed memory_budget")
+            raise CoverageBudgetError("Explicit batch sizes exceed memory_budget")
     return CoverageEstimate(cells, count, width * count * cells, fixed + sites * tile * pair_bytes,
                             sites, tile)

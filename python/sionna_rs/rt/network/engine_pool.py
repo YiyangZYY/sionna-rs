@@ -37,6 +37,9 @@ class EnginePool:
             raise ValueError("devices_per_worker must divide the number of devices")
         self.groups = tuple(selected[i:i + devices_per_worker]
                             for i in range(0, len(selected), devices_per_worker))
+        self.max_batch_size = max_batch_size
+        self.tuning = ()
+        self._full_batches_only = False
         # CUDA capture must finish before any worker starts launching kernels.
         self._workers = [CoverageWorker(scene, group, max_batch_size, **options) for group in self.groups]
         engine = self._workers[0].engine
@@ -52,6 +55,19 @@ class EnginePool:
         self._counts = [0] * len(self.groups)
         self._batches = [0] * len(self.groups)
         self._executor = ThreadPoolExecutor(max_workers=len(self.groups), thread_name_prefix="coverage")
+
+    @classmethod
+    def tune(cls, scene: Scene, *, concurrency, devices="auto", max_batch_size=4,
+             max_pending=32, repeats=3, **options):
+        """Time feasible group and batch sizes, then open a fresh pool for the fastest.
+
+        Set concurrency to the expected number of outstanding requests.
+        Inspect tuning for per-candidate measurements and skipped budgets.
+        Tuned pools dispatch single frames immediately below the chosen batch size.
+        """
+        from .coverage_tuning import tune_pool
+
+        return tune_pool(cls, scene, concurrency, devices, max_batch_size, max_pending, repeats, **options)
 
     def _check_open(self):
         if self._closed:
@@ -109,25 +125,36 @@ class EnginePool:
         while True:
             jobs = []
             with self._lock:
-                while self._queue and len(jobs) < worker.batch_size:
+                capacity = worker.batch_size
+                if self._full_batches_only and len(self._queue) < capacity:
+                    capacity = 1
+                while self._queue and len(jobs) < capacity:
                     future, frame = self._queue.popleft()
                     if future.set_running_or_notify_cancel():
                         jobs.append((future, frame))
                 if not jobs:
                     self._idle.append(index)
                     return
-            try:
-                results = worker.solve([frame for _, frame in jobs])
-            except Exception as error:
-                for future, _ in jobs:
-                    future.set_exception(error)
+            if self._full_batches_only and 1 < len(jobs) < worker.batch_size:
+                # Cancellation may leave a partial batch after the length check.
+                for job in jobs:
+                    self._dispatch(index, [job])
             else:
-                with self._lock:
-                    self._counts[index] += len(jobs)
-                    self._batches[index] += 1
-                for (future, _), result in zip(jobs, results, strict=True):
-                    future.set_result(result)
-                del results
+                self._dispatch(index, jobs)
+
+    def _dispatch(self, index, jobs):
+        worker = self._workers[index]
+        try:
+            results = worker.solve([frame for _, frame in jobs])
+        except Exception as error:
+            for future, _ in jobs:
+                future.set_exception(error)
+        else:
+            with self._lock:
+                self._counts[index] += len(jobs)
+                self._batches[index] += 1
+            for (future, _), result in zip(jobs, results, strict=True):
+                future.set_result(result)
 
     @property
     def completed(self) -> tuple[int, ...]:
