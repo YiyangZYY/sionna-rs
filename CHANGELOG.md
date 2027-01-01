@@ -1,11 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 · Multi-transmitter networks
+
+Version 0.2.0 brings the multi-TX workflow into the stable release. Reuse a
+scene, change individual sectors, evaluate planar power and interference,
+and follow moving receivers. See the [network guide](docs/network-api.md)
+and [multi-TX examples](docs/multi-tx.md).
+
+### Changes since the release candidate
+
+- Stabilize SYS EESM at high linear SINR. Both inference and gradient paths shift active inputs before evaluating the exponential mean. This follows the analytic result where float32 Sionna 2.2.1 can underflow.
+- Include a preview of [resident coverage](docs/network-scaling.md#resident-coverage) and [continuous batching](docs/network-scaling.md#continuous-sampled-coverage) in `rt.Engine` and `rt.EnginePool`. Multi-GPU and distributed execution remain experimental ahead of 0.3.
+- Bundle CUDA kernels for both `sm_86` and `sm_89` in the experimental Linux GPU wheel. Both wheels require Python 3.12+ and `torch==2.15.0`. See the [installation steps](README.md#install-020).
 
 - Reuse [repeated position, orientation and beam edits](docs/network-api.md#repeat-a-deployment-with-different-powers) in prepared sweeps. Use `edit_cache_bytes=0` to disable the additional gain storage.
 - [Index finite edges](docs/diffraction.md#search-a-city-mesh) for large reflected diffraction searches and stream groups of accepted paths into planar maps.
 - Fuse Lambertian polarization transfer in float32 CUDA inference for mixed transmission and diffuse scattering.
-
 - Fuse plane crossings, cell indices and power weighting for float32 CUDA inference. Retain the PyTorch implementation for gradients.
 - Cull finite mirror candidates before diffraction visibility queries.
 - Batch same-array transmitters for [mixed planar propagation](docs/network-scaling.md#mixed-propagation-on-a-city-mesh). Share the Fresnel calculation across reflection, transmission and Lambertian scattering during inference.
@@ -17,6 +27,10 @@
 - Add [Network](docs/network-api.md) for site and sector configuration, CSV import, coverage memory estimates, selective power sweeps and tiled handover simulation. Check configuration with `scene.validate()`.
 - Add [sparse path queries](docs/sparse-paths.md) with per-transmitter arrays and [map comparisons](docs/visualization.md) on Matplotlib axes.
 - **Numerical change** · Radio maps and direct trajectories now use normalized equal in-phase weights by default, following Sionna RT 2.2.1. To reproduce the previous multi-port element pattern, pass `precoding_vec="element"`. For multi-port specular maps without transmission use `refraction=False` and select `reflection_model="jones"` for dual polarization.
+
+### Known limitations
+
+The optional `PathSolver(diffuse_reflection=True)` path search truncates diffuse candidates. Increasing the ray count can reduce the estimated power. Do not use that branch for absolute power or convergence studies. The planar `RadioMapSolver` uses a separate algorithm. See [validation and limitations](docs/validation.md#ray-tracing).
 
 ## 0.2.0-rc.1 · Multi-transmitter and dynamic wireless networks
 

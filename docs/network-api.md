@@ -1,6 +1,6 @@
 # Change a deployment without rebuilding the scene
 
-Build from this checkout for `Network`. The 0.2.0rc1 wheels predate this API.
+Install version 0.2.0 or later to use `Network`.
 The examples run on CPU. Use `device="cuda"` with a CUDA build to use one GPU.
 
 See [power changes and mobility](network-scaling.md#power-changes-and-mobility) for measurements with 10,000 transmitters and 100,000 users.

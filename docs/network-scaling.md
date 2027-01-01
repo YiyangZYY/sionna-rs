@@ -6,7 +6,7 @@ These are synthetic line-of-sight (LoS) inference measurements. All sites transm
 
 ## Run a large coverage map
 
-Build from this checkout in a fresh environment. The published 0.2.0rc1 wheels predate the cell-wise reduction. Start with 128 sites per batch and 4,096 cells per tile on a 10 GiB GPU. For example, with four ports per site and one shared beam, run
+Install version 0.2.0 or later for cell-wise reduction. Start with 128 sites per batch and 4,096 cells per tile on a 10 GiB GPU. For example, with four ports per site and one shared beam, run
 
 ```python
 import torch
@@ -322,7 +322,7 @@ All seven configurations passed. At 512², 120,338 cells had coverage. All 262,1
 
 ## Resident coverage
 
-Build from this checkout for `rt.Engine`. Prepare the scene once and supply one row per transmitter in the original scene order. The default computes direct coverage on a fixed planar grid. Enable [sampled Jones paths](#mixed-coverage-profiles) with a positive `max_depth`. Use `RadioMapSolver` for diffraction, per-TX layers or gradients.
+Version 0.2.0 includes `rt.Engine` as a preview. Prepare the scene once and supply one row per transmitter in the original scene order. The default computes direct coverage on a fixed planar grid. Enable [sampled Jones paths](#mixed-coverage-profiles) with a positive `max_depth`. Use `RadioMapSolver` for diffraction, per-TX layers or gradients.
 
 ```python
 import torch

@@ -56,6 +56,15 @@ The first save precedes the first batch. A save occurs every `every` batches wit
 
 ## Ray tracing
 
+**Diffuse path power is experimental.** In `PathSolver`, the optional
+`diffuse_reflection=True` search keeps a limited set of first-hit candidates
+while scaling contributions by the total ray count. For a single reflector
+with diffuse scattering, the sum of individual path powers decreased as the
+launch count grew from 4,096 to 65,536. The discrepancy from Sionna RT 2.2.1
+appeared even below the public path cap. Avoid this branch for absolute
+power, calibrated channels or convergence studies. The default disables
+diffuse paths. Planar `RadioMapSolver` uses separate diffuse transport.
+
 | Operation | Validated behavior and limits |
 |---|---|
 | PathSolver and RCSSolver | Synthetic arrays only. Antennas are ordered by polarization then physical element. Per-element tracing raises `NotImplementedError`. |
@@ -80,7 +89,7 @@ For CPU follow the [build instructions](../README.md). For CUDA use a Linux envi
 python tools/build_wheel.py --cuda --arch sm_86
 ```
 
-Omit `--arch sm_86` to target every architecture listed in `tools/kernel_cache.py` and write to `dist/cuda`. A single-architecture wheel is for local use on matching hardware. In a fresh test environment with PyTorch installed, run
+Use `--arch sm_86 --arch sm_89` to reproduce the 0.2.0 GPU targets. Omit all `--arch` arguments to target every architecture listed in `tools/kernel_cache.py` and write to `dist/cuda`. A single-architecture wheel is for local use on matching hardware. In a fresh test environment with PyTorch installed, run
 
 ```bash
 python -m pip install dist/sm_86/*.whl
@@ -109,6 +118,26 @@ streaming side. The [mirror search benchmark](diffraction.md#search-a-city-mesh)
 checks each visible path in order. The [edit cache tests](../python/tests/rt/test_edit_cache.py)
 check both results and tracing work after repeated or partial edits,
 in-place input changes, eviction and interrupted solves.
+
+### 0.2.0 installed-wheel checks
+
+The Linux CUDA wheel includes 131 precompiled kernels per architecture,
+built with CUDA 13.3. Both GPU checks used PyTorch 2.15.0+cu132 and the
+bundled compiler stand-in. The targeted suites cover EESM stability, RT
+native operations, resident coverage, mixed maps and continuous batching.
+The RTX 3080 run also included the coverage accumulator tests. Multi-device
+cases skip when only one GPU is visible.
+
+| Environment | Passed | Skipped | Failed |
+|---|---:|---:|---:|
+| CPU, PyTorch 2.15.0+cpu, full suite with reference libraries | 1,266 | 399 | 0 |
+| RTX 3080, sm_86, targeted | 118 | 7 | 0 |
+| RTX 4090 D, sm_89, shared host, targeted | 108 | 6 | 0 |
+
+The public EESM API now stabilizes the exponential mean before applying
+the configured clamp. At a constant linear SINR of 200 with MCS 0, the
+result remains 200 with finite gradients. Sionna 2.2.1 in float32 can
+underflow in this case. See the [analytic regression tests](../python/tests/sys/test_eesm_stability.py).
 
 ### 0.2.0rc1 installed-wheel results
 

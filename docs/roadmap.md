@@ -2,9 +2,9 @@
 
 These are planned milestones. The [validation notes](validation.md) describe current support.
 
-## 0.2 · Multi-transmitter simulation
+## 0.2 · Multi-transmitter simulation (released)
 
-Focus on reproducible CPU and single-GPU installs, correct power and interference across TX batches, per-site arrays, polarized reflections and [moving users](mobile-network.md). Keep existing CPU process-group checks for distributed coverage.
+The [0.2.0 release](../CHANGELOG.md) includes CPU and experimental CUDA wheels, streaming coverage across TX batches, per-site arrays, polarized reflections and [moving users](mobile-network.md). Multi-GPU APIs are available for evaluation.
 
 ## 0.3 · Multi-GPU simulation
 
