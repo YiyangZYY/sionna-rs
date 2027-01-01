@@ -50,7 +50,7 @@ def check_wheel(path: Path, cuda: bool) -> None:
                 raise ValueError("the bundled tileiras must be executable")
 
 
-def build(cuda: bool, out: Path, arch: str | None) -> None:
+def build(cuda: bool, out: Path, arch: list[str] | None) -> None:
     # Keep ../Cargo.toml and the Rust source paths stable for cutile cache keys.
     # Only stage the Python sources, so a local CUDA cache never enters a CPU wheel.
     with tempfile.TemporaryDirectory(dir=ROOT, prefix=".wheel-stage-") as temp:
@@ -72,8 +72,8 @@ def build(cuda: bool, out: Path, arch: str | None) -> None:
                 native, = (n for n in archive.namelist() if n.startswith("sionna_rs/_native."))
                 extension = Path(archive.extract(native, stage))
             generate = [sys.executable, str(ROOT / "tools/kernel_cache.py"), "--stage", str(stage)]
-            if arch:
-                generate.extend(["--arch", arch])
+            for target in arch or []:
+                generate.extend(["--arch", target])
             subprocess.run(generate, cwd=stage, check=True, env=dict(os.environ, PYTHONPATH=str(stage)))
             _package(command, stage)
             with ZipFile(wheel) as archive:
@@ -90,9 +90,10 @@ def build(cuda: bool, out: Path, arch: str | None) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cuda", action="store_true", help="compile and bundle CUDA kernels")
-    parser.add_argument("--arch", help="limit the CUDA wheel to one architecture, e.g. sm_86")
+    parser.add_argument("--arch", action="append", help="CUDA architecture, e.g. sm_86. Repeat for several.")
     parser.add_argument("--out", type=Path, help="default dist/cpu, dist/cuda or dist/<arch>")
     args = parser.parse_args()
     if args.arch and not args.cuda:
         parser.error("--arch requires --cuda")
-    build(args.cuda, args.out or ROOT / "dist" / (args.arch or ("cuda" if args.cuda else "cpu")), args.arch)
+    folder = args.arch[0] if args.arch and len(args.arch) == 1 else ("cuda" if args.cuda else "cpu")
+    build(args.cuda, args.out or ROOT / "dist" / folder, args.arch)

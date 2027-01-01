@@ -32,9 +32,9 @@ TARGETS = ["sm_80", "sm_86", "sm_87", "sm_88", "sm_89", "sm_90",
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--stage", type=Path, help="require a fresh wheel staging directory")
-parser.add_argument("--arch", choices=TARGETS, help="compile only for this architecture")
+parser.add_argument("--arch", choices=TARGETS, action="append", help="repeat to select several targets")
 args = parser.parse_args()
-targets = [args.arch] if args.arch else TARGETS
+targets = list(dict.fromkeys(args.arch or TARGETS))
 if args.stage is not None:
     expected = args.stage.resolve() / "sionna_rs"
     if KERNELS.parent != expected or Path(_native.__file__).parent != expected or KERNELS.exists():
