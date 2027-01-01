@@ -247,7 +247,8 @@ class EESM(EffectiveSINR):
         sinr = sinr.permute(*perm)
 
         axis = (-2, -1) if per_stream else (-3, -2, -1)
-        num_used_res = (sinr > 0).to(sinr.dtype).sum(dim=axis)
+        active = sinr > 0
+        num_used_res = active.sum(dim=axis)
 
         # Guard negative MCS placeholders for unscheduled users before indexing.
         mcs_index = torch.clamp(mcs_index, min=0)
@@ -255,31 +256,32 @@ class EESM(EffectiveSINR):
         beta_tensor = self._beta_tensor.to(device=dev)
         beta = gather_from_batched_indices(beta_tensor, idx).to(sinr.dtype)  # [..., num_ut]
 
+        if per_stream:
+            beta = beta.unsqueeze(-1).expand(num_used_res.shape)
+        if sinr.numel() == 0:
+            return sinr.sum(dim=axis)
+
+        # EESM(x + c) = EESM(x) + c before clamping. Move the smallest
+        # active value to at most beta so its exponential stays >= exp(-1).
+        # Keep it positive since the native kernel treats zeros as unused.
+        minimum = sinr.detach().masked_fill(~active, torch.inf).amin(dim=axis)
+        minimum = minimum.masked_fill(num_used_res == 0, 0.).clamp_max(torch.finfo(sinr.dtype).max)
+        floor = torch.minimum(minimum, beta)
+        shifted = sinr - expand_to_rank(minimum, sinr.dim(), axis=-1)
+        shifted = shifted + expand_to_rank(floor, sinr.dim(), axis=-1)
+        shifted = shifted.masked_fill(~active, 0.)
+
         if not sinr.requires_grad and _eesm_ops.runs(sinr, beta):
-            if per_stream:
-                out_shape = sinr.shape[:-2]
-                sinr_2d = sinr.reshape(-1, sinr.shape[-2] * sinr.shape[-1])
-                beta_1d = beta.unsqueeze(-1).expand(out_shape).reshape(-1)
-            else:
-                out_shape = sinr.shape[:-3]
-                sinr_2d = sinr.reshape(-1, sinr.shape[-3] * sinr.shape[-2] * sinr.shape[-1])
-                beta_1d = beta.reshape(-1)
             sinr_eff = _eesm_ops.eesm(
-                sinr_2d,
-                beta_1d,
-                float(self._sinr_eff_min.item()),
-                float(self._sinr_eff_max.item()),
+                shifted.flatten(start_dim=axis[0]), beta, 0., torch.finfo(sinr.dtype).max,
             )
-            return sinr_eff.reshape(out_shape)
+        else:
+            scaled = -shifted / expand_to_rank(beta, sinr.dim(), axis=-1)
+            terms = scaled.exp().masked_fill(~active, 0.)
+            mean = terms.sum(dim=axis) / num_used_res.clamp_min(1)
+            sinr_eff = -beta * mean.clamp_min(torch.finfo(sinr.dtype).tiny).log()
 
-        beta_expand1 = expand_to_rank(beta, sinr.dim(), axis=-1)  # [..., num_ut, 1, 1, 1]
-        zero = torch.tensor(0.0, dtype=sinr.dtype, device=dev)
-        sinr_exp = torch.where(sinr > 0, torch.exp(-sinr / beta_expand1), zero)
-
-        sinr_eff = torch.log(sinr_exp.sum(dim=axis) / num_used_res)
-        beta_expand2 = expand_to_rank(beta, sinr_eff.dim(), axis=-1)
-        sinr_eff = -beta_expand2 * sinr_eff
-
+        sinr_eff = minimum + (sinr_eff - floor)
         sinr_eff_min = self._sinr_eff_min.to(device=dev)
         sinr_eff_max = self._sinr_eff_max.to(device=dev)
         sinr_eff = torch.clamp(sinr_eff, sinr_eff_min, sinr_eff_max)
