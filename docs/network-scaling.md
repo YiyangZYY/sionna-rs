@@ -452,7 +452,7 @@ with rt.EnginePool(scene, devices="auto", profiles=profiles, adaptive=True,
 
 - Profiles inherit the default options. Pass `scene=other_scene` in a profile for another TX count or layout. Use that scene's TX order in `submit` and `simulate`. Each device holds one geometry snapshot per distinct scene object. Profiles share the snapshot and frozen materials. Grids, beams and replay buffers are prepared up front. Reopen the pool to change the snapshots. Allow memory for every profile.
 - The same propagation options work on `rt.Engine`. A positive `max_depth` enables Jones specular reflection with 1,024 rays per TX by default. Set `transmission=True` for thin slabs, `diffuse_reflection=True` for scattering, `specular_reflection=False` to omit specular paths or `los=False` to omit direct paths. The seed controls diffuse directions. Direct and sampled powers from a given TX contribute to the same serving candidate. For a reference use `Network.coverage` with `reflection_model="jones"` and `refraction` equal to `transmission`.
-- Sampled profiles trace one frame per group at a time, with concurrent launches across its GPUs. The surviving ray count varies, so these profiles run eagerly. Budget estimates cover direct tiles. Reserve extra memory for rays and a full grid of gains per active TX in the batch. Reduce `tx_batch_size` (default 16 for sampled profiles) or `samples_per_tx` to reduce this cost.
+- By default sampled profiles trace one frame per group at a time, with concurrent launches across its GPUs. The surviving ray count varies, so these profiles run eagerly. Budget estimates cover direct tiles. Reserve extra memory for rays and a full grid of gains per active TX in the batch. Reduce `tx_batch_size` (default 16 for sampled profiles) or `samples_per_tx` to reduce this cost.
 - Each dispatch starts with the oldest live request. Only requests on its profile can join it. With `adaptive=True`, the pool tries unseen idle groups, then favors the group with the lowest smoothed single-frame time and periodically probes other groups. Group membership stays fixed. A partial batch runs as singles. A full batch that costs over 5% more per frame than singles triggers eight single dispatches before the next batch probe. After 16 successive full batches the worker samples a single again.
 - `pool.stats[name]` gives a snapshot in device group order. Each entry includes the effective capacity, completed frames, dispatch count and smoothed per-frame times in ms for singles and full batches. Times include staging and device synchronization and exclude queueing. An unmeasured mode has value `None`. The newest measurement receives a weight of 0.25 after the first sample.
 
@@ -490,9 +490,110 @@ direction between runs. Measure the actual workload before enabling it.
 Separate regression tests compared a seven-TX Jones solve sharded across
 one, two and four GPUs against the single-device solver.
 
+### Continuous sampled coverage
+
+Use `continuous=True` when several callers request sampled Jones maps on
+the same deployment. The pool can start new frames while earlier frames
+are still tracing. For example, reuse the street scene and `xyz` above.
+
+```python
+with rt.EnginePool(scene, devices="auto", max_batch_size=4, max_pending=16,
+                   continuous=True, gpu_memory_utilization=.8, tx_batch_size=1,
+                   size=[64., 32.], center=[0., 0., 1.5], cell_size=[1., 1.],
+                   max_depth=2, samples_per_tx=256, transmission=True,
+                   diffuse_reflection=True) as pool:
+    jobs = [pool.submit(xyz + torch.tensor([i / 32., 0., 0.])) for i in range(16)]
+    maps = [job.result() for job in jobs]
+    print(pool.stats["default"])
+```
+
+Each group advances one TX batch per active frame at each step. It can
+admit waiting frames from the same profile up to `max_batch_size`. An older
+request for another profile stops refills until the current frames finish.
+TX rows sharing an array can use one launch even when their frame offsets
+differ. Each frame retains its own serving and interference accumulators.
+The last TX batch on the busiest device determines when a frame completes.
+Use `devices_per_worker=2` to shard each frame across a pair of GPUs.
+
+Direct profiles retain their fixed graphs. For sampled profiles, the live
+memory limit determines how many frames can join each step. With
+`adaptive=True`, idle group selection uses measured step time per active
+frame. Continuous batching can also be enabled on individual profiles.
+
+- `memory_budget` limits the estimated number of slots. Each estimate
+  includes direct tiles, a gain grid for the active TXs, transient Jones
+  fields and pending paths. Inspect `slot_bytes` in the group statistics.
+- Before each GPU step, the group checks the least free memory on its
+  devices. It uses a fraction of that memory (default 0.8, adjustable with
+  `gpu_memory_utilization`) and attempts at least one frame. Choose either
+  the explicit budget or the fraction. Geometry, retained maps, allocator
+  reserves and other workloads can change actual usage.
+- If memory drops, the worker can split the next step across smaller
+  groups of frames. A CUDA allocation failure while computing combined
+  gains also triggers a split. The worker retries before adding those
+  gains to any frame and lowers the limit for eight steps. A failure on
+  one frame or during staging or reduction propagates to the active jobs.
+  Reduce `tx_batch_size` or `samples_per_tx` if a single frame cannot fit.
+- `steps` counts scheduling iterations and `frame_steps` counts all the
+  frames advanced in those iterations. Their ratio gives average active
+  frames per step. `batches` counts iterations delivering completed maps.
+  `peak_active`, `step_ms`, `last_limit`, `limited_steps` and `oom_retries`
+  report occupancy, smoothed milliseconds per active frame per step,
+  the latest limit, steps below capacity and failed gain launches retried.
+
+#### Varying the load
+
+The [benchmark](../bench/rt/continuous_coverage.py) repeats eight poses and
+compares every output with single-device coverage outside the timed region.
+Each window retains only its own outputs. The JSON includes per-group work,
+P50 and P95 request latency, per-device peak PyTorch allocation and memory
+after releasing the results. On Linux it also records process RSS.
+
+```bash
+python bench/rt/continuous_coverage.py --windows 270 --frames 16 --concurrency 1 4 12 \
+    --num-tx 6 --tx-batch-size 3 --samples 128 --output cpu.json
+CUDA_VISIBLE_DEVICES=0,1,2,3 python bench/rt/continuous_coverage.py --cuda --shared --baseline --output baseline.json
+CUDA_VISIBLE_DEVICES=0,1,2,3 python bench/rt/continuous_coverage.py --cuda --shared --output rolling.json
+```
+
+On a shared host with four RTX 4090 D GPUs and PyTorch 2.15.0+cu132, the
+default GPU commands used four independent workers. Each map had 16 TXs,
+two batches of eight TXs, 256 rays per TX, depth two and 64 × 64 cells.
+Each mode ran four windows of 32 maps, alternating 2 and 16 outstanding
+requests. The table shows both windows for each load in run order.
+
+| Outstanding | Scheduling | Maps/s | P95 (ms) | Highest per-GPU peak (MiB) |
+| ---: | :--- | ---: | ---: | ---: |
+| 2 | One frame | 29.9 / 26.9 | 70.8 / 88.8 | 12.8 |
+| 2 | Continuous | 25.3 / 35.1 | 132.0 / 77.5 | 16.0 |
+| 16 | One frame | 17.2 / 16.8 | 964.3 / 973.7 | 12.8 |
+| 16 | Continuous | 47.7 / 49.6 | 390.2 / 391.7 | 23.1 |
+
+All 256 maps matched in serving index. RSS, interference and SINR passed
+`rtol=2e-5, atol=1e-14`. GPU allocation returned to the warm level after
+each window. These short runs showed a throughput benefit at 16 outstanding
+requests and inconsistent results at two. Peak allocation excludes memory
+reserved by the allocator and CUDA driver.
+
+A separate shared four-GPU run used two groups of two devices, with four
+TXs per batch on each GPU. To repeat it, add `--devices-per-worker 2
+--tx-batch-size 4 --windows 2 --concurrency 16` to each GPU command above.
+Continuous batching ran first. All 128 maps matched the reference.
+
+| Scheduling | Maps/s | P95 (ms) | Highest per-GPU peak (MiB) |
+| :--- | ---: | ---: | ---: |
+| One frame | 8.84 / 8.86 | 1833.0 / 1853.7 | 11.9 |
+| Continuous | 29.88 / 31.75 | 595.6 / 609.9 | 16.9 |
+
+The CPU command verified 4,320 maps across 270 windows over 84.2 timed
+seconds. Process RSS was 411.9 MiB after the first window and 410.7 MiB
+after the last. The GPU runs used short shared sessions. Sustained GPU
+stability over hours remains untested. The regression suite injects
+allocation failures to check that splitting never double-counts powers.
+
 ### Choose a schedule by measurement
 
-Use `EnginePool.tune` for a single recurring workload when the best device layout is unknown. Sampled workloads probe only batch size one. Prepare multiple profiles with the ordinary constructor. Set `concurrency` to the number of independent requests you expect to have outstanding. For example, with the street scene above, run
+Use `EnginePool.tune` for a single recurring workload when the best device layout is unknown. Sampled workloads probe only batch size one unless you pass `continuous=True`. Prepare multiple profiles with the ordinary constructor. Set `concurrency` to the number of independent requests you expect to have outstanding. For example, with the street scene above, run
 
 ```python
 with rt.EnginePool.tune(scene, devices="auto", concurrency=8, max_batch_size=4,

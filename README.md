@@ -30,7 +30,7 @@ The diagnostic runs native QPSK demapping and checks its gradients. See [CUDA bu
 ## Experiments
 
 - [Run moving transmitters on one or more GPUs](docs/network-scaling.md#resident-coverage) with `rt.Engine` from this checkout. Reuse a scene, change positions and powers, and stream direct or [mixed propagation maps](docs/network-scaling.md#mixed-coverage-profiles).
-- [Queue independent coverage requests](docs/network-scaling.md#independent-coverage-requests) with `rt.EnginePool`, [mix grids and scenes](docs/network-scaling.md#mixed-coverage-profiles) or [measure device groups and batch sizes](docs/network-scaling.md#choose-a-schedule-by-measurement) with `rt.EnginePool.tune`.
+- [Queue independent coverage requests](docs/network-scaling.md#independent-coverage-requests) with `rt.EnginePool`, [mix grids and scenes](docs/network-scaling.md#mixed-coverage-profiles), [batch sampled maps continuously](docs/network-scaling.md#continuous-sampled-coverage) or [measure device groups and batch sizes](docs/network-scaling.md#choose-a-schedule-by-measurement) with `rt.EnginePool.tune`.
 - [Manage sites and sectors](docs/network-api.md) on one scene, [reuse repeated sector edits](docs/network-api.md#repeat-a-deployment-with-different-powers), plot SINR differences and simulate long routes in time blocks. Build from this checkout for `sionna_rs.Network`.
 - [Trace diffraction around corners](docs/diffraction.md), [search a city mesh](docs/diffraction.md#search-a-city-mesh) and [adapt the ray count per transmitter](docs/network-api.md#refine-sampling-independently-for-each-transmitter).
 - [Map power through walls](docs/transmission.md) with polarization-aware reflection, thin-slab transmission and diffuse scattering on one grid.
