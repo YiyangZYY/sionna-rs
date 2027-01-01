@@ -106,8 +106,33 @@ def _surface(origins, dirs, distance, ids, normals, rows):
     return points, dirs[rows], ids[rows, 0], torch.where(dot > 0., -normals, normals)
 
 
+def _branches(scene, hit, events, scattered, packed):
+    """Issue one BVH query for sibling rays on the resident CUDA path."""
+    directions = []
+    for event in events:
+        if event == "diffuse":
+            directions.append(scattered)
+        elif event == "reflection":
+            dot = (hit.dirs * hit.normals).sum(-1, keepdim=True)
+            directions.append(hit.dirs - 2. * dot * hit.normals)
+        else:
+            # Thin slabs already include internal bounces.
+            directions.append(hit.dirs)
+    n = len(hit.points)
+    if packed and 1 < len(events) and n * len(events) <= 65536:
+        origins = hit.points.repeat(len(events), 1)
+        distance, _, ids, normals = scene.trace_closest(origins, torch.cat(directions), t_min=1e-3)
+        for i, (event, direction) in enumerate(zip(events, directions, strict=True)):
+            part = slice(i * n, (i + 1) * n)
+            yield event, direction, distance[part], ids[part], normals[part]
+    else:
+        for event, direction in zip(events, directions, strict=True):
+            distance, _, ids, normals = scene.trace_closest(hit.points, direction, t_min=1e-3)
+            yield event, direction, distance, ids, normals
+
+
 def _trace(scene, rmap, layers, positions, rotations, array, weights, rays, max_depth, scale,
-           solid_angle, polarized, events, generators, slabs):
+           solid_angle, polarized, events, generators, slabs, packed):
     # Launch in TX-major order. Carry the site along with each surviving ray.
     origins = positions[:, None].expand(-1, len(rays), -1).reshape(-1, 3)
     dirs = rays.expand(len(positions), -1, -1).reshape(-1, 3)
@@ -141,23 +166,13 @@ def _trace(scene, rmap, layers, positions, rotations, array, weights, rays, max_
             groups = material_groups(scene._material_per_object, hit.objects)
         else:
             fields = slab_fields(slabs, hit, events, scattered)
-        for event in events:
-            angle = hit.solid_angle
-            if event == "diffuse":
-                directions = scattered
-                angle = 2. * PI
-            elif event == "reflection":
-                dot = (hit.dirs * hit.normals).sum(-1, keepdim=True)
-                directions = hit.dirs - 2. * dot * hit.normals
-            else:
-                # A thin slab already incorporates the internal bounces.
-                directions = hit.dirs
+        for event, directions, distance, ids, normals in _branches(scene, hit, events, scattered, packed):
+            angle = 2. * PI if event == "diffuse" else hit.solid_angle
             if slabs is None:
                 field = _interact(scene, hit, directions, event, polarized, groups)
             else:
                 field = fields[event]
             power = _power(field, hit.beam, polarized)
-            distance, _, ids, normals = scene.trace_closest(hit.points, directions, t_min=1e-3)
             _add_cells(rmap, layers, hit, directions, distance, power, scale * angle, polarized)
             if hit.depth >= max_depth:
                 continue
@@ -202,7 +217,8 @@ class AngularLaunch:
             beams = weights[rows] if weights is not None else None
             for rays in self.dirs.split(budget):
                 _trace(scene, rmap, layers[rows], xyz, rot, tx_array, beams, rays, self.max_depth, self.scale,
-                       self.solid_angle, self.polarized, self.events, generators, self.slabs)
+                       self.solid_angle, self.polarized, self.events, generators, self.slabs,
+                       tx_list is None and xyz.is_cuda)
 
 
 def accumulate_angular_specular(
