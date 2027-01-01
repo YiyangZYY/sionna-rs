@@ -10,6 +10,7 @@ from time import perf_counter
 
 from ..radio_map_solvers.coverage_map import CoverageMap
 from ..scene import Scene
+from .continuous_coverage import drain
 from .coverage_profiles import prepare_profiles
 from .engine import _devices, _frame_inputs
 
@@ -21,13 +22,15 @@ class EnginePool:
     default options, including scene and max_batch_size. Idle groups start
     with the oldest request and batch only compatible frames. adaptive=True
     uses measured service times to select idle groups and batch sizes.
+    With continuous=True, sampled profiles admit waiting frames between
+    TX batches. max_batch_size limits active frames in each device group.
     Inputs are copied to CPU on submission.
     Results live on the group's first device. Use a context manager to drain
     accepted requests and release the graphs.
     """
 
     def __init__(self, scene: Scene, *, devices=None, devices_per_worker=1, max_batch_size=1,
-                 max_pending=32, profiles=None, adaptive=False, **options):
+                 max_pending=32, profiles=None, adaptive=False, continuous=False, **options):
         if not isinstance(scene, Scene):
             raise TypeError("Expected a Scene")
         if type(adaptive) is not bool:
@@ -46,7 +49,8 @@ class EnginePool:
         self._adaptive = adaptive
         self.tuning = ()
         self._full_batches_only = adaptive
-        self._profiles = prepare_profiles(scene, self.groups, profiles, max_batch_size, options)
+        self._profiles = prepare_profiles(scene, self.groups, profiles, max_batch_size,
+                                          dict(options, continuous=continuous))
         default = self._profiles["default"]
         self._workers = default.workers
         self.max_batch_size = self._workers[0].batch_size
@@ -137,6 +141,8 @@ class EnginePool:
             history = config.history[index]
             capacity = history.next_size() if self._adaptive else history.capacity
             jobs = [(future, frame)]
+            if config.workers[index].continuous is not None:
+                return config, jobs
             if capacity == 1 or (self._full_batches_only and len(self._queue) < capacity - 1):
                 return config, jobs
             if self._full_batches_only and len(self._profiles) > 1:
@@ -162,7 +168,9 @@ class EnginePool:
                 if not jobs:
                     self._idle.append(index)
                     return
-            if self._full_batches_only and 1 < len(jobs) < config.workers[index].batch_size:
+            if config.workers[index].continuous is not None:
+                drain(self, config, index, jobs)
+            elif self._full_batches_only and 1 < len(jobs) < config.workers[index].batch_size:
                 for job in jobs:
                     self._dispatch(config, index, [job])
             else:

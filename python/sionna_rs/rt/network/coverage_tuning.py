@@ -94,7 +94,7 @@ def tune_pool(cls, scene, concurrency, devices, max_batch_size, max_pending, rep
         raise ValueError("tune selects devices_per_worker. Use EnginePool for fixed groups.")
     if options.get("profiles"):
         raise ValueError("Tune one workload at a time. Use EnginePool for multiple profiles.")
-    if options.get("max_depth", 0):
+    if options.get("max_depth", 0) and not options.get("continuous"):
         max_batch_size = 1
     selected = _devices(scene, devices, False, limit_by_tx=False)
     # Keep the same budget throughout the probes, including the final rebuild.

@@ -18,6 +18,26 @@ class DispatchHistory:
     batch_ms: float | None = None
     since_batch: int = 0
     since_single: int = 0
+    steps: int = 0
+    frame_steps: int = 0
+    peak_active: int = 0
+    limited_steps: int = 0
+    oom_retries: int = 0
+    step_ms: float | None = None
+    slot_bytes: int | None = None
+    last_limit: int | None = None
+
+    def observe_step(self, active, finished, elapsed_ms, limit, retries):
+        self.steps += 1
+        self.frame_steps += active
+        self.peak_active = max(active, self.peak_active)
+        self.last_limit = limit
+        self.limited_steps += int(limit < self.capacity)
+        self.oom_retries += retries
+        self.completed += finished
+        self.batches += int(finished > 0)
+        cost = elapsed_ms / active
+        self.step_ms = cost if self.step_ms is None else .75 * self.step_ms + .25 * cost
 
     def observe(self, count, elapsed_ms):
         self.completed += count
@@ -52,7 +72,8 @@ class CoverageProfile:
             raise ValueError("max_batch_size must be a positive integer")
         self.workers = [CoverageWorker(scene, group, max_batch_size, _geometry_cache=cache, **options)
                         for group in groups]
-        self.history = [DispatchHistory(w.batch_size) for w in self.workers]
+        self.history = [DispatchHistory(w.batch_size, slot_bytes=w.continuous.slot_bytes if w.continuous else None)
+                        for w in self.workers]
         engine = self.workers[0].engine
         self.input_scene = Scene(dtype=scene.dtype)
         self.positions = engine._positions.cpu()
@@ -64,7 +85,7 @@ class CoverageProfile:
         # Sample unseen groups first, and periodically revisit idle peers.
         if self.routes % 16 == 0:
             return idle.popleft()
-        index = min(idle, key=lambda i: self.history[i].single_ms or 0.)
+        index = min(idle, key=lambda i: self.history[i].single_ms or self.history[i].step_ms or 0.)
         idle.remove(index)
         return index
 

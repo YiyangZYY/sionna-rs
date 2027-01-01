@@ -162,11 +162,14 @@ class Engine:
                     for shard in shards]
             wait(jobs)
             partial = [job.result() for job in jobs]
+        return self._finish(shards, partial)
+
+    def _finish(self, shards, partial):
         cells = self._centers.shape[:-1].numel() * shards[0].frames
         if len(partial) == 1:
             acc = partial[0]
         else:
-            acc = CoverageAccumulator(cells, dtype=positions.dtype, device=self.devices[0])
+            acc = CoverageAccumulator(cells, dtype=self._positions.dtype, device=self.devices[0])
             for summary in partial:
                 acc.merge_shard(summary)
         index, rss, other, sinr = acc.finish(self._noise, distributed=self._distributed)

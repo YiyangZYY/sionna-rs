@@ -83,22 +83,26 @@ class CoverageShard:
                 batch._capture()
         return batch
 
+    def sampled_gain(self, array, rotations, positions, weights):
+        # Hit cells are data-dependent. Keep one TX batch of gains until
+        # all branches have contributed, then reduce the powers once.
+        gain = self.centers.new_zeros((len(positions), len(self.centers)))
+        if self.los:
+            for start in range(0, len(self.centers), self.tile):
+                tile = slice(start, start + self.tile)
+                gain[:, tile] = _los_gain(self.scene, array, rotations, positions, self.centers[tile], weights)
+        if self.sampled is not None:
+            plane, launch = self.sampled
+            launch.add(self.scene, plane, gain, array, weights, positions=positions, rotations=rotations)
+        return gain
+
     def _trace(self):
         acc = CoverageAccumulator(len(self.centers) * self.frames, dtype=self.scene.dtype, device=self.device)
         for array, indices, rotations, weights in self.batches:
             positions = self.positions.index_select(-2, indices).reshape(-1, 3)
             powers = self.powers.index_select(-1, indices).reshape(-1, 1)
             if self.sampled is not None or not self.los:
-                # Hit cells are data-dependent. Keep one TX batch of gains until
-                # all branches have contributed, then reduce the powers once.
-                gain = self.centers.new_zeros((len(indices), len(self.centers)))
-                if self.los:
-                    for start in range(0, len(self.centers), self.tile):
-                        tile = slice(start, start + self.tile)
-                        gain[:, tile] = _los_gain(self.scene, array, rotations, positions, self.centers[tile], weights)
-                if self.sampled is not None:
-                    plane, launch = self.sampled
-                    launch.add(self.scene, plane, gain, array, weights, positions=positions, rotations=rotations)
+                gain = self.sampled_gain(array, rotations, positions, weights)
                 acc.add_ordered_tile(gain * powers, indices, slice(None))
                 continue
             for start in range(0, len(self.centers), self.tile):

@@ -5,6 +5,7 @@ from contextlib import ExitStack
 import torch
 
 from ..radio_map_solvers.budget import CoverageBudgetError, _bytes
+from .continuous_coverage import ContinuousCoverage
 from .engine import Engine, _tile_budget
 
 
@@ -16,7 +17,10 @@ class CoverageWorker:
     @torch.inference_mode(False)
     @torch.no_grad()
     def __init__(self, scene, devices, batch_size, *, memory_budget=None, gpu_memory_utilization=None,
-                 **options):
+                 continuous=False, **options):
+        if type(continuous) is not bool:
+            raise TypeError("continuous must be a bool")
+        capacity = batch_size
         if options.get("max_depth", 0):
             batch_size = 1  # Surviving rays vary by frame and cannot replay a fixed batch.
         budget = _tile_budget(devices, memory_budget, gpu_memory_utilization)
@@ -28,13 +32,19 @@ class CoverageWorker:
                 raise CoverageBudgetError("memory_budget cannot cover the batch buffers")
         indices = [d.index for d in devices] if devices[0].type == "cuda" else None
         self.engine = Engine(scene, devices=indices, memory_budget=budget, **options)
-        self.batch_size = batch_size
+        self.continuous = None
+        if continuous and options.get("max_depth", 0):
+            self.continuous = ContinuousCoverage(self.engine, capacity, memory_budget, gpu_memory_utilization, options)
+            capacity = self.continuous.capacity
+        else:
+            capacity = batch_size
+        self.batch_size = capacity
         self.batched = []
         if batch_size > 1:
             self.batched = [shard.for_batch(batch_size) for shard in self.engine._shards]
         self.streams = []
         self.staging = None
-        if indices is not None:
+        if indices is not None and self.continuous is None:
             # A single pinned input block feeds every GPU in the group.
             self.staging = tuple(torch.empty((batch_size, *t.shape), dtype=t.dtype,
                                              device="cpu", pin_memory=True)
